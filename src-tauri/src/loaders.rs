@@ -833,6 +833,11 @@ async fn install_inner(
         },
         given => given.to_string(),
     };
+    if requested.is_empty() {
+        // 只把这句写进安装日志的话，下库一断网就连「取到了哪个版本」都留不下；
+        // 手机上点一次自动安装要等几分钟，先落到 logcat 才有可核对的回执。
+        println!("[aurora-boot] 加载器版本留空：已取 {loader} 的 {minecraft} 最新稳定版 {version}");
+    }
     let source = crate::launch::resolve_download_source(&client, &crate::read_settings(&app).download_source)
         .await;
     ensure_vanilla(&app, &client, &game_dir, &minecraft, &source).await?;
