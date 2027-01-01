@@ -8,6 +8,7 @@ use sha1::{Digest as Sha1Digest, Sha1};
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
+    io::Read,
     path::{Path, PathBuf},
     process::{Output, Stdio},
     sync::{Mutex, OnceLock},
@@ -54,9 +55,23 @@ const INSTALLER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(900);
 /// 正在进行的加载器安装（按实例互斥，防止两个安装器同时写同一个实例目录）。
 static INSTALL_IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
-fn file_sha1(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
-    Some(hex::encode(Sha1::digest(&bytes)))
+/// 流式算 sha1：安装器 `outputs` 的校验对象是整颗客户端 jar（26.4.1 是 85 MB），
+/// 一次性读进内存等于在手机上白占 85 MB 峰值。
+/// 流式算 sha1：安装器 `outputs` 的校验对象是整颗客户端 jar（26.4.1 是 85 MB），
+/// 一次性读进内存等于在手机上白占 85 MB 峰值。读不出来要把原话带回去，
+/// 否则「产物没生成」和「产物在但读不动」在真机上会被混成同一句。
+fn file_sha1(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path).map_err(|e| format!("打开失败：{e}"))?;
+    let mut hasher = Sha1::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let read = file.read(&mut buf).map_err(|e| format!("读取失败：{e}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// tokio Command 版的 CREATE_NO_WINDOW（lib.rs 的 hide_console 只接受 std Command）。
@@ -579,6 +594,10 @@ pub async fn install(
         return Err("该实例已有安装任务正在进行，请等待完成后再试".into());
     }
     let result = install_inner(app, instance_id.clone(), loader, version).await;
+    if let Err(error) = &result {
+        // 界面提示是转瞬即逝的 toast，装失败的原因必须留在 logcat 里才能事后取证。
+        println!("[aurora-boot] 安装失败：{error}");
+    }
     if let Ok(mut guard) = in_flight.lock() {
         guard.remove(&instance_id);
     }
@@ -919,6 +938,7 @@ async fn install_with_inproc_java(ctx: InProcInstall<'_>) -> Result<LoaderInstal
         );
         let app = ctx.app.clone();
         let main_for_log = main_class.clone();
+        let step_started = std::time::Instant::now();
         let text = tokio::task::spawn_blocking(move || {
             crate::android_boot::run_java_headless(
                 &app,
@@ -931,6 +951,14 @@ async fn install_with_inproc_java(ctx: InProcInstall<'_>) -> Result<LoaderInstal
         })
         .await
         .map_err(|e| format!("安装步骤线程失败：{e}"))??;
+        // 耗时是「真跑完了」和「提前返回了」最省事的区分手段：26.4.1 这颗 1351 条补丁，
+        // 宿主 JDK 27 要几十秒，手机上只个位数秒就说明工具没走完写盘那一段。
+        println!(
+            "[aurora-boot] 安装步骤 {}/{} 返回，用了 {:.1}s",
+            index + 1,
+            total,
+            step_started.elapsed().as_secs_f64()
+        );
         log.push_str(&format!("{main_for_log} ✓ {}\n", last_line(&text)));
         // profile 自带的 `outputs` 是「这颗产物应该长成什么样」唯一的官方口径
         // （`{"{PATCHED}": "{PATCHED_SHA}"}`），对不上就是白跑，别把半截 jar 留给启动。
@@ -947,26 +975,27 @@ async fn install_with_inproc_java(ctx: InProcInstall<'_>) -> Result<LoaderInstal
                 if expected.is_empty() {
                     continue;
                 }
+                let name = Path::new(&path)
+                    .file_name()
+                    .and_then(os_name)
+                    .unwrap_or_default();
+                // 界面日志会随页面切走丢掉，sha1 这条终局判据必须留在 logcat 里，
+                // 否则「跑完了」和「跑对了」在真机上没法分开取证。
                 match file_sha1(Path::new(&path)) {
-                    Some(actual) if actual == expected => {
-                        log.push_str(&format!(
-                            "产物校验 ✓ {} sha1 {actual}\n",
-                            Path::new(&path)
-                                .file_name()
-                                .and_then(os_name)
-                                .unwrap_or_default()
-                        ));
+                    Ok(actual) if actual == expected => {
+                        println!("[aurora-boot] 产物校验 ✓ {name} sha1 {actual}");
+                        log.push_str(&format!("产物校验 ✓ {name} sha1 {actual}\n"));
                     }
-                    Some(actual) => {
+                    Ok(actual) => {
+                        println!("[aurora-boot] 产物校验 ✗ {name} sha1 {actual}（安装器期望 {expected}）");
                         return Err(format!(
-                            "安装步骤跑完了，但 {} 的 sha1 是 {actual}，安装器期望 {expected}",
-                            Path::new(&path)
-                                .file_name()
-                                .and_then(os_name)
-                                .unwrap_or_default()
+                            "安装步骤跑完了，但 {name} 的 sha1 是 {actual}，安装器期望 {expected}"
                         ));
                     }
-                    None => return Err(format!("安装步骤跑完了，但产物 {} 不在磁盘上", path)),
+                    Err(error) => {
+                        println!("[aurora-boot] 产物校验 ✗ {name} 读不出来：{error}");
+                        return Err(format!("安装步骤跑完了，但产物 {path} 读不出来：{error}"));
+                    }
                 }
             }
         }
@@ -980,6 +1009,7 @@ async fn install_with_inproc_java(ctx: InProcInstall<'_>) -> Result<LoaderInstal
         &serde_json::to_vec_pretty(&child).map_err(|e| e.to_string())?,
     )?;
     log.insert_str(0, &format!("写入版本清单：{}\n", json_path.display()));
+    println!("[aurora-boot] 写入版本清单：{}", json_path.display());
     update_instance_loader(ctx.app, ctx.instance_id, ctx.version, &id)?;
     if ctx.requested_empty {
         log = format!(
