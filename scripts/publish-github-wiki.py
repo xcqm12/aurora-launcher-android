@@ -18,7 +18,8 @@ import re
 import sys
 from urllib.parse import quote, unquote
 
-REPO = "xcqm12/aurora-launcher"
+# 安卓线拆成独立仓之后，源码锚点要指回文件真正所在的那个仓；默认仍是桌面仓。
+REPO = os.environ.get("AURORA_WIKI_REPO", "xcqm12/aurora-launcher")
 RAW_BASE = f"https://github.com/{REPO}/blob/main"
 TREE_BASE = f"https://github.com/{REPO}/tree/main"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

@@ -4,25 +4,32 @@ Android 上直接 `dlopen libjvm.so` 起**进程内 JVM** 跑 Minecraft 26.4.1 �
 
 这条线想说的是那半句站得住的话：**MIT 许可、纯自研、Rust 进程内 JVM 架构的 26.4+ 启动器**——不是「首个跑 26.4 的启动器」（安卓生态里已有 GPL / AGPL 系的实现，逐条见[来源与许可](#来源与许可)）。真正独有的是分阶段记账的启动链、按 `javap` 枚举出来的原生库清单、渲染档位数据表，以及这一层：**触屏 → SDL 鼠标 / 键盘事件的注入层**——MC 的事件契约是照它自己的字节码数出来的，SDL 的事件结构布局是照上游头文件逐字段对出来的，不是猜的。
 
-- 本分支：`aurora-launcher-android`（桌面包出自 `main`，两边共用同一份 Rust 后端，只在启动链上分叉）
-- 仓库：<https://github.com/xcqm12/aurora-launcher>（Gitee 镜像 <https://gitee.com/xcqmtd/aurora-launcher>）
-- 分支入口：<https://github.com/xcqm12/aurora-launcher/tree/aurora-launcher-android>
-- 分发下载页（APK 与安卓 Java 运行层索引）：<https://aurora.qlm.org.cn/>
-- 在线 Wiki：<https://aurora.qlm.org.cn/wiki/>（GitHub 镜像 <https://github.com/xcqm12/aurora-launcher/wiki>）
+## 仓库与下载
+
+这条安卓线是**独立仓库**。它原来是桌面版仓库里的 `aurora-launcher-android` 分支，2027-01-01 拆成独立仓，34 个安卓提交连着祖先历史一起搬过来，桌面仓的分支列表里已经不再有它。两条线共用同一份 Rust 后端，只在启动链上分叉。
+
+| 线 | GitHub | Gitee |
+| --- | --- | --- |
+| **安卓线（本仓库）** | <https://github.com/xcqm12/aurora-launcher-android> | <https://gitee.com/xcqmtd/aurora-launcher-android> |
+| 桌面线 | <https://github.com/xcqm12/aurora-launcher> | <https://gitee.com/xcqmtd/aurora-launcher> |
+
+- 分发下载页（APK 与安卓 Java 运行层索引）：<https://aurora.qlm.org.cn/>，运行层索引 <https://aurora.qlm.org.cn/download/runtimes/android/aurora-android-jre-index.json>
+- 在线 Wiki：<https://aurora.qlm.org.cn/wiki/>
+- 版本只发 **`android-*`** tag，绝不蹭桌面的 `v*`——原因写在[踩到了什么坑](#踩到了什么坑)
 - 历史版本更新记录：[RELEASE_NOTES.md](RELEASE_NOTES.md)
 
 ## 现在能做到什么
 
-下面这些是**已经在真机上量出来**的（测试机：Adreno 840，Android 17，arm64-v8a，Minecraft 26.4.1）：
+下面这些是**已经在真机上量出来**的（测试机：25102RKBEC，Adreno 840，Android 17，arm64-v8a，2608×1200，Minecraft 26.4.1，序列号 `ff56b154`）：
 
 - **进程内 JVM 跑通**：`dlopen libjvm.so` → `JNI_CreateJavaVM` → 反射调用 `net.minecraft.client.main.Main`。运行层按 Termux 口径的 `aarch64` / `arm` 索引下载官方 OpenJDK（sha512 校验后解到 `<数据目录>/android-runtime/jre<主版本>-<abi>/`），并按实例版本 JSON 挑 Java 大版本：26.4.1 要 25，老版本要 21。
 - **十颗致命原生库点齐**：core / opengl / stb / vma / openal / freetype / shaderc / spirv-cross / jnidispatch / SDL3。清单是照 MC 自己的 `NativeLibrariesBootstrap` 用 `javap -c` 数出来的——`liblwjgl_vma.so` 就是这样多出来的第十颗，因为七个 loader 里只有 `tryLoadingVulkan()` 自带 catch，缺任何一颗都当场致命，所以预检放在创建 JVM 之前。
 - **窗口层成立**：自编 bionic 版 `libSDL3.so` + 原样 vendor 的 SDL 官方 Java 胶水，真机日志 `Created window using SDL video driver: android`。游戏 boot 跑在 SDL 的 `SDLThread` 上，`SDL_CreateWindow` / 上下文切换 / 渲染循环同线程——这是桌面端的形状。
-- **第一帧真的上屏了**：整条链路跑到主菜单——系统 Vulkan 可用、swapchain 建成、全景在转、触摸有响应、`SDLThread` 持续高 CPU。代价是启动器必须自己补做 26.x 的 asset 预取：26.x 用 LinkFS 把 `assets/objects` 挂成只读、游戏自己不下东西，所以由启动器按版本清单先下齐。
-- **横屏在真机上改对了**：钉死方向（清单 + `setOrientationBis` 都固定 landscape）只是第一层；第二层是本仓库自写的 Vulkan Surface 垫片，只拦 LWJGL 与 `SDL_Vulkan_LoadLibrary` 的取址入口，把 `currentTransform` 归一成 `IDENTITY`、`supportedTransforms` 收窄到只剩 `IDENTITY`，让游戏没有「需要预旋转」这个选项。改写前后的原始值都进 logcat（前缀 `aurora-vksurf`）。
+- **第一帧真的上屏了，而且真的玩到了**：整条链路跑到主菜单，再进第一人称世界——系统 Vulkan 可用（`Using graphics backend Vulkan … Adreno Vulkan Driver`）、swapchain 建成、全景在转、触摸有响应、`SDLThread` 持续高 CPU；进世界之后 `破坏` 按下去有反应、`背包` 打开的是生存物品栏，一轮里 `exited due to signal 11` 为 0。代价是启动器必须自己补做 26.x 的 asset 预取：26.x 用 LinkFS 把 `assets/objects` 挂成只读、游戏自己不下东西，所以由启动器按版本清单先下齐。
+- **默认档就是 HotSpot 的分层编译**：属性一个都没设的常规启动，回执 `java.vm.info=mixed mode`，F3 同一屏读到 **`79 fps` / `Server: Integrated @ 5.1/50.0 ms`**（这条链上每一步的读数与前后对照在[修复了哪些问题](#修复了哪些问题)）。
+- **横屏在真机上改对了**：钉死方向（清单 + `setOrientationBis` 都固定 landscape）只是第一层；第二层是本仓库自写的 Vulkan Surface 垫片，只拦 LWJGL 与 `SDL_Vulkan_LoadLibrary` 的取址入口，把 `currentTransform` 归一成 `IDENTITY`、`supportedTransforms` 收窄到只剩 `IDENTITY`，让游戏没有「需要预旋转」这个选项。
+- **触屏能玩**：屏上虚拟按键 + 鼠标指针 + 可自定义键鼠映射，**绘制与效果都在真机截图里确认过**；开合成台 / 背包时浮层会自己从摇杆档切到指针档，ESC 之后切回来。
 - **崩溃可见性**：这条路上一切可见性通道都被 ROM 掐着（crash buffer 空、无 dropbox、`run-as` 不可用、hs_err 默认落在 CWD `/`），所以自己在原生侧接信号（`sigaltstack` + `sigaction`），解析 `/proc/self/maps` 把现场还原成「哪颗 `.so` + 文件偏移」。判据是「交回原 handler 前后 pc 有没有被挪走」而不是「调用返回了没有」——HotSpot 的 safepoint 轮询与隐式空检查本来就是靠改现场恢复再正常返回的，旧判据把这类可恢复信号当成死局补一发 `_exit(139)`，round D 那 22 次「崩」其实是启动器杀的。
-
-**本轮新增、真机只验了一半的一层**（编译与静态验证都过了，见[这一层怎么验的](#这一层怎么验的)）：屏上虚拟按键、鼠标指针、可自定义的键盘 / 鼠标映射，以及把「当前能做哪些操作」直接列在屏幕上——这一层的**绘制**已经在真机截图里确认（芯片、面板、诊断行都在），**点下去的效果**还没有，因为那一档 JIT 还没活到出帧。按本仓库的口径，没上屏验证过的东西一律写成「已实现」，不写成「已可用」。
 
 同一轮还加了**低负载 `options.txt` 预设**：第一次启动时按《Minecraft》自己的写格式（`键:值`，读侧是 `Splitter.on(':').limit(2)`）补 20 项手机友好的值，其中 `inactivityFpsLimit:minimized` 是关键的一条——默认值 `afk` 会让游戏在 60 秒没有输入时把帧率上限压到 `min(framerateLimit, 30)`、600 秒压到 10，手机上「盯着屏幕看两秒就变幻灯片」就是它。预设**只补玩家没设过的键**，且靠一个 stamp 文件保证覆盖只发生一次；要关掉对照：`setprop debug.aurora.lowload 0`，要强制重来：`force`。
 
@@ -45,33 +52,124 @@ MC 26.4 的 `SDLEventHandler.pollEvents()` 只分派这几类事件：`KEY_DOWN`
 - **两种模式**，右上角一颗 chip 切换，状态存 SharedPreferences：
   - **操作**：左下摇杆走路，空白处拖动转视角；右手区是「破坏 / 放置 / 跳跃 / 潜行 / 疾跑 / 飞行」，顶部一排快捷栏 1–9 与滚轮 ±，底边一排界面键（背包 / 聊天 / 指令 / 暂停 / 丢弃 / 调试 / 视角）。
   - **指针**：拖动移动红色十字光标（会按实测窗口尺寸换算 View 像素 → 窗口像素），单击 = 左键，双指上下滑 = 滚轮一格。菜单里的确认、滑块、重命名全靠它。
+- **开界面自动换档**：合成台 / 背包一开，摇杆档那种「一次点击 = 拖镜头」在菜单里点不动任何东西，所以浮层读 SDL 的窗口状态自动切到指针档，界面关掉再切回摇杆档。判据不读 MC，读 `nativeWindowGrab()` 打包过来的位——**bit 16（relative mode）才是这台设备上真正变化的那位**，只看 `SDL_GetWindowMouseGrab` 永远判不出来，所以两者取或。起步还有一条校准：没在这台设备上见过「抓着」之前先落指针档，否则浮层停在摇杆档连菜单都点不动（第一版就是这么失败的）。手动点那颗 chip 会置 `autoFollowGui=false` 脱离自动，免得玩家刚按下「操作」又被界面事件抢回去。
 - **27 条动作，5 个分组**（移动 / 姿态 / 交互 / 界面 / 快捷栏）。点面板里任意一行 → 从 34 个候选（3 颗鼠标键 + 31 颗常用键盘键）里换绑定；长按一行 = 恢复该条默认；「全部恢复默认键位」一键回原表。
-- **「可执行操作」直接列在屏幕上**：数据源是 Rust 里的动作目录（`nativeActionCatalog()` 出一份 JSON，含中文名、一句说明、当前绑的键、按住还是点按、全部候选项），Kotlin 侧只负责渲染。所以面板上写着什么键，按下去发出去的就是什么键——不存在第二套真相。
+- **「可执行操作」直接列在屏幕上**：数据源是 Rust 里的动作目录（`nativeActionCatalog()` 出一份 JSON，含中文名、一句说明、当前绑的键、按住还是点按、全部候选项），Kotlin 侧只负责渲染。所以面板上写着什么键，按下去发出去的就是什么键——不存在第二套真相。键帽右上角印的是**这颗实际发的键**（`背包 E`、`丢弃 Q`、`调试屏 F3`…），动作目录读不到时只显示中文名、不瞎猜一个键。
 - **聊天 / 指令 / 开作弊**：面板里点「聊天」或「指令」会弹我们自己的输入框（指令预填 `/`），下面一排预设能一键填好——创造 / 生存 / 死亡不掉落 / 白天 / 和平 / 晴天 / 清怪 / `op`（只填不发，`/op` 要玩家名，看一眼再改比盲发安全）；发送排的是三步事件——开聊天框 → `TEXT_INPUT` 发文本 → 回车提交。开作弊的官方入口（暂停 →「对局域网开放」→ 允许作弊 → 创建局域网游戏）就写在输入框下面，从「暂停」那颗键进得去。
 - **飞行**：MC 里飞行是连点两下跳跃，间隔太短会被并成一次、太长就真跳了一下，所以这一颗不放在动作目录里（没有对应的键），由 Kotlin 侧按 90 ms 节奏发。
 - **手感可调**：视角灵敏度、单次拖动上限（防甩飞）、摇杆死区、按钮与字体缩放、上下视角反转。
 - **诊断行**：面板里有「注入层状态」，屏幕上也常驻一行——窗口 ID、窗口尺寸、光标位置、正在按住哪些槽位、改过几个键位、当前灵敏度。真机上一眼能看出「没接上 SDL」还是「接上了但窗口还没建」。
-- **兜底**：退到后台、下拉通知栏、失焦都会 `nativeReleaseAll()` 松开所有按住项并清修饰键——MC 收不到 UP 就会永远卡在下行状态，这是这类注入层最容易踩的坑。
+- **兜底**：退到后台、下拉通知栏、失焦都会 `nativeReleaseAll()` 松开所有按住项并清修饰键——MC 收不到 UP 就会永远卡在下行状态，这是这类注入层最容易踩的坑。窗口失焦时那条「自动换档」的信号也不作数（弹通知、下拉状态栏都会让 MC 暂时放开相对模式，那不是玩家开了界面），判据是 `hasWindowFocus()`。
 
 ### 这一层怎么验的
 
-装机闸门目前被系统拦着（测试机报 `INSTALL_FAILED_USER_RESTRICTED`），所以这一轮的验证放在**能在本机跑完的三重门**上，全过才提交：
-
 ```bash
 cd src-tauri
-cargo test --offline --lib android_input          # 15 个测试：事件布局偏移、键码规则、摇杆算式、映射往返、目录 JSON
+cargo test --offline --lib android_input          # 17 个测试：事件布局偏移、键码规则、摇杆算式、映射往返、目录 JSON
 cargo check --offline --target aarch64-linux-android --lib
 cargo check --offline --target armv7-linux-androideabi --lib   # Windows 的 cargo check 默认根本不编译 cfg(target_os = "android")，32 位那遍才是门
 ```
 
-把语义放在 Rust、几何与绘制放在 Kotlin，正是为了让这套映射逻辑能被 `cargo test` 覆盖到——事件结构 128 字节、各字段偏移、可打印键码规则、`SDL_BUTTON_MASK(X) = 1u << (X - 1)` 这些断言都在桌面测试里钉着。这一轮它确实抓到过一个真错：HID 使用表里字母是**按字母序**排的（A=4…Z=29），所以 Q=20、R=21、T=23，而按键盘物理位置猜出来的 16/17/19 会静默把「聊天」键发到别的键上——编译过、不报错、真机上就是不对。
+桌面端整仓 `cargo test --offline --lib` 是 **259 个用例，254 passed / 5 ignored**（2027-01-01 实跑，安卓线那 17 个都在里面）。把语义放在 Rust、几何与绘制放在 Kotlin，正是为了让这套映射逻辑能被 `cargo test` 覆盖到——事件结构 128 字节、各字段偏移、可打印键码规则、`SDL_BUTTON_MASK(X) = 1u << (X - 1)` 这些断言都在桌面测试里钉着。这一轮它确实抓到过一个真错：HID 使用表里字母是**按字母序**排的（A=4…Z=29），所以 Q=20、R=21、T=23，而按键盘物理位置猜出来的 16/17/19 会静默把「聊天」键发到别的键上——编译过、不报错、真机上就是不对。
+
+真机这一侧只看两样东西：**日志原文**和**截图**。帧率一律以 F3 截图为准（`dumpsys gfxinfo` 量的是应用 UI 层，`T: 120 (mailbox) @120Hz` 是同步模式与刷新率，两个都不是帧率）。
+
+## 修复了哪些问题
+
+按「症状 → 根因 → 修法 → 回执」记，四条都是有真机日志或截图对账的，不是推断。
+
+### 一开 JIT 就段错误（这是这条线上最大的一笔）
+
+- **症状**：六轮测试里只要 HotSpot 开分层编译，进世界前后必死；只有 `-Xint` 活得下来，代价是 3–7 fps。当时所有人第一反应都是「安卓的 JIT 不能开」，其实不是。
+- **根因**：致死那一发的三十行之前有这条链（`tier-g1-tiered.log` 14:06:53.767）——JNA 在 `Looking for library 'flite'` 的引导里 `Runtime.exec` → `libjava.so (Java_java_lang_ProcessImpl_forkAndExec)` → `libandroid-spawn.so` → `libsigchain.so (sigaction)` → `Setting SIGSEGV to SIG_DFL`。安卓的 `posix_spawn` 是 **vfork 语义**，`exec` 之前那段父子共用同一张信号表，所以**子进程**把 SIGSEGV 设成默认动作，改的却是**父进程**的处置。之后一发本来 HotSpot 会自己挪 pc 修掉的轮询缺页没人接，libsigchain 只能打 `reverting to SIG_DFL handler for signal 11`，进程退场。`-Xint` 不发这类缺页，所以看起来像「JIT 的锅」。
+- **修法**（两道）：`android_boot.rs` 内置注入 `-Djdk.lang.Process.launchMechanism=FORK`（真 fork 的子进程碰不到父进程那张表），外加 `aurora-sigwatch` 线程 10 ms 查一次处置、真被改回 `SIG_DFL`/`SIG_IGN` 才按装机那份装回（封顶 16 次，`debug.aurora.sigwatch=0` 关掉）。
+- **回执**：同一台机四计数对照（改写 / reverting / signal 11 退场 / 结果）——默认分层走 posix_spawn 是 `5 / 6 / 5` 全死；只编译 `net/minecraft/server|world` 那轮侥幸只撞 1 次改写没死；仍走 posix_spawn 但看守开着的那轮打出 `sig 11 的处置被改成 0x0，已按装机那份装回（第 1 次）`、隔 13 ms、后续进世界成功；内置 FORK 之后是 **`0 / 0 / 0`，且 `libandroid-spawn.so` 在这份包里一次都没被加载**。A/B 开关 `debug.aurora.witness=0` 留着当对照组。
+
+### 出厂档因此从 `-Xint` 换回分层编译
+
+`ANDROID_JIT_DEFAULT` 现在是空串 = 什么都不注入、走 VM 默认。判据是屏幕不是日志：常规启动 `java.vm.info=mixed mode`，F3 读到 `64 fps` / `Server: Integrated @ 6.6/50.0 ms`，同机四轮 `65 / 59 / 64 / 60 fps`、`6.2 / 6.6 / 5.5 / 7.0 ms`；解释模式的读数是 `7 fps` / `100.9/50.0 ms` / `Performance Impactors: JIT: Off`，仍能用 `setprop debug.aurora.jvmopts -Xint` 拿回来做对照。
+
+### 顺手去掉的一笔隐性开销：垫片每帧刷日志
+
+Vulkan Surface 垫片原本每次 `vkGetPhysicalDeviceSurfaceCapabilitiesKHR` 都打两行，而它在渲染线程上——稳定游玩约 **128 行/秒、占整份 logcat 的 18%**（23,783 / 129,881）。改成只在前六次调用说话（`scripts/vk-surface-pack.sh` 内嵌 C 里的 `budget`）。真机复测：进世界后稳态 23 秒窗口里 `aurora-vksurf` **增加 0 行**，我们自己的标签占整份 logcat 从 18% 掉到 0.8%（剩下的是 MIUI / QCOM 系统日志），同一屏 **`79 fps` / `Server: Integrated @ 5.1/50.0 ms`**。`__android_log_print` 在渲染线程上本身就是开销，这笔账以前没人算过。
+
+### 横屏画面歪 90°
+
+MC 26.4 的 Vulkan 后端把 `currentExtent` 与 `currentTransform` 原样拿去建 swapchain，而竖直面板在横屏 Activity 下报的是「横屏 extent + 90° 预旋转」；游戏走的是桌面代码路径，没有预旋转这条分支。第一层是钉死方向（清单 + `setOrientationBis`），第二层是自写垫片把 `currentTransform` 归一 `IDENTITY`、`supportedTransforms` 收窄到只剩 `IDENTITY`，让游戏没有「需要预旋转」这个选项。test21 真机画面正了。**改写前后的原始值都进 logcat**（前缀 `aurora-vksurf`），不然这类问题只能靠肉眼猜。
+
+### 第十颗致命原生库 `liblwjgl_vma.so`
+
+`javap -c` 数 `NativeLibrariesBootstrap` 的七个 loader 时发现的：只有 `tryLoadingVulkan()` 自带 catch，其余六颗缺库当场致命，而 VMA 这颗在发行物清单之外（LWJGL 只 vendored `vk_mem_alloc.h` 头文件，`.so` 要自己出）。补上之后 test12 才第一次开出窗口。
+
+### flite 找不到时不是报错而是 SIGSEGV
+
+`libflite.so` 在安卓上根本不存在（flite 放音走 OSS/ALSA，bionic 两条都没有），MC 的 JNA 查找路径把这件事变成一个原生崩溃。修法是自写一颗只对齐 `javap -p` 读到的符号名的桩，让「库在、函数返回失败」这个形状把问题交回 Java 侧兜底——test14 真机确认 narrator 回到了 Java 兜底。
+
+### 开合成台 / 背包时菜单点不动
+
+摇杆档里一次点击是「拖镜头」（`lookId` 分支），界面弹出来也点不动。修法是上面写的那条自动换档（bit 16 判据 + 起步校准）。真机回执：`还没见过这台设备抓鼠标，先切指针模式让菜单点得动（位=0x7）` → `第一次看到窗口抓鼠标（位=0x17），界面自动切指针开始生效` → 四对 `界面开（抓鼠标位=0x7…）` / `界面关（抓鼠标位=0x17…）`，截图里合成台九格对应角标「指针」、ESC 之后回到「操作」。
+
+### 通知栏一来，浮层以为自己开了界面
+
+上一版把「放开鼠标」直接当成「玩家开了界面」，结果一发系统通知就误切档：日志里 `15:21:37.701 FocusPlugin onNotificationPosted` 之后 **1 ms** 就打出 `界面开（抓鼠标位=0x7）`，摇杆白闪一秒。修法是加焦点守卫（`hasWindowFocus()` 之前直接返回）。复测一轮里 210 条通知事件，与 `界面开` 最近的两条相差 0.894 秒 / 0.423 秒，没有再贴脸出现。
+
+### 屏上点背包没反应
+
+**不是注入坏了**——设备上存着一份把「背包」映射到 T 的旧覆盖，而 T 已经是「聊天」，`restoreKeymap()` 照单恢复持久化值，默认键 E 就被盖掉了。清掉之后日志是 `映射 背包 → E`，状态行从 `改过的键=1` 回到 `改过的键=0`。为了让「屏上写的键按下去没反应」这类事不再发生，键帽改成印**这颗实际发的键**，并由 `interface_chips_show_the_key_the_game_actually_uses` 这个测试钉住。
+
+### 崩溃现场把可恢复信号当成死局
+
+目击者原本用「调用返回了没有」判断信号是否致命，于是给本来会被 HotSpot 自己修掉的轮询缺页补了一发 `_exit(139)`——round D 那 22 次「崩」其实是启动器自己杀的。改成看「交回原 handler 前后 pc 有没有被挪走」，并把可恢复信号与真段错误**分开计数**，另加 `debug.aurora.witness=0` 整档关掉。
+
+### 其余几条一次性修掉的
+
+- **进程内 JVM 的 `java.io.tmpdir` 指回实例目录**，JNA 的临时产物不再落在不可写的地方；`.mrpack` 交接改流式写、逐块收局部引用，启动结论要活过进程（`f70edc4` / `7829c8e`）。
+- **渲染自测谎报 0 个扩展**：GL 扩展要按 GLES3 索引枚举（`glGetStringi`），旧写法在 GLES 上下文上必然读到空（`768a3ae`）。
+- **32 位少扫了系统库目录**：armv7 也要带 `/system/lib` 与 `/vendor/lib`，且注释里不许写没核对过的 linker 说法（`31eae9f`）。
+- **盯两秒屏幕就变幻灯片**：`inactivityFpsLimit` 默认 `afk`，见上面那条低负载预设。
+
+## 踩到了什么坑
+
+这一节是给人省事用的——每一条都真实咬过一口，且都不是靠读文档能预先知道的。
+
+**装机与环境**
+
+- **`pull-devlibs.sh` 必须带 `/system/lib64 arm64` 两个参数**。不带参数的话它会把 `/system/lib` 的 ELF32 库拉进 `devlibs-arm64/` 缓存，之后两道闸门一起报 `WRONG-ABI libEGL.so 是 ELF32`，看起来像包坏了，其实是缓存被自己刷脏了。
+- **`MSYS_NO_PATHCONV` / `MSYS2_ARG_CONV_EXCL` 设着跑不了闸门**：环境变量一设，NDK 的 `llvm-readelf` 拿到的是被 MSYS 改写过的路径。三道闸门要在干净环境里跑。
+- **`adb shell setprop X ''` 要整条命令一个引号串**写过去，否则空值被 shell 吃掉，属性根本没清。
+- **`INSTALL_FAILED_USER_RESTRICTED`**：MIUI 系 ROM 上装机闸门全绿也装不进去，得先在开发者选项里放开「通过 USB 安装」。这条只能人工点。
+- **Windows 的 python 只吃 `C:\…`**，Git-Bash 风格的 `/c/…` 直接 `FileNotFoundError`；控制台默认 GBK，打 CJK 要先 `sys.stdout.reconfigure(encoding="utf-8")`，否则日志里的中文全是问号，看着像代码坏了。
+
+**可观测性（这条线最贵的一课）**
+
+- **一切崩溃通道都被 ROM 掐着**：crash buffer 是空的、没有 dropbox、release 包 `run-as` 不可用、hs_err 默认落在 CWD `/`（写不进去）。唯一走得通的落点是应用内部目录 `/data/user/0/…`——外部 `Android/data` 对应用自己是 `EACCES`。现场文件由**下一次启动**以 `[aurora-crash-prev]` 前缀倒回 logcat。
+- **Java 系统属性值有长度上限（这台 91 字节）**：`-XX:CompileCommand=compileonly,…` 超长会被静默截掉，得用短写法 `CompileOnly`。
+- **`dumpsys gfxinfo com.aurora.launcher` 量的是应用 UI 层**（对应层名 `VRI-com.aurora.launcher/…MainActivity`），不是游戏帧；F3 那行 `T: 120 (mailbox) @120Hz` 是同步模式与刷新率，也不是帧率。**帧数只认 F3 截图**。
+- **后台构建「exit 0」是包壳 shell 的退出码，不是构建的结果**：`cd X && nohup … &` 会把整条链一起丢后台、父目录不变，看着像失败。要等的是产物、PID 或日志里的标记，别等 shell。
+
+**注入层与 SDL**
+
+- **HID 使用表按字母序排**（A=4…Z=29），不是键盘物理位置。所以 Q=20、R=21、T=23；猜成 16/17/19 会静默把「聊天」发到别的键上——编译过、不报错、真机上就是不对。
+- **`SDL_AddEvent` 会接管并 `SDL_free` 事件里的文本指针**，所以字符串必须 `SDL_malloc` 分配，交出去之后绝不自己释放；push 失败才由我们归还。
+- **三条状态通道少一条都是静默失败**（事件队列 / `SDL_GetKeyboardState` / `SDL_SetModState`），见上面那张表。
+- **判「有没有开界面」别问 MC**，问 SDL 的窗口位；而这台设备上真正变化的是 **relative mode（bit 16）**，`SDL_GetWindowMouseGrab`（bit 8）一直是 0。第一版只看后者，所以自动换档整个不生效。
+- **F3 调试屏不算「开界面」**——它不放开鼠标抓取，这是核对过的行为，不是漏判。
+
+**构建与发布**
+
+- **`v*` tag 会连带重刷桌面包**：桌面 CI 的触发条件是 `v*`，一推就重跑那 10 个桌面包（约 18 分钟）并**覆盖 `SHA256SUMS.txt`**。所以安卓只发 `android-*`。
+- **Windows 的 `cargo check` 默认根本不编译 `cfg(target_os = "android")`**——`--target aarch64-linux-android` / `--target armv7-linux-androideabi` 那两遍才是编译门，32 位那遍尤其不能省。
+- **EGL / GL 常量填错不报错**，只在真机上回 `EGL_BAD_ATTRIBUTE`，和「这台硬件不支持」长得一模一样；数值口径一律以 NDK 头为准，不靠记忆。
+- **手写 `#[link]` 引一个目标上不存在的库**，后果是 `System.loadLibrary` 直接失败——启动器打不开，且没有任何 Java 层报错。所以包内 `.so` 的未解析符号要对着真机的导出表核一遍。
+- **整文件重写毁过分发站首页**：一次用 `open(p, "w")` 写卡片草稿，把 1,264 行的页面写成 15 行。改文档一律做定点替换，提交前看 `git diff --numstat`，删除行数量级不对就别提。
+- **判断许可不能只看文件头**：Amethyst 树里 `org/libsdl/app/SDLSurface.java` 头部写着 zlib，内容却 `import static org.lwjgl.glfw.CallbackBridge.windowWidth`——已经被改成耦合自己的 GPL 窗口层了。所以本仓库那份 SDL 胶水取自 SDL 上游原始 tag，而不是任何启动器的副本。
 
 ## 安装与装机闸门
 
-- 产物命名 `Aurora-Launcher-<版本>-<arm64|armv7|universal>-release.apk`，最低 Android 7.0（API 24）。安卓只发 **`android-*` tag**，不蹭桌面的 `v*`：`v*` 一推就触发桌面 CI，会把同一条 Release 里的 10 个桌面包重刷一遍并覆盖 `SHA256SUMS.txt`。
+- 产物命名 `Aurora-Launcher-<版本>-<arm64|armv7|universal>-release.apk`，最低 Android 7.0（API 24）。
 - APK 用仓库外的 keystore 签名（keystore 与口令不入库），并 `zipalign`；校验以 `SHA256SUMS.txt` 为准。包内 `versionName` 仍是三段 semver（Tauri 移动工具链的限制），分辨具体版本请看 SHA256。
-- Java 运行层不在 APK 里：由启动器按分发站的 `aurora-android-jre-index.json` 下载（append 新条目、不重排旧条目），分支副本与 `android-*` tag 只是兜底。
-- **装机前三道只在真机上才暴露的保险**，一道都不能省：`cargo check --target armv7-linux-androideabi`；按 NDK 头核对 EGL / GL 常量数值（填错不报错，只在真机上回 `EGL_BAD_ATTRIBUTE`，和「这台硬件不支持」长得一模一样）；把包内 `.so` 的未解析符号对着真机的导出表核一遍（手写 `#[link]` 引一个目标上不存在的库，后果是 `System.loadLibrary` 直接失败——启动器打不开，且没有任何 Java 层报错）。
+- Java 运行层不在 APK 里：由启动器按分发站的 `aurora-android-jre-index.json` 下载（append 新条目、不重排旧条目），仓内副本与 `android-*` tag 只是兜底。
+- **装机前三道只在真机上才暴露的保险**，一道都不能省：`cargo check --target armv7-linux-androideabi`；按 NDK 头核对 EGL / GL 常量数值；把包内 `.so` 的未解析符号对着真机的导出表核一遍。装机后按真机日志逐条对，对不上就当没通过。
 
 ## 从源码构建
 
@@ -87,7 +185,7 @@ cd src-tauri\gen\android
 ./gradlew.bat -P abiList=arm64-v8a -P archList=arm64 -P targetList=aarch64 assembleArm64Release
 ```
 
-原生层组件（自编的 `liblwjgl.so` / `libSDL3.so` / `liblwjgl_opengl.so` / `liblwjgl_stb.so` / `liblwjgl_vma.so` / flite 桩 / Vulkan 垫片）由 `scripts/` 下各自的打包脚本现编，脚本名见[来源与许可](#来源与许可)表；产出放进 `src-tauri/gen/android/app/src/main/jniLibs/<abi>/`，**这个目录整体是 gitignore 的**——本仓库不提交任何第三方二进制，新克隆必须先跑一遍这些脚本再 gradle。每颗产物出来后都过自检（导出符号集、`DT_NEEDED` 里不许出现 glibc soname、依赖闭合、入口符号齐备）。
+原生层组件（自编的 `liblwjgl.so` / `libSDL3.so` / `liblwjgl_opengl.so` / `liblwjgl_stb.so` / `liblwjgl_vma.so` / flite 桩 / Vulkan 垫片）由 `scripts/` 下各自的打包脚本现编，脚本名见[来源与许可](#来源与许可)表；产出放进 `src-tauri/gen/android/app/src/main/jniLibs/<abi>/`，**这个目录整体是 gitignore 的**——本仓库不提交任何第三方二进制，新克隆必须先跑一遍这些脚本再 gradle。每颗产物出来后都过自检（导出符号集、`DT_NEEDED` 里不许出现 glibc soname、依赖闭合、入口符号齐备）。改了 `src-tauri/gen/android` 下面的东西会让 `build.rs` 失效，那一趟是完整的 cargo release 重建（约 15 分钟），只跑 gradle 的话约 40–50 秒。
 
 ## 来源与许可
 
@@ -101,7 +199,7 @@ cd src-tauri\gen\android
 | | libffi | 官方 tarball `3.8.3`（SHA-256 `ec4eced4…`） | MIT | `scripts/libffi-pack.sh`：编 8 个目标后静态链进 `liblwjgl.so`，不单独出 `.so`——上游 LWJGL 只 vendored libffi 的**头**，而 `org.lwjgl.system.libffi.LibFFI` 的 `<clinit>` 无条件调 native 的 `FFI_TYPE_DOUBLE()` |
 | | `liblwjgl_vma.so` | LWJGL 3.4.3 自己 vendored 的 `vk_mem_alloc.h`（[VMA](https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator)） | MIT | `scripts/vma-pack.sh`：宏一个都不覆盖（`VMA_STATIC/DYNAMIC_VULKAN_FUNCTIONS = 0`），所以这颗不依赖 `libvulkan.so`；arm64 379,440 B |
 | | `libflite.so` / `libflite_cmu_us_kal16.so` | **不是真 flite**，本仓库自写的桩（[CMU Flite](https://www.speech.cs.cmu.edu/flite/) 仅作背景说明） | MIT | `scripts/flite-stub-pack.sh`：只按 `javap -p` 读到的符号名对齐；flite 放音走 OSS/ALSA，bionic 上两条都不存在 |
-| | `libaurora_vk_surface.so` | 本仓库自写的 Vulkan Surface 垫片 | MIT | `scripts/vk-surface-pack.sh`：内嵌 C 交叉编译两档，只 `dlopen` 真 loader 后转发，链接期不依赖 `libvulkan` |
+| | `libaurora_vk_surface.so` | 本仓库自写的 Vulkan Surface 垫片 | MIT | `scripts/vk-surface-pack.sh`：内嵌 C 交叉编译两档，只 `dlopen` 真 loader 后转发，链接期不依赖 `libvulkan`；arm64 产物 11,152 B、9 个 `vk*` 导出，自检里含「不许链 libvulkan」 |
 | **③ 官方发布物** | `libjnidispatch.so`（JNA） | [JNA](https://github.com/java-native-access/jna) `net.java.dev:jna:5.19.1` 的 **aar**（SHA-256 `b57125cb…`） | Apache-2.0（双许可里取 Apache） | 运行期从 Maven Central / 镜像取 aar，只抽这一颗 `.so` 并用 `-Djna.boot.library.path` 指过去；**不是我们编的**，也不改 Mojang 的 jar |
 | | 14 颗 bionic 组件库 | [Termux](https://github.com/termux/termux-packages) main 分支：OpenAL-soft 1.25.2-3（LGPL-2.1）、FreeType 2.15.0（FTL）、shaderc 2026.5-1、SPIRV-Cross 1.4.370.0、glslang 16.7.0、SPIRV-Tools 1.4.370.0（均 Apache-2.0）、libc++ 30、libpng / zlib / bzip2 / brotli | 各自许可 | `scripts/android-natives-pack.sh` 按**文件名 + SHA-256** 逐个钉死，只做「解包 + 改名 + 校验」，不改一个字节；打成 `aurora-natives-<abi>.zip` 作为**运行时组件包**按需下载，不进仓库、不进 APK |
 | | Java 运行层 | Mojang 官方 `javaRuntime` 清单（`all.json` → `manifest.json` → 逐文件 SHA-1） | Mojang 条款 | `scripts/jre-pack.py` 生成索引，启动器按清单校验下载，缓存在数据目录，可随时删 |
@@ -110,51 +208,50 @@ cd src-tauri\gen\android
 | | Amethyst-Android、PojavLauncher | [Amethyst](https://github.com/AngelAuraMC/Amethyst-Android) / [Pojav](https://github.com/PojavLauncherTeam/PojavLauncher) | LGPL-3.0 | 运行层目录布局、glvnd / Mesa / ANGLE 的组合方式与「哪一步会失败」的事实来源，**不含任何源码**；核实过的上游许可见[致谢](#致谢) |
 | | FlameLauncher-SDL3 | [FlameLauncher-SDL3](https://github.com/FlameLaunchers/FlameLauncher-SDL3) | AGPL-3.0 | 只作为「26.4+ 确实能在安卓真机上跑」的外部证据记录；**连它的补丁内容都没有读**，产物、脚本、补丁、Java 桩一件都没用（AGPL 比 GPL 更严，clean-room 优先） |
 
-两个必须看清的坑：
+两条界线：
 
-1. **判断许可不能只看文件头。** Amethyst 树里 `org/libsdl/app/SDLSurface.java` 头部写着 zlib，内容却 `import static org.lwjgl.glfw.CallbackBridge.windowWidth`——已经被改成耦合自己的 GPL 窗口层了。所以本仓库那份 SDL 胶水取自 SDL 上游原始 tag，而不是任何启动器的副本。同理 `gl4es` 是 GPL，档位表里那一格在自研线上永远只能显示「需要外部提供」。
-2. **注入层用到的两份外部资料，都只读不搬。** `android_input.rs` 里的事件结构布局照抄自 SDL3 公开头文件（zlib，来源与 tag 见上表），字段偏移与 `static assert` 一起进测试；MC 的分派表来自对 `SDLEventHandler.pollEvents()` 的 `javap -c` 只读分析。两者都不构成对 Mojang 二进制或任何启动器源码的衍生分发——本仓库不分发游戏本体，也不改它的字节码。
+1. **注入层用到的两份外部资料，都只读不搬。** `android_input.rs` 里的事件结构布局照抄自 SDL3 公开头文件（zlib，来源与 tag 见上表），字段偏移与 `static assert` 一起进测试；MC 的分派表来自对 `SDLEventHandler.pollEvents()` 的 `javap -c` 只读分析。两者都不构成对 Mojang 二进制或任何启动器源码的衍生分发——本仓库不分发游戏本体，也不改它的字节码。
+2. **同理 `gl4es` 是 GPL**，档位表里那一格在自研线上永远只能显示「需要外部提供」，不能内嵌。
 
 唯一需要按 LGPL 额外口径处理的是 OpenAL-soft（`libopenal.so`）：它属于「可动态替换的库」，落地要保持独立 `.so` 可替换并随包给出上游来源与许可证声明——这也是它作为运行时组件包、而不是直接内置进 APK 的原因之一。
 
 ## 自研内容
 
-下面这些**没有可抄的上游**，是本项目一行行写出来的（全部 MIT）：
+下面这些**没有可抄的上游**，是本项目一行行写出来的（全部 MIT；行数按 2027-01-01 实点）：
 
-- **触屏 → SDL 注入层** `src-tauri/src/android_input.rs` **1,589 行 / 15 个单元测试**：`SDL_Event` 的 128 字节联合体与七类事件的字段偏移、三条状态通道的同时喂入、绝对 + 相对双写、27 条动作目录与分组、34 个候选绑定、覆盖表 JSON 往返（只存与默认不同的条目）、坏条目丢弃而不是整份失效、摇杆向量到方向的死区折算、按住集合差分、拖动步长钳制与余数累积、`SDL_malloc` 文本所有权交接，以及 16 个 JNI 入口。
-- **屏上按键层** `src-tauri/gen/android/app/src/main/java/com/aurora/launcher/AuroraInputOverlay.kt` **998 行**：单个自绘 `View` 盖在 `SDLSurface` 之上（不引第三方控件库），两种模式的按钮几何与缩放、多点触控分流（摇杆 / 转视角 / 拖光标 / 双指滚轮各认一个 pointerId）、`nativeWindowSize()` 实测值换算 View → 窗口像素、操作面板与选键对话框、聊天 / 指令输入框与常用指令预设、常驻诊断行。
+- **触屏 → SDL 注入层** `src-tauri/src/android_input.rs` **1,870 行 / 17 个单元测试**：`SDL_Event` 的 128 字节联合体与七类事件的字段偏移、三条状态通道的同时喂入、绝对 + 相对双写、27 条动作目录与分组、34 个候选绑定、覆盖表 JSON 往返（只存与默认不同的条目）、坏条目丢弃而不是整份失效、摇杆向量到方向的死区折算、按住集合差分、拖动步长钳制与余数累积、`SDL_malloc` 文本所有权交接、窗口抓取状态按位打包给浮层，以及 16 个 JNI 入口。
+- **屏上按键层** `src-tauri/gen/android/app/src/main/java/com/aurora/launcher/AuroraInputOverlay.kt` **1,142 行**：单个自绘 `View` 盖在 `SDLSurface` 之上（不引第三方控件库），两种模式的按钮几何与缩放、多点触控分流（摇杆 / 转视角 / 拖光标 / 双指滚轮各认一个 pointerId）、`nativeWindowSize()` 实测值换算 View → 窗口像素、操作面板与选键对话框、聊天 / 指令输入框与常用指令预设、常驻诊断行，以及开界面自动换档 + 焦点守卫。
 - **安卓启动链**（桌面端不存在对应物）：
   | 文件 | 行数 | 自研点 |
   | --- | --- | --- |
   | `src-tauri/src/android_runtime.rs` | 1,477 | 设备能力探针（SELinux / W^X / ABI / API level / dlopen 真实行为）、JRE 组件包下载与校验、dlopen 预检的不动点迭代 |
-  | `src-tauri/src/android_boot.rs` | 1,365 | `dlopen libjvm.so` + `JNI_CreateJavaVM`（含 `sys_props` 全量下发、LWJGL 属性层、Vulkan 垫片的装载与回退） |
-  | `src-tauri/src/android_crash_witness.rs` | 911 | 原生侧崩溃目击者：寄存器读取按架构分（aarch64 `mcontext_t` vs armv7 `sigcontext`），把崩溃点还原成「哪颗 `.so` + 文件偏移」并原样串接上一个 handler |
+  | `src-tauri/src/android_boot.rs` | 1,729 | `dlopen libjvm.so` + `JNI_CreateJavaVM`（含 `sys_props` 全量下发、LWJGL 属性层、Vulkan 垫片的装载与回退、内置 `launchMechanism=FORK`、低负载 `options.txt` 预设、JIT 档位） |
+  | `src-tauri/src/android_crash_witness.rs` | 1,302 | 原生侧崩溃目击者：寄存器读取按架构分（aarch64 `mcontext_t` vs armv7 `sigcontext`），把崩溃点还原成「哪颗 `.so` + 文件偏移」并原样串接上一个 handler，另含 `aurora-sigwatch` 处置看守线程 |
   | `src-tauri/src/handoff.rs` | 786 | `.mrpack` 导出、`content://` 转发、`ACTION_VIEW` 交接给外部运行层 |
   | `src-tauri/src/android_renderer.rs` | 726 | 六个渲染档位的数据表与回退顺序（Mesa Zink / Turnip / llvmpipe / ANGLE / GL4ES） |
   | `src-tauri/src/android_gl.rs` | 693 | 「渲染自测」：Rust 自己握 EGL 上下文把颜色真正上屏几帧，用来把「这台机器有没有可用的 GL」和「游戏起不起得来」分成两件事量 |
   | `src-tauri/src/android_sdl.rs` | 158 | `SDL_main` 的落点，游戏 boot 跑在 SDL 的 SDLThread 上 |
-  | `SdlMinecraftActivity.kt` | 190 | 只填 SDL 的四个钩子（库顺序、入口函数名、Surface 由父类建、方向钉死）+ 16 个 JNI 声明与注入层挂载 |
-- **前端与后端**：`src-tauri/src/` 30 个文件 / **38,214 行**，桌面 `cargo test` 全绿才出包（其中包含安卓线的映射与启动链测试）。界面是 React 19 自写，无 UI 框架。
+  | `SdlMinecraftActivity.kt` | 197 | 只填 SDL 的四个钩子（库顺序、入口函数名、Surface 由父类建、方向钉死）+ 16 个 JNI 声明与注入层挂载 |
+- **前端与后端**：`src-tauri/src/` 30 个文件 / **39,253 行**，桌面 `cargo test` 全绿才出包（254 passed / 5 ignored，其中包含安卓线的映射与启动链测试）。界面是 React 19 自写，无 UI 框架。
 - **构建脚本**：`scripts/` 下的原生层打包与运行层索引脚本（`lwjgl-core-pack.sh` / `libffi-pack.sh` / `vma-pack.sh` / `flite-stub-pack.sh` / `vk-surface-pack.sh` / `android-natives-pack.sh` / `jre-pack.py`），每颗产出后自带符号与依赖自检。
 - **文档**：`docs/wiki/` 101 篇实现文档，其中安卓那条链单独一页（见[文档与 Wiki](#文档与-wiki)）。
 
 ## 文档与 Wiki
 
-- **[实例与启动管线 / 安卓启动链与进程内 JVM](<docs/wiki/实例与启动管线/安卓启动链与进程内 JVM.md>)** 是本分支的主文档：`dlopen libjvm.so` 的六阶段记账、六个渲染档位的依据与来源、SDL 窗口层（S1/S2/S3）的取舍与符号实测口径、LWJGL 属性层四堵墙（默认分配器 / `user.dir` / OpenGL 上下文 API / libffi）的根因与修法、横屏那条链的三头对账，以及从 selftest 到最新一轮每一版真机包跑到的位置和对应的 logcat 原文。本 README 的每一句「真机上量出来」都出自那页。
-- 在线版：<https://aurora.qlm.org.cn/wiki/>，GitHub Wiki 镜像 <https://github.com/xcqm12/aurora-launcher/wiki>。
+- **[实例与启动管线 / 安卓启动链与进程内 JVM](<docs/wiki/实例与启动管线/安卓启动链与进程内 JVM.md>)** 是本仓库的主文档：`dlopen libjvm.so` 的六阶段记账、六个渲染档位的依据与来源、SDL 窗口层（S1/S2/S3）的取舍与符号实测口径、LWJGL 属性层四堵墙（默认分配器 / `user.dir` / OpenGL 上下文 API / libffi）的根因与修法、横屏那条链的三头对账、posix_spawn 那笔根因账，以及从 selftest 到最新一轮每一版真机包跑到的位置和对应的 logcat 原文。本 README 的每一句「真机上量出来」都出自那页。
+- 在线版：<https://aurora.qlm.org.cn/wiki/>（分发站是从本仓库的 `docs/wiki/` 部署的，这一份始终最新）。GitHub Wiki 镜像目前仍在桌面仓：<https://github.com/xcqm12/aurora-launcher/wiki>。
 - 文档源在 `.qoder/repowiki/`（RepoWiki 生成 + 人工修订），`scripts/export-wiki.py` 导出成 `docs/wiki/`（**注意它会先清空 `docs/wiki`**），`scripts/publish-github-wiki.py` 发布到 GitHub Wiki；`server/distribution-site/wiki/` 是分发站产物（gitignore，不进仓库）。
+- 拆仓之后要注意：`publish-github-wiki.py` 里的 `REPO` 常量决定源码锚点指向哪个仓，默认仍是桌面仓；要发布安卓线自己的 wiki 镜像，用 `AURORA_WIKI_REPO=xcqm12/aurora-launcher-android` 覆盖，否则安卓那几个文件的 `blob/main` 链接会指向桌面仓里不存在的路径。
 - 其他：[RELEASE_NOTES.md](RELEASE_NOTES.md)（全部版本更新记录）、[server/distribution-site/](server/distribution-site/)（分发站源码，含安卓运行层索引）。
 
 ## 已知限制
 
-- **整条安卓线是实验状态**。arm64 已经真机进到第一人称世界、能挖能开物品栏，默认档就是 HotSpot 的分层编译（F3 读到 64 fps，见下面那两条）；armv7 仍按实验对待、不当可用版本发布（32 位那条线的产物尚未按同一套闸门重跑一遍，手边这台 M2006C3LC 的 `abilist` 是 `armeabi-v7a,armeabi`，连 arm64 包都装不进去）。
+- **整条安卓线是实验状态**。arm64 已经真机进到第一人称世界、能挖能开物品栏、默认档就是分层编译；armv7 仍按实验对待、不当可用版本发布（32 位那条线的产物尚未按同一套闸门重跑一遍；另一台对照机 M2006C3LC 是纯 32 位用户态，连这个 arm64 包都装不进去，所以 armv7 的真机验证目前根本没有第二台设备可做）。
 - 一个进程只能有一个 JVM：换 Java 大版本（26.4.1 要 25、老版本要 21）要把启动器从最近任务里划掉重开。手机灭屏后系统随时回收后台进程，进程内 JVM 被判死同样只能划掉重开。
 - 重打包的安卓 JRE 里**没有 `cacerts`**（Termux 把信任库放在 `ca-certificates` 包里），HTTPS 会在握手前抛 `trustAnchors` 异常，修法与 JNA aar 同一路子。
-- **JIT 那一发 SIGSEGV 已经定位，根因不在 JIT**。致死那一发的三十行之前有这条链（`tier-g1-tiered.log` 14:06:53.767）：JNA 在 `Looking for library 'flite'` 的引导里 `Runtime.exec` → `libjava.so (Java_java_lang_ProcessImpl_forkAndExec)` → `libandroid-spawn.so` → `libsigchain.so (sigaction)` → `Setting SIGSEGV to SIG_DFL`。安卓的 `posix_spawn` 是 **vfork 语义**，`exec` 之前那段父子共用同一张信号表，所以子进程把 SIGSEGV 设成默认动作，改的是**父进程**的处置；之后一发本来 HotSpot 会自己挪 pc 修掉的轮询缺页没人接，libsigchain 只能打 `reverting to SIG_DFL handler for signal 11`。`-Xint` 不发这类缺页，所以只有它活得下来——「一开 JIT 就死」六轮都是这一件事。两道修：`android_boot.rs` 内置注入 `-Djdk.lang.Process.launchMechanism=FORK`（真 fork 的子进程碰不到父进程那张表，装机后 `libandroid-spawn.so` 在这份包里一次都没被加载），以及 `aurora-sigwatch` 线程 10 ms 查一次处置、真被改回去就按装机那份装回（封顶 16 次，`debug.aurora.sigwatch=0` 关掉）。四计数对照（同一台机）：默认分层 5 次改写 / 6 次 reverting / 5 次 signal 11 退场；只编译 server+world 那轮侥幸只撞一次改写没死；仍走 posix_spawn 但看守开着的那轮 `sig 11 的处置被改成 0x0，已按装机那份装回（第 1 次）` 隔 13 ms、后续进世界成功；内置 FORK 之后是 0 / 0 / 0 / 0。A/B 开关 `debug.aurora.witness=0` 留着当对照组。
-- **出厂档因此从 `-Xint` 换回分层编译**（`ANDROID_JIT_DEFAULT` 现在是空串 = 什么都不注入、走 VM 默认）。判据是屏幕不是日志：属性一个都没设的常规启动，回执 `java.vm.info=mixed mode`，F3 读到 `64 fps` / `Server: Integrated @ 6.6/50.0 ms`，同机四轮是 `65 / 59 / 64 / 60 fps`、`6.2 / 6.6 / 5.5 / 7.0 ms`；把 Vulkan surface 垫片每帧两行的日志去掉之后（渲染线程上的 `__android_log_print` 本身就是开销，那一档稳定游玩时约 128 行/秒、占整份 logcat 的 18%），同一屏读到的是 **`79 fps` / `Server: Integrated @ 5.1/50.0 ms`**。解释模式仍能用品质口之外的属性拿回来（`setprop debug.aurora.jvmopts -Xint`）做对照，它的读数是 `7 fps` / `Server: Integrated @ 100.9/50.0 ms` / `Performance Impactors: JIT: Off`。画质这条确实见底了：`options.txt` 的手机预设把 `renderDistance`、`simulationDistance` 压到 2，`graphicsPreset=fast`，云 / AO / 实体阴影 / 雾 / 透明度 / 树叶全关，mipmap 0、各向异性 0、`biomeBlendRadius 0`、粒子 min、vsync off。另注：`T: 120 (mailbox) @120Hz` 是同步模式与刷新率不是帧率；`dumpsys gfxinfo com.aurora.launcher` 量到的是**应用 UI 层**的帧（对应层是 `VRI-com.aurora.launcher/…MainActivity`），别拿它当游戏帧率。
 - 横屏是「钉死」而不是「跟随」：手机倒过来拿时画面不会跟过去——这与 swapchain 真的能重建之前能做到的上限一致。
-- 屏上操作层已经**真机玩到了**：默认分层编译那一档从主菜单进世界、`加载地形中` 之后是第一人称画面，一轮里 `exited due to signal 11` 为 0；`破坏` 按下去有反应，`背包` 打开的是生存物品栏。同一次排查里「屏上点背包没反应」**不是注入坏了**——设备上存着一份把 背包 映射到 T 的旧覆盖，而 T 已经是「聊天」，`restoreKeymap()` 照单恢复持久化值，默认键 E 就被盖掉了。清掉之后日志里是 `映射 背包 → E`，状态行从 `改过的键=1` 回到 `改过的键=0`。为了避免再出现「屏上写的键按下去没反应」，键帽现在把**这颗实际发的键**印在右上角（`背包 E`、`丢弃 Q`、`调试屏 F3`…），动作目录读不到时只显示中文名、不瞎猜一个键；这条口径由 `interface_chips_show_the_key_the_game_actually_uses` 钉住。角标那条随 perf2 出包，模拟器上装成功，但**真机游戏里那颗角标的显示效果仍未单独复核过**（本轮复核的是自动切指针那一条，见下一项）——判定口径不变。
-- **开合成台 / 背包时浮层自动切到指针模式**：摇杆档里一次点击是「拖镜头」（`lookId` 分支），菜单根本点不动，所以界面得换成绝对定位的鼠标指针。判据不读 MC，读 SDL 的窗口状态——`MouseHandler.grabMouse` 开界面时会放开鼠标，Rust 侧把 `nativeWindowGrab()` 的位打包给浮层（bit1 拿到窗口、bit4/bit16 两个查询符号解析到 / 为真、bit8 抓鼠标），这台设备上真起作用的是 **relative mode（bit 16）**，只看 `SDL_GetWindowMouseGrab` 永远判不出来，所以两者取或。起步还有一条校准：**没在这台设备上见过「抓着」之前先落指针模式**，否则浮层停在摇杆档连菜单都点不动（第一版就是这么失败的）。真机回执：`还没见过这台设备抓鼠标，先切指针模式让菜单点得动（位=0x7）` → `第一次看到窗口抓鼠标（位=0x17），界面自动切指针开始生效` → 四对 `界面开（抓鼠标位=0x7…）` / `界面关（抓鼠标位=0x17…）`，截图里合成台九格对应角标「指针」、ESC 之后回到「操作」。角标手动点一下会置 `autoFollowGui=false` 脱离自动，免得玩家刚按下「操作」又被界面事件抢回去。
+- Vulkan Surface 垫片里除了 transform 那部分之外还有 extent 重写，**这一半还没做过 A/B 证明它是否必需**（收窄成只改 transform 的对照包已排进下一轮，另加 `debug.aurora.vksurf` 开关）。
+- 键帽右上角那颗角标的**显示效果**在真机游戏里还没单独复核过（自动切指针那条已经复核，见上面）——按本仓库的口径，没上屏验证过的东西一律写成「已实现」，不写成「已可用」。
 - 要真玩整合包，当前推荐路线仍是「`.mrpack` → 手机上的 FCL / Zalith / Amethyst」，启动器负责导出与交接。
 
 ## 致谢
@@ -165,13 +262,14 @@ Aurora 依赖并受益于以下开源项目与公共服务（排名不分先后�
 - [LWJGL](https://github.com/lwjgl/lwjgl3)（BSD-3-Clause）— 属性层与绑定面的形状是照着它读的；`liblwjgl.so` 由 `scripts/lwjgl-core-pack.sh` 从 tag `3.4.3` 交叉编译。
 - [libffi](https://github.com/libffi/libffi)（MIT）、[VulkanMemoryAllocator](https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator)（MIT，AMD）、[FreeType](https://git.savannah.gnu.org/cgit/freetype.git)（FTL）、[shaderc](https://github.com/google/shaderc) / [glslang](https://github.com/KhronosGroup/glslang) / [SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross) / [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools)（Apache-2.0）、[OpenAL-soft](https://kcat.strangesoft.net/openal.html)（LGPL-2.1）、[zlib](https://zlib.net/) / [bzip2](https://sourceware.org/bzip2/) / [brotli](https://github.com/google/brotli) / [libpng](https://libpng.sourceforge.io/)。
 - [Termux](https://github.com/termux/termux-packages) — 14 颗 bionic 组件库的来源；「安卓 Java 运行层怎么组织目录」这一整套口径也出自它。
-- [Java Native Access (JNA)](https://github.com/java-native-access/jna)（Apache-2.0 / LGPL-2.1 双许可，取 Apache-2.0）— 安卓上用的是 JNA **自己发布**的 aar 产物，不是我们编的。
+- [Java Native Access (JNA)](https://github.com/java-native-access/jna)（Apache-2.0 / LGPL-2.1 双许可，取 Apache-2.0）— 安卓上用的是 JNA **自己发布**的 aar 产物，不是我们编的。讽刺的是它同时也是那发「JIT 段错误」的引信（`Looking for library 'flite'` 的引导里 `Runtime.exec`），见[修复了哪些问题](#修复了哪些问题)。
 - [Rust](https://www.rust-lang.org/) 与 [`jni` crate](https://github.com/jni-rs/jni-rs)（MIT / Apache-2.0）、[cargo](https://doc.rust-lang.org/cargo/) 及整个开源工具链；[Tauri](https://tauri.app/) 移动工具链提供 APK 工程骨架与生成胶水。
 - [Android NDK](https://developer.android.com/ndk)（BSD-style）与 [Khronos Vulkan](https://www.khronos.org/vulkan/) / [OpenGL](https://www.khronos.org/opengl/) / [EGL](https://www.khronos.org/egl/) 规范 — 常量的数值口径以 NDK 头为准，不靠记忆。
 - [Mojang Studios](https://www.minecraft.net/) — 官方版本清单、`javaRuntime` 清单与 asset 索引让这一切有可校验的地基；输入契约与原生库清单是对其发布的 client jar 做**只读**字节码分析得到的，本项目不分发也不修改游戏本体。
 - **安卓路线上的同行**：[FoldCraftLauncher](https://github.com/FCL-Team/FoldCraftLauncher)、[ZalithLauncher2](https://github.com/ZalithLauncher/ZalithLauncher2)、[Amethyst-Android](https://github.com/AngelAuraMC/Amethyst-Android)、[PojavLauncher](https://github.com/PojavLauncherTeam/PojavLauncher)、[MojoLauncher](https://github.com/MojoLauncher/MojoLauncher)、[FlameLauncher-SDL3](https://github.com/FlameLaunchers/FlameLauncher-SDL3) — 这几家踩过的坑是本项目最有价值的事实来源；按[来源与许可](#来源与许可)那条界线，**只吸收事实、不搬代码**（AGPL 那家连补丁内容都没读）。已核实：FCL / Zalith 为 GPL-3.0，Amethyst / Pojav 为 LGPL-3.0——这也正是「不能内嵌别人的运行层」这条结论的依据。
 - 国内可达的构建镜像：[Maven Central via Aliyun](https://maven.aliyun.com/repository/central/)、[Huawei Cloud](https://repo.huaweicloud.com/repository/maven/)、[Gradle wrapper 镜像](https://mirrors.huaweicloud.com/gradle/)，按可达性依次尝试。
 - 分发与验证用的自建基础设施：aurora.qlm.org.cn（静态站、运行层索引、moddb 签名链）与边缘代理，运维记录在 `server/`。
+- 还有那位一直把手机借出来跑真机轮次、并且要求「屏幕上没画面就不许说它能用」的测试者——这条线的每一句结论都是这么被逼出来的。
 
 ## 免责声明
 

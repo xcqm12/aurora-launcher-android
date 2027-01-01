@@ -662,8 +662,10 @@ nav a.link.cur::after{width:100%}
     <div class="reveal">
       <span class="eyebrow" style="color:#8ff0c8">ANDROID</span>
       <h2 class="sec">安卓线 · 手机进程内直接跑 26.4.1</h2>
-      <p class="sec-sub">这一条线只走自己的分支（<code>aurora-launcher-android</code> + <code>android-*</code> 版本），
-      不进桌面版的功能表。下面每张卡都标了状态：<b>真机量过的</b>把日志与截图数值写在原地，
+      <p class="sec-sub">这一条线已经拆成<b>独立仓库</b>：GitHub
+      <a href="https://github.com/xcqm12/aurora-launcher-android" target="_blank" rel="noopener">xcqm12/aurora-launcher-android</a>
+      · Gitee <a href="https://gitee.com/xcqmtd/aurora-launcher-android" target="_blank" rel="noopener">xcqmtd/aurora-launcher-android</a>，
+      只发 <code>android-*</code> 版本，不进桌面版的功能表。下面每张卡都标了状态：<b>真机量过的</b>把日志与截图数值写在原地，
       <b>只写完代码的</b>写「已实现 · 未真机验证」——没上过屏的东西不当成能用。</p>
     </div>
     <div class="dl-grid reveal d1">
@@ -745,7 +747,7 @@ nav a.link.cur::after{width:100%}
         <code>第一次看到窗口抓鼠标（位=0x17），界面自动切指针开始生效</code> → 四对
         <code>界面开（抓鼠标位=0x7）</code> / <code>界面关（抓鼠标位=0x17）</code>，截图里合成台九格对应角标
         「指针」、ESC 之后回到「操作」；角标手动点一下会脱离自动跟随，
-        免得玩家刚按下「操作」又被界面事件抢回去。</small>
+        免得玩家刚按下「操作」又被界面事件抢回去。这一档还补了<b>焦点守卫</b>：上一版把「放开鼠标」直接当成「玩家开了界面」，一发系统通知就误切档（<code>15:21:37.701 FocusPlugin onNotificationPosted</code> 之后 <b>1 ms</b> 打出 <code>界面开（抓鼠标位=0x7）</code>，摇杆白闪一秒）；现在窗口没焦点时这个信号不作数，复测一轮 210 条通知事件，与 <code>界面开</code> 最近的两条相差 <b>0.894 / 0.423 秒</b>，没再贴脸出现。</small>
       </div>
 
       <div class="dl">
@@ -809,7 +811,7 @@ nav a.link.cur::after{width:100%}
         <code>android-project</code> 里那份原始 Java 胶水（署名即可）、以及按需下载的 bionic 上游包。
         FCL / Zalith（GPL-3.0）与 Amethyst / Pojav（LGPL-3.0）的代码<b>一行都不复制、也不内嵌运行层</b>；
         同类做法只吸收「可核对的事实」，AGPL 项目的补丁内容连看都不看。
-        安卓线代码只待在自己的分支，不占用桌面版的 <code>v*</code> tag。</small>
+        安卓线代码只待在自己的仓库（桌面仓的分支列表里已经没有它），不占用桌面版的 <code>v*</code> tag。</small>
       </div>
     </div>
     <div class="note reveal d2">
@@ -817,7 +819,12 @@ nav a.link.cur::after{width:100%}
       <code>check-native-deps.sh &lt;apk&gt; &lt;abi&gt;</code> + <code>gate-0758.sh &lt;apk&gt;</code>
       三道（导出面、静态依赖、胶水符号数、垫片不许链 <code>libvulkan.so</code>），装之后按真机日志逐条对，
       对不上就当没通过。完整过程、每一轮的原文日志与踩坑记录都在
-      <a href="wiki/">Wiki 的「安卓启动链与进程内 JVM」</a>那一页。
+      <a href="wiki/">Wiki 的「安卓启动链与进程内 JVM」</a>那一页。<br>
+      <b>代码仓库（2027-01-01 从桌面仓的分支拆成独立仓）：</b>
+      <a href="https://github.com/xcqm12/aurora-launcher-android" target="_blank" rel="noopener">GitHub</a> ·
+      <a href="https://gitee.com/xcqmtd/aurora-launcher-android" target="_blank" rel="noopener">Gitee 镜像</a> ·
+      <a href="https://github.com/xcqm12/aurora-launcher-android/blob/main/README.md" target="_blank" rel="noopener">README（来源与许可 / 自研内容 / 修复了哪些问题 / 踩到了什么坑）</a> ·
+      <a href="download/runtimes/android/aurora-android-jre-index.json">安卓 Java 运行层索引</a>。
     </div>
   </section>
 
