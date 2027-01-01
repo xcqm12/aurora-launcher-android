@@ -955,7 +955,7 @@ library: JNA temporary directory '/data/data/com.termux/files/usr/tmp' does not 
 （`<game>/tmp`），`android_boot` 在算属性清单时 `create_dir_all` 之后同时下发
 `java.io.tmpdir` 与 `jna.tmpdir`，后者钉住是防 JNA 按自己的探测再挑回那个不存在的路径。
 
-改动落在 [android_boot.rs](../../../src-tauri/src/android_boot.rs) 的属性清单那一段（`sys_props`），
+改动落在 [android_boot.rs](../../src-tauri/src/android_boot.rs) 的属性清单那一段（`sys_props`），
 **不是**桌面用的 `prepare()`。这个区分是当场踩出来的：先前误把 `-D` 加进 `prepare()`，
 桌面启动会一并跟着改临时目录，而进程内那条链根本不读 `prepare()` 的参数——
 安卓侧的 `-D` 只能走 `sys_props`，因为进程内没有命令行，只有 `JavaVMInitArgs` 和 `setProperty`。

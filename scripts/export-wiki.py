@@ -27,10 +27,10 @@ MD_OUT = ROOT / "docs" / "wiki"
 SITE_OUT = ROOT / "server" / "distribution-site" / "wiki"
 ASSETS = ROOT / "server" / "distribution-site" / "wiki-assets"
 
-REPO = "xcqm12/aurora-launcher"
-# 站内 blob 链接指向的分支。安卓线（`android_renderer.rs` 等）只在
-# `aurora-launcher-android` 上存在，从那条分支发布时要 AURORA_WIKI_BRANCH 指过去，
-# 否则页脚的源码链接会 404。
+# 安卓线拆成独立仓之后，源码锚点要指回文件真正所在的那个仓；默认仍是桌面仓。
+REPO = os.environ.get("AURORA_WIKI_REPO", "xcqm12/aurora-launcher")
+# 站内 blob 链接指向的分支。安卓线拆仓之后它的默认分支就叫 `main`，一般只需改
+# `AURORA_WIKI_REPO`；留在这里是给「同一份导出要指到别的分支」用的。
 BRANCH = os.environ.get("AURORA_WIKI_BRANCH", "main")
 SITE = "https://aurora.qlm.org.cn"
 
