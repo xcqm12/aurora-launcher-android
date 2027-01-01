@@ -20,9 +20,11 @@ Android 上直接 `dlopen libjvm.so` 起**进程内 JVM** 跑 Minecraft 26.4.1 �
 - **窗口层成立**：自编 bionic 版 `libSDL3.so` + 原样 vendor 的 SDL 官方 Java 胶水，真机日志 `Created window using SDL video driver: android`。游戏 boot 跑在 SDL 的 `SDLThread` 上，`SDL_CreateWindow` / 上下文切换 / 渲染循环同线程——这是桌面端的形状。
 - **第一帧真的上屏了**：整条链路跑到主菜单——系统 Vulkan 可用、swapchain 建成、全景在转、触摸有响应、`SDLThread` 持续高 CPU。代价是启动器必须自己补做 26.x 的 asset 预取：26.x 用 LinkFS 把 `assets/objects` 挂成只读、游戏自己不下东西，所以由启动器按版本清单先下齐。
 - **横屏在真机上改对了**：钉死方向（清单 + `setOrientationBis` 都固定 landscape）只是第一层；第二层是本仓库自写的 Vulkan Surface 垫片，只拦 LWJGL 与 `SDL_Vulkan_LoadLibrary` 的取址入口，把 `currentTransform` 归一成 `IDENTITY`、`supportedTransforms` 收窄到只剩 `IDENTITY`，让游戏没有「需要预旋转」这个选项。改写前后的原始值都进 logcat（前缀 `aurora-vksurf`）。
-- **崩溃可见性**：这条路上一切可见性通道都被 ROM 掐着（crash buffer 空、无 dropbox、`run-as` 不可用、hs_err 默认落在 CWD `/`），所以自己在原生侧接信号（`sigaltstack` + `sigaction`），解析 `/proc/self/maps` 把现场还原成「哪颗 `.so` + 文件偏移」。
+- **崩溃可见性**：这条路上一切可见性通道都被 ROM 掐着（crash buffer 空、无 dropbox、`run-as` 不可用、hs_err 默认落在 CWD `/`），所以自己在原生侧接信号（`sigaltstack` + `sigaction`），解析 `/proc/self/maps` 把现场还原成「哪颗 `.so` + 文件偏移」。判据是「交回原 handler 前后 pc 有没有被挪走」而不是「调用返回了没有」——HotSpot 的 safepoint 轮询与隐式空检查本来就是靠改现场恢复再正常返回的，旧判据把这类可恢复信号当成死局补一发 `_exit(139)`，round D 那 22 次「崩」其实是启动器杀的。
 
-**本轮新增、尚未在真机上跑过的一层**（编译与静态验证都过了，见[这一层怎么验的](#这一层怎么验的)）：屏上虚拟按键、鼠标指针、可自定义的键盘 / 鼠标映射，以及把「当前能做哪些操作」直接列在屏幕上。按本仓库的口径，没上屏验证过的东西一律写成「已实现」，不写成「已可用」。
+**本轮新增、真机只验了一半的一层**（编译与静态验证都过了，见[这一层怎么验的](#这一层怎么验的)）：屏上虚拟按键、鼠标指针、可自定义的键盘 / 鼠标映射，以及把「当前能做哪些操作」直接列在屏幕上——这一层的**绘制**已经在真机截图里确认（芯片、面板、诊断行都在），**点下去的效果**还没有，因为那一档 JIT 还没活到出帧。按本仓库的口径，没上屏验证过的东西一律写成「已实现」，不写成「已可用」。
+
+同一轮还加了**低负载 `options.txt` 预设**：第一次启动时按《Minecraft》自己的写格式（`键:值`，读侧是 `Splitter.on(':').limit(2)`）补 20 项手机友好的值，其中 `inactivityFpsLimit:minimized` 是关键的一条——默认值 `afk` 会让游戏在 60 秒没有输入时把帧率上限压到 `min(framerateLimit, 30)`、600 秒压到 10，手机上「盯着屏幕看两秒就变幻灯片」就是它。预设**只补玩家没设过的键**，且靠一个 stamp 文件保证覆盖只发生一次；要关掉对照：`setprop debug.aurora.lowload 0`，要强制重来：`force`。
 
 ## 屏上操作层（虚拟按键 + 鼠标指针）
 
@@ -120,7 +122,7 @@ cd src-tauri\gen\android
 下面这些**没有可抄的上游**，是本项目一行行写出来的（全部 MIT）：
 
 - **触屏 → SDL 注入层** `src-tauri/src/android_input.rs` **1,589 行 / 15 个单元测试**：`SDL_Event` 的 128 字节联合体与七类事件的字段偏移、三条状态通道的同时喂入、绝对 + 相对双写、27 条动作目录与分组、34 个候选绑定、覆盖表 JSON 往返（只存与默认不同的条目）、坏条目丢弃而不是整份失效、摇杆向量到方向的死区折算、按住集合差分、拖动步长钳制与余数累积、`SDL_malloc` 文本所有权交接，以及 16 个 JNI 入口。
-- **屏上按键层** `src-tauri/gen/android/app/src/main/java/com/aurora/launcher/AuroraInputOverlay.kt` **794 行**：单个自绘 `View` 盖在 `SDLSurface` 之上（不引第三方控件库），两种模式的按钮几何与缩放、多点触控分流（摇杆 / 转视角 / 拖光标 / 双指滚轮各认一个 pointerId）、`nativeWindowSize()` 实测值换算 View → 窗口像素、操作面板与选键对话框、聊天 / 指令输入框与常用指令预设、常驻诊断行。
+- **屏上按键层** `src-tauri/gen/android/app/src/main/java/com/aurora/launcher/AuroraInputOverlay.kt` **998 行**：单个自绘 `View` 盖在 `SDLSurface` 之上（不引第三方控件库），两种模式的按钮几何与缩放、多点触控分流（摇杆 / 转视角 / 拖光标 / 双指滚轮各认一个 pointerId）、`nativeWindowSize()` 实测值换算 View → 窗口像素、操作面板与选键对话框、聊天 / 指令输入框与常用指令预设、常驻诊断行。
 - **安卓启动链**（桌面端不存在对应物）：
   | 文件 | 行数 | 自研点 |
   | --- | --- | --- |
@@ -145,12 +147,13 @@ cd src-tauri\gen\android
 
 ## 已知限制
 
-- **整条安卓线是实验状态**。arm64 已经跑到主菜单，armv7 仍按实验对待、不当可用版本发布（32 位那条线的产物尚未按同一套闸门重跑一遍）。
+- **整条安卓线是实验状态**。arm64 已经真机进到第一人称世界、能挖能开物品栏，但只有解释模式那一档出帧；armv7 仍按实验对待、不当可用版本发布（32 位那条线的产物尚未按同一套闸门重跑一遍，手边这台 M2006C3LC 的 `abilist` 是 `armeabi-v7a,armeabi`，连 arm64 包都装不进去）。
 - 一个进程只能有一个 JVM：换 Java 大版本（26.4.1 要 25、老版本要 21）要把启动器从最近任务里划掉重开。手机灭屏后系统随时回收后台进程，进程内 JVM 被判死同样只能划掉重开。
 - 重打包的安卓 JRE 里**没有 `cacerts`**（Termux 把信任库放在 `ca-certificates` 包里），HTTPS 会在握手前抛 `trustAnchors` 异常，修法与 JNA aar 同一路子。
-- 目前仍有一个 JIT 生成代码里的 SIGSEGV 未定位，所以进程内启动强制带 `-Xint`（解释模式下那发崩溃整发消失）。
+- **JIT 那一发 SIGSEGV 仍未定位，所以 `-Xint` 现在是代码里的内置默认**，不再只是设备上的一条属性。三轮真机对照（每轮只改一个变量）：属性清空走 VM 默认分层编译 → 能走到 `Created window using SDL video driver: android` 与 `Reloading ResourceManager`，随后 `Zygote: Process N exited due to signal 11`；换 `-XX:TieredStopAtLevel=1`（回执确认 `mixed mode`）22 次同样的段错误；换 `-XX:-UseCompressedOops` 3 次。三轮 `exited cleanly (139)` 都是 0，也就是自杀的不是启动器。要对照 VM 默认档：`setprop debug.aurora.jvmopts none`。这一轮的结论是把「目击者把可恢复信号变成致命」这条假设**排除掉**：round E 里 `[aurora-crash] 原 handler … 把 pc 从 … 挪到 …（第 1 次改现场）——它自己恢复的` 连续出现 5 次以上，说明隐式空检查确实走通了我们的链；真正要命那一发在 libsigchain 自己的回溯里是 `#03 pc 00b22d94 (+0)`——没有库名也没有 BuildId，即落在匿名可执行映射里，也就是 HotSpot 的 code cache，而 `reverting to SIG_DFL` 是「没有一个 handler 认领」的**结果**不是原因。所以问题在编出来的代码本身。A/B 开关 `debug.aurora.witness=0` 仍然留着（`0/off/none/false` = 一个处理函数都不装），下一轮要单变量试的是 `-XX:-UseBranchProtection` 这类与 CPU 特性相关的开关，以及只放行少数纯数学类的`-XX:CompileCommand=compileonly,net.minecraft.util.Mth.*`——这些都能直接塞进 `debug.aurora.jvmopts`，不用重新出包。
+- **解释模式那一档能玩但确实慢，而且慢的原因已经不是画质设置**。真机 F3 原样读数：`7 fps T: 120 (mailbox) @120Hz`、`Server: Integrated @ 100.9/50.0 ms`、`Performance Impactors: JIT: Off`、`Memory Used 34% 376/1536MiB`（`System Spec` 那行是 `Adreno (TM) 840 (GPU)` / `Vulkan 1.4.295` / 2608x1200）。而 `options.txt` 的手机预设早已把 `renderDistance`、`simulationDistance` 压到 2，`graphicsPreset=fast`，云 / AO / 实体阴影 / 雾 / 透明度 / 树叶全关，mipmap 0、各向异性 0、`biomeBlendRadius 0`、粒子 min、vsync off。预设见底了还只有 7 帧，剩下的量级差只能来自 `JIT: Off` 那一条——所以性能上限仍然系在上面那个没定位的 SIGSEGV 上。另注：`dumpsys gfxinfo com.aurora.launcher` 量到的是**应用 UI 层**的帧，不是游戏层，别拿它当游戏帧率。
 - 横屏是「钉死」而不是「跟随」：手机倒过来拿时画面不会跟过去——这与 swapchain 真的能重建之前能做到的上限一致。
-- 屏上操作层本轮**尚未在真机验证**（装机被 `INSTALL_FAILED_USER_RESTRICTED` 拦下），已通过的是桌面测试 + 两档交叉编译 + 整包出包链路。真机那一轮的判据写死：屏幕上有帧、按键有反应、挖得掉方块、打字进得去，才敢写「可用」。
+- 屏上操作层已经**真机玩到了**：解释模式那一档从主菜单进世界、`加载地形中` 之后是第一人称画面，60 秒轮询里没有一次 signal 11；`破坏` 按下去有反应，`背包` 打开的是生存物品栏。同一次排查里「屏上点背包没反应」**不是注入坏了**——设备上存着一份把 背包 映射到 T 的旧覆盖，而 T 已经是「聊天」，`restoreKeymap()` 照单恢复持久化值，默认键 E 就被盖掉了。清掉之后日志里是 `映射 背包 → E`，状态行从 `改过的键=1` 回到 `改过的键=0`。为了避免再出现「屏上写的键按下去没反应」，键帽现在把**这颗实际发的键**印在右上角（`背包 E`、`丢弃 Q`、`调试屏 F3`…），动作目录读不到时只显示中文名、不瞎猜一个键；这条口径由 `interface_chips_show_the_key_the_game_actually_uses` 钉住。角标随 perf2 出包，包已经在 x86_64 模拟器上装成功（两道 APK 本地闸门全过），但**还没在真机游戏里看过这颗角标**——判定口径不变。
 - 要真玩整合包，当前推荐路线仍是「`.mrpack` → 手机上的 FCL / Zalith / Amethyst」，启动器负责导出与交接。
 
 ## 致谢

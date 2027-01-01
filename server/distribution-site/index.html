@@ -717,7 +717,7 @@ nav a.link.cur::after{width:100%}
         按版本 JSON 要求的 Java 主版本挑；一个进程只能有一个 JVM，换版本要把启动器从最近任务划掉重开）。</small>
       </div>
       <div class="dl">
-        <span class="tag" style="color:#ffc861;border-color:rgba(255,200,97,.45)">已实现 · 未真机验证</span>
+        <span class="tag" style="color:#7ce0a8;border-color:rgba(124,224,168,.45)">已实现 · 真机已玩到</span>
         <h4>屏上按键 + 可自定义的键鼠映射</h4>
         <small>26.4 的 <code>SDLEventHandler.pollEvents()</code> 只有键 / 文本 / 鼠标 / 拖放四族分支，
         <b>没有触屏分支</b>（分发表是 <code>javap -c</code> 逐条数出来的），所以这块屏上只能把手指折算成 SDL 的
@@ -727,7 +727,54 @@ nav a.link.cur::after{width:100%}
         存档只留与默认不同的条目；移动事件同时写绝对坐标与增量，因为指针被 grab 时游戏读 dx/dy、
         没 grab 时读 <code>x - xpos</code>。屏上那层是单个自绘 View（不引第三方控件库），两种模式、
         多点分流、聊天与指令输入框、常用指令预设。15 个单元测试与两档交叉编译已过，
-        <b>但这一层还没在真机上打过一帧</b>，所以只写「已实现」。</small>
+        这一层已经<b>真机玩到了</b>：解释模式那一档从主菜单进世界、<code>加载地形中</code> 之后是第一人称画面，
+        <code>破坏</code> 按下去有反应，<code>背包</code> 打开的是生存物品栏，60 秒轮询里一次 signal 11 都没有。
+        同一次排查暴露了一个只有真机才会暴露的问题：屏上点「背包」没反应，<b>不是注入坏了</b>——设备上存着一份把
+        背包 映射到 <code>T</code> 的旧覆盖，而 <code>T</code> 已经是「聊天」，<code>restoreKeymap()</code> 会照单恢复持久化值，
+        默认键 <code>E</code> 就被盖掉了（清掉之后日志是 <code>映射 背包 → E</code>，状态行从
+        <code>改过的键=1</code> 回到 <code>改过的键=0</code>）。所以现在键帽会把<b>这颗实际发的键</b>印在右上角
+        （<code>背包 E</code>、<code>丢弃 Q</code>、<code>调试屏 F3</code>…），动作目录读不到时只显示中文名、不瞎猜一个键，
+        这条口径由一个单元测试钉住。<b>角标这一条改动本身还没在真机游戏里看过</b>，仍按「已实现」计。</small>
+      </div>
+
+      <div class="dl">
+        <span class="tag" style="color:#ffc861;border-color:rgba(255,200,97,.45)">已实现 · 已量到帧率</span>
+        <h4>第一次启动就按手机重设视频选项</h4>
+        <small>游戏自带的 <code>options.txt</code> 是桌面默认值，其中 <code>inactivityFpsLimit</code>
+        默认 <code>afk</code>：《Minecraft》的 <code>FramerateLimitTracker</code> 在 60 秒没有输入时把帧率上限压到
+        <code>min(framerateLimit, 30)</code>、600 秒压到 10（<code>getFramerateLimit</code> 的 tableswitch 是
+        <code>javap -c</code> 逐条读出来的），手机上「盯着屏幕看两秒就变幻灯片」就是这一条。启动器第一次启动时
+        按游戏自己的写格式（<code>键:值</code>，读侧 <code>Splitter.on(':').limit(2)</code>）补 20 项手机友好的值，
+        <b>只补玩家没设过的键</b>，且覆盖只发生一次；第一次动这份文件前先存
+        <code>options.txt.aurora-bak</code>，<code>setprop debug.aurora.lowload restore</code> 随时放回原样
+        （<code>0</code> 关、<code>force</code> 强制重来，用来做对照）。合并与备份是纯函数，5 个桌面用例覆盖。
+        <b>量出来的结论是：这份预设已经不是瓶颈。</b>预设把 <code>renderDistance</code> 与
+        <code>simulationDistance</code> 压到 2、<code>graphicsPreset=fast</code>、云 / AO / 实体阴影 / 雾 /
+        透明度 / 树叶全关、mipmap 0、各向异性 0、<code>biomeBlendRadius 0</code>、粒子 min、vsync off，
+        真机 F3 原样读数仍是 <code>7 fps</code>、<code>Server: Integrated @ 100.9/50.0 ms</code>、
+        <code>Performance Impactors: JIT: Off</code>——画质见底只剩解释执行，所以下一节那个没定位的崩溃才是性能上限。</small>
+      </div>
+
+      <div class="dl">
+        <span class="tag" style="color:#ffc861;border-color:rgba(255,200,97,.45)">能玩 · JIT 那一档仍在查</span>
+        <h4>出帧靠的是内置 <code>-Xint</code>，不是运气</h4>
+        <small>0.7.5.5 之前属性为空时一个 JIT 参数都不塞，跑的是 HotSpot 默认的分层编译，真机结果是
+        <b>活不过建窗口</b>：能走到 <code>Created window using SDL video driver: android</code> 与
+        <code>Reloading ResourceManager</code>，随后 <code>Zygote: Process N exited due to signal 11</code>，
+        一屏画面都没有。每轮只改一个变量连做三轮（默认分层 / <code>-XX:TieredStopAtLevel=1</code>，回执确认
+        <code>mixed mode</code>，22 次同样段错误 / <code>-XX:-UseCompressedOops</code>）都死在同一类地方，
+        所以<b>内置默认改成 <code>-Xint</code></b>——慢，但它是唯一验证过真能出帧的档位，而崩溃循环连玩的机会都不给。
+        崩溃现场由自研的 <code>android_crash_witness.rs</code> 取：<code>sigaltstack</code> + 按架构分手的
+        <code>ucontext</code> 读寄存器，只观察、不改结局。<b>这一轮把「目击者把可恢复信号变成致命」这条假设排除了</b>：
+        日志里 <code>原 handler … 把 pc 从 … 挪到 …（第 1 次改现场）——它自己恢复的</code> 连续出现 5 次以上，
+        说明 HotSpot 的隐式空检查确实走通了整条链；要命那一发在 libsigchain 自己的回溯里是
+        <code>#03 pc 00b22d94 (+0)</code>——没有库名也没有 BuildId，落在匿名可执行映射里，也就是 HotSpot 的
+        code cache，而 <code>reverting to SIG_DFL</code> 是「没有一个 handler 认领」的<b>结果</b>不是原因。
+        A/B 开关 <code>debug.aurora.witness=0</code> 仍然留着；下一步单变量试
+        <code>-XX:-UseBranchProtection</code> 这类与 CPU 特性相关的开关，以及只放行少数纯数学类的
+        <code>-XX:CompileCommand=compileonly,net.minecraft.util.Mth.*</code>——这些都直接塞
+        <code>debug.aurora.jvmopts</code>，不用重新出包。<b>量帧率别用 <code>dumpsys gfxinfo</code></b>：
+        它统计的是应用 UI 层，不是游戏层。</small>
       </div>
       <div class="dl">
         <span class="tag">边界 · 不抄代码</span>

@@ -1363,6 +1363,36 @@ SDL 就会自己去那颗里找 `SDL_main`——不必再编 `libaurora_sdlmain.
 它是**导出**侧（不经名称改编），与上次那起因手写 `#[link]` 引用被 snake_case 掉而
 `System.loadLibrary` 当场死的坑不同方向；装机前仍照规矩跑 `check-native-deps.sh` 对着真机导出表核。
 
+#### 闸门自己也得有个闸门（test22 补）
+
+`check-native-deps.sh` 原先只比符号名，不看缓存里那批 `.so` 是从哪种机器上拉的。
+`devlibs-arm64/` 里一度躺着从另一台 32 位机 `/system/lib` 拉的 ELF32，而图形栈的符号名
+在 32 / 64 位命名空间里几乎一样——于是 arm64 包每轮都报「全在真机上」，那句话其实一次都
+没验过 64 位命名空间。现在闸门做两件事：
+
+- 缓存目录按 abi 选：`arm64-v8a` → `devlibs-arm64/`，其余 → `devlibs/`；显式
+  `AURORA_DEVLIBS` 仍然优先（留给临时排错）。
+- 用 `llvm-readelf --file-header` 读缓存里每一颗的 `Class:`，`arm64-v8a` 要 `ELF64`、
+  `armeabi-v7a` 要 `ELF32`，对不上就打印重拉命令并 `exit 2`。
+
+两个方向都实测过。把 32 位缓存硬指给 arm64 包：
+
+```
+WRONG-ABI libEGL.so 是 ELF32，arm64-v8a 要 ELF64 —— 这批缓存是从别的机器拉的
+  重拉：AURORA_ADB_SERIAL=<serial> AURORA_DEVLIBS=… bash pull-devlibs.sh …
+（退出码 2）
+```
+
+换回正确缓存后全绿（退出码 0）：
+
+```
+cache /c/aurora-android/devlibs-arm64：8 只都是 ELF64，与 arm64-v8a 一致
+OK  libSDL3.so：63 个图形符号全在真机上（共 8 个库）
+OK  libaurora_launcher_lib.so：25 个图形符号全在真机上（共 8 个库）
+```
+
+注意别把闸门输出直接管道给 `tail`/`head`——那会拿到管道命令的退出码，`exit 2` 看起来像成功。
+
 ### 线程模型：游戏跑在 SDLThread 上
 
 `SDLActivity.java:864` 起 `new Thread(new SDLMain(), "SDLThread")`，`SDL_main` 就跑在这条线程上，
@@ -2676,7 +2706,7 @@ glibc `libshaderc.so`（9,047,672 B）把 glslang 与 SPIRV-Tools 静态链在�
 
 ## 触屏注入层：MC 的事件契约、三条状态通道与可自定义映射
 
-> 代码：`src-tauri/src/android_input.rs`（1,589 行 / 15 个单元测试）与
+> 代码：`src-tauri/src/android_input.rs`（1,792 行 / 16 个单元测试）与
 > `src-tauri/gen/android/app/src/main/java/com/aurora/launcher/AuroraInputOverlay.kt`（794 行）。
 > 状态：**已通过桌面测试、两档交叉编译与整包出包链路；尚未在真机上验证**（装机被
 > `INSTALL_FAILED_USER_RESTRICTED` 拦下）。按本页口径，没上屏验证过的事实一律标注状态。
@@ -2762,7 +2792,7 @@ Kotlin 侧渲染它，所以面板写着什么键，按下去发出去的就是�
 
 ```bash
 cd src-tauri
-cargo test --offline --lib android_input   # 15 个测试，桌面就能跑（事件布局 cfg 只在 64 位断言）
+cargo test --offline --lib android_input   # 16 个测试，桌面就能跑（事件布局 cfg 只在 64 位断言）
 cargo check --offline --target aarch64-linux-android --lib
 cargo check --offline --target armv7-linux-androideabi --lib   # 32 位那遍才是真门
 ```
@@ -2772,6 +2802,330 @@ cargo check --offline --target armv7-linux-androideabi --lib   # 32 位那遍才
 真机那一轮的判据也写死在这里：屏幕上有帧、按键有反应、挖得掉方块、打字进得去，
 并且 logcat 里 `aurora-input` 打出「窗口 ID / 窗口尺寸 / 光标 / 按住槽位 / 改过的键位数 / 灵敏度」
 那行诊断，才算这一层成立。
+
+## 性能这一关：第一帧之后「非常卡」的三笔账
+
+主菜单和方块都上屏之后，真机反馈是「游玩非常卡」。这一节把卡的来源分成三笔，每一笔都留了现场。
+
+### 第一笔：`-Xint` 是设备上残留的属性，不是代码默认
+
+```
+$ adb shell getprop debug.aurora.jvmopts
+-XX:TieredStopAtLevel=1
+```
+
+`grep -n Xint src-tauri/src/android_boot.rs` 只有注释里没有实参，也就是说解释执行这件事
+从 test18 之后一直靠 `debug.aurora.jvmopts` 这条注入口挂在**测试机**上。游戏里那行
+`Java VM Version: OpenJDK 64-Bit Server VM (interpreted mode), Termux` 因此不是运行层的问题，
+是我们自己留的配置。整个 JVM 在解释执行，慢是必然的——但这也意味着「把 JIT 打开」是这条线上
+收益最大也最危险的一步，危险的部分见第三笔。
+
+### 第二笔：`options.txt` 是桌面默认值，其中一条能把帧率直接钉到 10
+
+启动器过去完全不管这份文件。26.4 的键名与取值格式全部从
+`client-26.4.1.jar` 的 `net/minecraft/client/Options.class` 里核过：
+
+- 读侧 `OPTION_SPLITTER = Splitter.on(':').limit(2)`（`<clinit>` 里是 `bipush 58` 即 `':'`、
+  `iconst_2` 再 `Splitter.limit`），所以一行是 `键:值`，值里再出现冒号整体算值。
+- 写侧的值走 `OptionInstance.codec().encodeStart(JsonOps.INSTANCE, get())`，布尔就是 `true`/`false`。
+- 枚举存的是各自 codec 里的序列化名而不是常量名：`CloudStatus.OFF` 的字面量就是
+  `false`（`FAST`→`fast`、`FANCY`→`true`），`GraphicsPreset.FAST`→`fast`。
+- `particles` 用的是 `ParticleStatus.LEGACY_CODEC`（构造点 `getstatic LEGACY_CODEC`），
+  按 `id` 存，`MINIMAL.id == 2`，所以是 `particles:2`。
+
+真正值钱的是 `com/mojang/blaze3d/platform/FramerateLimitTracker`。它的
+`getFramerateLimit()` 是对 `getThrottleReason()` 的 `tableswitch { 0 to 4 }`，各档上限是
+`ICONIFIED_WINDOW_LIMIT=10`、`LONG_AFK_LIMIT=10`、`AFK_LIMIT=min(framerateLimit,30)`、
+`OUT_OF_LEVEL_MENU_LIMIT=60`（`isHeavilyThrottled()` 只对 `WINDOW_ICONIFIED` 与 `LONG_AFK`
+返回真，正是那两个 10 的档位），阈值是 `60000` 与 `600000` 毫秒：
+
+```
+38: invokestatic  // Util.getMillis:()J
+42: getfield      // Field latestInputTime:J
+48: ldc2_w  #93   // long 600000l     → LONG_AFK
+60: ldc2_w  #98   // long 60000l      → SHORT_AFK
+```
+
+而 `inactivityFpsLimit` 的默认值是 `AFK`（`Options` 构造里
+`getstatic InactivityFpsLimit.AFK` 是那个默认实参）。也就是说：**手机上一分钟不摸屏幕，游戏自己
+就把帧率上限压到 30，十分钟压到 10**。盯着屏幕看两秒就变幻灯片，是这一条而不是显卡。
+`latestInputTime` 由 `KeyboardHandler.keyPress()` 与 `MouseHandler.onButton()` /
+`onScroll()` / `handleAccumulatedMovement()` 调的 `onInputReceived()` 刷新，注入的事件确实走得到
+这些入口；但只要测试期间手离开屏幕就照样中招。
+
+所以 `android_boot.rs` 现在在建 VM 之前把一份低负载预设写进 `<game>/options.txt`：
+`inactivityFpsLimit:minimized` 只保留「窗口真的最小化」才节流，其余是视野 2 区块、
+不渲染云、关 AO / 实体阴影 / 暗角 / 改进雾 / 改进透明 / 树叶裁剪、mipmap 与各向异性归零、
+粒子 `minimal`、关垂直同步。落盘规则是覆盖只发生一次（`<game>/aurora-lowload.stamp` 作标记），
+之后玩家在视频设置里改的东西不再被抹平；`debug.aurora.lowload` 留了 `0` / `force` / `restore`
+三个口做 A/B。`restore` 不是可选项而是必需项：这份 `options.txt` 在 app 内部目录，adb 读不到
+（`shell:ext_data_rw 660`，test17 实测），所以「关掉预设」这一侧没法从外面把文件改回去——
+第一次动它之前先存 `<game>/options.txt.aurora-bak`（**只存一次**，第二次再动文件时不覆盖，
+否则放回去的是上一轮已经改过的版本），`restore` 把它放回并清掉 stamp。`lowload_apply(game_dir, mode)`
+把 mode 收成参数而不是直接读属性，也是因为读属性那段整个在 `cfg(android)` 里，宿主机测不到；
+`lowload_backup_and_restore_round_trip` 就是在宿主机上跑这个往返的。
+合并逻辑是纯函数，宿主机五个用例直接测：全新目录写满、玩家值不动、覆盖只动预设键、
+第二轮不再覆盖。
+
+### 第三笔：C1 那一轮崩的其实是 safepoint 轮询，而目击者把它读成了死局
+
+test15/16/17 的默认分层编译崩溃（`si_addr=0xc`，pc 落在无名 `rwxp` 映射里）是另一件事；
+把分层关掉只留 C1 之后，游戏能跑到 4.7 秒、打出 `Setting user: Player` 和 SDL / Vulkan 横幅，
+然后死在一个新位置：
+
+```
+[aurora-crash] 第 1/8 次 signal 11 (SIGSEGV) tid=20863 comm=SDLThread si_addr=0x7c1605d000
+[aurora-crash] x8..x15: 0x7c1605d000 0x5 …  （x8 与 si_addr 完全相等）
+[aurora-crash] si_addr 0x7c1605d000 -> <无名映射> +0x0x0[0x7c1605d000-0x7c1605e000 ---p 4Ki]
+[aurora-crash] 指令 @0x786b4433d0 = 0x54001102 0x93407c22 0xd37ef442 0x91004042
+               0xb8626802 0xd37df042 0xaa1f03e3 0xf9401b88 0xb940011f 0…
+```
+
+`f9401b88` = `ldr x8, [x28, #48]`，`b940011f` = `ldr wzr, [x8]`，而 aarch64 上 `x28` 就是 HotSpot
+的线程寄存器（这里 `x28=0xb400007996…`，正是 Android Scudo 分配器给 `JavaThread` 打的那个前缀）。
+「从线程取一个指针再空读它」就是 safepoint 轮询的标准形状；崩的那一页是 `---p 4Ki`，
+即轮询页当时就是不可读的。换句话说：**这发 SIGSEGV 本来是设计好的、应当由 JVM 自己兜住的一次轮询**。
+
+问题出在目击者的判据上。`chain()` 把信号交回原 handler 之后，只看「调用返回了没有」：
+
+```rust
+f(sig, info, uctx);
+// 旧判据：返回了 = 它没接管
+```
+
+可轮询恢复恰恰是**改现场里的 pc 再返回**——它不改控制流走向，返回是正常结局。旧代码于是把一次
+可恢复的轮询判成死局，恢复默认动作、`raise` 补一发，最后 `_exit(139)`。也就是说，test15 之后
+所有「JIT 一开就崩」的结论里，C1 那一轮可能不是 JVM 崩的，是我们杀的。现在 `chain()` 比对
+交回前后的 pc：挪走了就记一行「它自己恢复的，返回执行」并放行，没挪才算没接管。
+`RECOVERED` 与 `EVENTS` 分开计数，因为隐式空检查与轮询本来就要主动撞信号，混在一起会把真正
+那份现场挤掉。
+
+判据写死在这里，方便下一轮直接对着看：pc 挪走并且游戏活过 4.7 秒 → 这条路是通的，JIT 可以开；
+pc 没挪、崩点还是同一个 `---p` 页 → 轮询页真的没被 JVM 认下，那才是 JVM 侧的问题。
+
+### 三轮 JIT 对照：修好目击者之后，E / F / G 各只改一个变量
+
+round E 把属性清空（`setprop debug.aurora.jvmopts ''`），装的正是带新判据的 0.7.5.5。
+目击者这一轮的账目先说清楚——它证明上一节那个判断是对的：
+
+```
+把 pc 从 … 挪到 …（第 N 次改现场）——它自己恢复的，返回执行   → 37 行
+返回且 pc 一字未改，才算没接管这发信号                      → 0 行
+Zygote: Process N exited cleanly (139)                       → 0 次（round D 是 22 次）
+```
+
+`cleanly (139)` 归零就是「不再自杀」的直接证据：round D 那 22 次全是我们 `_exit` 掉的，
+所以「C1 一开就崩」从来没有被公平测过。E 轮游戏也确实往前走了一大截，走到了以前没走到的地方：
+
+```
+[00:37:24] [Render thread/INFO]: Setting user: Player
+[00:37:24] [Render thread/INFO]: Backend library: LWJGL version 3.4.3+4
+[00:37:24] [Render thread/INFO]: Created window using SDL video driver: android
+[00:37:24] [Render thread/INFO]: Reloading ResourceManager: vanilla, vanilla
+08:37:25.107 E/libsigchain: reverting to SIG_DFL handler for signal 11, ucontext 0x7bf6fb8e20
+08:37:25.223 I/Zygote: Process 28417 exited due to signal 11 (Segmentation fault)
+```
+
+但**一帧都没上屏**。那一时刻的截图上只有我们自己的覆盖层——`1..9 滚+ 滚- 面板 操作 隐藏`、
+`飞行 潜行 跳跃 疾跑 放置 破坏 暂停 背包 指令 聊天 视角 F3 丢弃`，游戏区域全黑，状态行写着
+`注入层就绪（同一份 SDL3），windowID=0（还没找到窗口），窗口=0x0`。所以 E 轮的结论只能是
+「走到建窗口，死在真段错误」，不能写成「能玩了」。
+
+顺带记一条测量口径的坑：`dumpsys gfxinfo com.aurora.launcher` 这一轮报的是
+`Total frames rendered` 6 秒涨 417，看着像 69 fps，可它在 SurfaceFlinger 里对应的层是
+`VRI-com.aurora.launcher/…MainActivity`——**应用自己那层 UI**，游戏层压根不在表里。
+拿这个数说「游戏 69 帧」是假话，帧率必须等游戏层出现或者读 F3 才算。
+
+round F 单变量换 `-XX:TieredStopAtLevel=1`，注入是真生效的（不是被 `ignore_unrecognized=1`
+静默丢掉）：
+
+```
+[aurora-boot] 属性注入 JVM 参数：-XX:TieredStopAtLevel=1
+[aurora-boot] 运行时回执：java.vm.info=mixed mode, emulated-client name=OpenJDK 64-Bit Server VM
+```
+
+200 秒里 22 次 `Setting user` / `Created window` / `Reloading ResourceManager`，22 次
+`exited due to signal 11`，`cleanly (139)` 仍是 0。round G 再单变量换 `-XX:-UseCompressedOops`
+（动机是现场里 `x28=0xb400007996e6f000` 这种带 Scudo 标签的堆指针，以及 `x22=0x785b23bb3f`
+这个不满 8 字节对齐的怪值），30 秒内 3 次同样的段错误——假设被否。
+
+三轮合起来的判断：**崩的是 VM，不是我们**。任何开 JIT 的组合都死在建窗口之后，崩点是生成代码里
+一条取数指令（`ldr w12, [x15, #12]`，`si_addr=0xc`），而唯一验证过真能出帧的仍是 `-Xint`。
+所以 0.7.5.6 起把默认档写进代码，而不是留在设备属性里：
+
+```rust
+const ANDROID_JIT_DEFAULT: &str = "-Xint";
+fn jit_options(property: &str) -> (&str, &'static str) {
+    match property {
+        "" => (ANDROID_JIT_DEFAULT, "内置默认"),
+        "none" => ("", "属性=none"),
+        other => (other, "属性"),
+    }
+}
+```
+
+`none` 这个哨兵是特意留的：round E 那种「什么都不注入、走 VM 默认分层编译」的对照轮，
+在属性为空就等于 `-Xint` 之后就只能靠它做出来。判断逻辑抽成纯函数是为了能在宿主机上测
+（`jit_default_covers_an_empty_property`），因为真正调用的那一段整个是 `cfg(android)`。
+
+同一版还把目击者自己那 300 多次同步 logcat 写入限量了：`chain()` 原来每交回一发信号就无条件
+打一行「交回原 handler 0x…」，而一轮启动有 300 多发可恢复的轮询与隐式空检查，等于把取证成本
+压在游戏线程的信号处理里——我们正在查「非常卡」，不该自己再往里加。现在按 `CHATTER_CAP = 12`
+限量，`第 N/EVENTS_CAP` 那份全量现场照旧。
+
+## perf1 真机：第一次真的玩到了，卡顿这笔账因此落到 JIT 上
+
+round E/F/G 把「开 JIT 能不能活」判完之后，perf1（0.7.5.5-perf1，装机记录
+`C:\aurora-android\deploy-perf1.log` 09:06）第一次把「解释模式到底能不能玩」这件事做成了事实：
+**设备上一个属性都没设**，全新启动就走完了以前只到得了的那条线再往后。
+
+```
+Created window using SDL video driver: android      → 有
+Reloading ResourceManager: vanilla, vanilla         → 有
+Starting integrated minecraft server                → 有
+Preparing spawn area                                → 有
+（屏上）加载地形中 → 第一人称世界                     → 有，见 shots-h/w1..w3.png
+60 秒轮询里 exited due to signal 11                   → 0 次
+```
+
+`-Xint` 这一次是不是真的生效，不看属性回读，看屏幕：F3 的 `Performance Impactors` 那一行原样写着
+`JIT: Off`。这是比 logcat 更硬的证据——属性口在 0.7.5.5 之前一直是「设备说了算」，而这一轮设备上
+根本没有那条属性，能钉死档位的只有内置默认值，而 `JIT: Off` 正是它的回执。
+
+同屏读到的数（`shots-h/f3.png`、放大裁切件 `shots-h/crop1.png`，2608x1200 的小字必须先
+crop+resize 才读得清）：
+
+```
+7 fps T: 120 (mailbox) @120Hz
+Server: Integrated @ 100.9/50.0 ms
+Performance Impactors: JIT: Off
+Memory Used 34% 376/1536MiB
+System Spec: Java 25.0.1 / Display: 2608x1200 (QUALCOMM) / Window: 2608x1200 (1.00x pixel density)
+             Adreno (TM) 840 (GPU) / Vulkan 1.4.295 Qualcomm Technologies Inc. Adreno Vulkan Driver
+Minecraft 26.4.1 (26.4.1/vanilla)
+```
+
+于是「非常卡」这句话有了第一个可核对的分量：**画质这条已经没有可砍的了**。手机预设
+`LOWLOAD_OPTIONS` 写进去的 20 项里，`renderDistance` 与 `simulationDistance` 都是 2、
+`graphicsPreset=fast`、云 / AO / 实体阴影 / 雾 / 透明度 / 树叶全关、mipmap 0、各向异性 0、
+`biomeBlendRadius 0`、粒子 min、vsync off、`inactivityFpsLimit=minimized`——见底了仍是 7 fps，
+而 `Server: Integrated @ 100.9/50.0 ms` 说明卡的不只是画，连积分服务端的一 tick 都吃到 100 ms。
+剩下的量级差只能来自 `JIT: Off` 这一条：解释执行没有几十倍的余量可以砍，只有量级差可以填。
+所以性能这条线的终点仍然接在上面那个没定位的 SIGSEGV 上，而不是接在渲染选项上。
+
+本轮 logcat 没有整份存档（截图是按 `shots-h/<步骤>.png` 落的），所以推进链引用的是当轮屏幕与
+现场读到的行，帧率一律以 F3 为准。判据不变：没有 `dumpsys gfxinfo` 的事——上一轮已经写明它统计的是
+`VRI-com.aurora.launcher/…MainActivity` 那一层，应用 UI 帧，不是游戏帧。
+
+### 背包 = E：一次「屏上写了、按下去没反应」其实是持久化覆盖
+
+用户口径是「背包=e」。代码里 `ACTIONS` 的默认绑定从来就是 `Binding::Key(sc::E)`
+（`sc::E = 8`，就是 SDL_SCANCODE_E），`KEY_OPTIONS` 与 `binding_name` 也都返回 `"E"`，
+所以桌面用例看不出任何问题。真机上的原因是另一条链：
+`restoreKeymap()` 会无条件把 SharedPreferences 里存过的改绑重新下发，而这台设备上恰好存着
+一条 **背包 → T** 的旧覆盖，`T` 同时是「聊天」的默认键——两颗键撞在一起，游戏侧收到的就是聊天那条。
+
+清掉覆盖的过程是有回执的，面板上先看到 `背包 · 现在=T`，选中 `E` 触发 `nativeSetBinding`，
+因为新值等于 Rust 侧默认值，Rust 就把这条从覆盖表里**删掉**，状态行于是从
+
+```
+改过的键=1   →   改过的键=0
+日志：映射 背包 → E
+```
+
+这条 bug 的教训不是「默认值写错了」，而是**持久化覆盖能安静地把默认值盖掉，而屏上不显示它到底发了哪个键**。
+所以同一轮把显示口径补齐：`AuroraInputOverlay` 的每颗键帽右上角印出这颗实际发送的键
+（`背包 E`、`丢弃 Q`、`调试屏 F3`、`视角 F5`、`聊天 T`、`指令 /`、`回车 ⏎`，鼠标则是 `鼠标左键` → 角标 `左键`），
+名字取自 `nativeActionCatalog()`，读不到目录时 `bindNames` 留空、只写中文名，**不瞎猜一个键**。
+有角标时主字上让半格（`-hint.textSize * 0.35f`），否则两颗字在中间叠成一团。
+口径由 `android_input.rs` 的 `interface_chips_show_the_key_the_game_actually_uses` 钉住：
+八个界面动作的默认绑定和 `binding_name` 的显示串一起断言，`forward/back/left/right` 必须落在键盘上。
+角标这条随 perf2 出包，**尚未在真机游戏里看过**（perf2 只装到了模拟器，见下一节）。
+
+### 崩溃链这条路判完了：目击者不是凶手
+
+上一节立的假设是「E/F/G 三轮开 JIT 全是在装了目击者的情况下崩的，可能是我们的链让
+libsigchain 把 signal 11 改回默认处置」。这个假设**用已有日志就能否掉**，不必等新包：
+
+```
+round E 现场：[aurora-crash] 原 handler 0x… 把 pc 从 0x… 挪到 0x…（第 1 次改现场）——它自己恢复的，返回执行
+              …同一条到「第 5 次」还在出现
+```
+
+也就是说 HotSpot 的隐式空检查**确实走通了我们挂在最外面的那条链**并成功恢复；如果目击者把可恢复
+信号变成致命，第一条就该死。真正要命那一发的回溯长这样（round F，`reverting to SIG_DFL` 之后 8 ms）：
+
+```
+E/libsigchain: reverting to SIG_DFL handler for signal 11, ucontext 0x7bf8d6be20
+E/libsigchain:   #00 pc 000067a0  /apex/com.android.art/lib64/libsigchain.so (LogStack()+208)
+E/libsigchain:   #01 pc 000070cc  /apex/com.android.art/lib64/libsigchain.so (art::SignalChain::Handler+1200)
+E/libsigchain:   #02 pc 00000874  [vdso] (+0)
+E/libsigchain:   #03 pc 00b22d94  (+0) (BuildId:)          ← 没有库名、没有 BuildId
+```
+
+`#02 [vdso]` 是内核发出的信号蹦床，`#03` 那条**连映射名都没有**——它落在一段匿名可执行映射里，
+即 HotSpot 的 code cache。而 `reverting to SIG_DFL` 这句是 libsigchain 走完链上所有 handler
+之后「没人认领」才打的，所以它是**结果不是原因**。round G 的 `#03 pc 00034608 (+0)` 是同一形状、
+不同地址。结论：崩在编出来的代码里，HotSpot 自己认定那不是你注册过的可恢复点。
+
+顺带把 round D 那一发的形状记下来，别和这轮混：jit-d 的栈里 `#04` 是 `base.apk (+0)`，
+下面接 `libc raise` 与 `SignalChain::Handler`——那是目击者自己 `raise` 出去的路径，
+所以 `exited cleanly (139)` 归零（round D 22 次 → E/F/G 全 0）也确实是「不再自杀」的证据。
+
+A/B 开关仍然加了（`android_crash_witness.rs::witness_disabled`，属性
+`debug.aurora.witness` 取 `0/off/none/false` 时一个处理函数都不装，空值仍是装），
+理由不是它还待验证，而是**它让下一轮能把「现场取自哪里」这件事彻底摘干净**：
+不装目击者时 `signal 11` 全部交回原处，Zygote 那条就是唯一读数。
+
+### 下一轮的单变量清单（不用重新出包）
+
+`debug.aurora.jvmopts` 接受任意串（`split_whitespace` 逐条进 `JavaVMOption`），所以剩下的假设
+全部可以用属性做，一轮一个：
+
+| 变量 | 值 | 针对什么 |
+| --- | --- | --- |
+| 分支保护 | `-XX:-UseBranchProtection` | 那台 CPU 带 PAC/BTI；编出来的代码里若有 `paciasp`/`bti c` 而密钥不是 HotSpot 自己那套，崩点正好是「取指处、匿名映射」 |
+| 隐式空检查 | `-XX:-ImplicitNullChecks` | 现场里那条崩形如 `ldr w12, [x15, #12]` / `si_addr=0xc`，正是「不测空直接取字段」的形状；关掉它换成显式测空，若不再死就锁定在这一处 |
+| 只编译纯数学 | `-XX:TieredStopAtLevel=1 -XX:+UnlockDiagnosticVMOptions -XX:CompileCommand=compileonly,net.minecraft.util.Mth.*` | 若崩点是「编译量大就撞上」，那把可编译面收窄到无 native 交互的类，应该既能活又比 `-Xint` 快 |
+| 目击者 | `debug.aurora.witness=0` | 已判完，留作对照组 |
+
+`-XX:+IgnoreUnrecognizedVMOptions` 早就开着，认不下的参数是**静默丢弃**的，所以每一轮都必须同时看
+`java.vm.info` 的回执，别把「没报错」当成「生效了」。
+
+### 虚拟机这一层能测什么、不能测什么
+
+按「先虚拟再真机」的要求摸了一遍 MuMu Player 12：`MuMuManager.exe` 的实例号是 **1**（不是 0），
+`control -v 1 launch` + `hide_window` 起得来，Android 12，`ro.product.cpu.abilist =
+x86_64,arm64-v8a,x86,armeabi-v7a,armeabi`（所以 arm64 包能靠转译装上），adb 在宿主
+`127.0.0.1:16416`。perf2 在这台上**安装成功**，两道 APK 本地闸门全过：
+
+```
+cache /c/aurora-android/devlibs-arm64：8 只都是 ELF64，与 arm64-v8a 一致
+OK  libSDL3.so：63 个图形符号全在真机上（共 8 个库）
+OK  libaurora_launcher_lib.so：25 个图形符号全在真机上（共 8 个库）
+=== 闸门结论：全部通过 ===
+```
+
+但闸门 1（从目标机重拉 `/system/lib64` 基线）在这种机器上**不适用**，也不该硬跑：它的 CPU 是
+x86_64，`/system/lib64` 里没有 arm64 的 `libEGL.so`。跑之前先把手机那份缓存整目录备份成
+`devlibs-arm64.bak-0758-phone`，事后逐颗验 `e_machine` 确认基线没被覆盖。
+
+两条踩坑记录值得留字：
+
+- 闸门一度报 `WRONG-ABI libEGL.so 是 读不到`，看着像缓存坏了。真实原因是同一批命令里为了
+  `adb exec-out screencap -p /sdcard/...` 而 `export MSYS_NO_PATHCONV=1`，于是
+  Windows 版的 `llvm-readelf.exe` 收到的是 `/c/aurora-android/...`，报
+  `No such file or directory`，脚本把「读不到」如实当成 ABI 不符。**关掉这个变量重跑就全绿**。
+  同一类坑还会让 `adb pull` 写到 `F:/softmove/…/Git/156/sdcard/…`：要装 APK / 拉文件时用
+  Windows 风格路径，别让 MSYS 转换和 `MSYS_NO_PATHCONV` 混用。
+- 手边这台 `M2006C3LC`（`dandelion`）的 `abilist` 是 `armeabi-v7a,armeabi`，**纯 32 位用户态**，
+  arm64 包装机都装不进去；它的 CPU 也没有 PAC。所以它既不能跑 perf 包，也回答不了分支保护那条假设。
+
+综合下来虚拟机的边界很清楚：它能验「包能不能装、闸门过不过、应用层界面」（这些今天都过了），
+**回答不了任何 JIT 问题**——arm64 的 JIT 产物在那台上是转译执行的，崩不崩都不代表真机；
+而且它是全新安装，没有实例、没有账号，进不了游戏。所以上面那张清单仍然只能等那台
+Adreno 840 回来跑，`C:\aurora-android\scratch\roundH.sh <jvmopts> <witness>` 已经按
+「一轮一个变量 + 属性回读 + 目击者那行自证」写好了。
 
 ## 结论
 
