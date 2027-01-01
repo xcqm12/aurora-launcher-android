@@ -2191,6 +2191,8 @@ function InstanceManager({
   const loaderTarget = loaderVersion.trim();
   // LiteLoader / Cleanroom 的安装器固定取官方最新构建，不需要用户选版本。
   const autoVersionLoader = instance.loader === "liteloader" || instance.loader === "cleanroom";
+  // Fabric 这条线留空时由后端取 meta 里最新稳定版，所以「自动安装」这颗按钮是真能点的。
+  const latestOnEmpty = instance.loader === "fabric" || instance.loader === "legacyfabric";
   const loaderDiff = loaderTarget && currentLoaderVersion ? compareLoaderVersions(loaderTarget, currentLoaderVersion) : 0;
   const loaderAction = autoVersionLoader
     ? currentLoaderVersion
@@ -2265,7 +2267,7 @@ function InstanceManager({
   const installLoader = () =>
     guard("loader", async () => {
       const target = loaderVersion.trim();
-      if (!target && !autoVersionLoader) {
+      if (!target && !autoVersionLoader && !latestOnEmpty) {
         onNotice("请填写加载器版本");
         return;
       }
@@ -7660,7 +7662,9 @@ function CreateInstance({
             loaderVersion.trim(),
           );
           await onCreated(instance);
-          onNotice(`已安装 ${loader} ${loaderVersion.trim() || ""}，版本 ${result.version_id}`);
+          onNotice(
+            `已安装 ${[loader, loaderVersion.trim()].filter(Boolean).join(" ")}，版本 ${result.version_id}`,
+          );
         } catch (installError) {
           onNotice(
             `实例已创建，但加载器安装失败：${String(installError)}。可在实例管理中重试。`,
@@ -7723,7 +7727,11 @@ function CreateInstance({
                 <input
                   value={loaderVersion}
                   onChange={(event) => setLoaderVersion(event.target.value)}
-                  placeholder="可留空，自动安装最新适配版"
+                  placeholder={
+                    loader === "fabric" || loader === "legacyfabric"
+                      ? "可留空，自动安装最新稳定版"
+                      : "请填写加载器版本"
+                  }
                 />
               ) : (
                 <select

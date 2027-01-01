@@ -374,6 +374,38 @@ async fn ensure_vanilla(
     Ok(())
 }
 
+fn fabric_meta_loader_url(loader: &str, minecraft: &str) -> String {
+    let base = if loader == "fabric" {
+        "https://meta.fabricmc.net"
+    } else {
+        "https://meta.legacyfabric.net"
+    };
+    format!("{base}/v2/versions/loader/{minecraft}")
+}
+
+/// 从 Fabric meta 的版本列表里挑要装的版本号：优先第一条 `loader.stable == true`，
+/// 一个 stable 都没有时退回列表首项（列表本身按新到旧排）。
+fn latest_loader_from_meta(values: &[Value]) -> Option<String> {
+    let version_of = |item: &Value| {
+        item.get("loader")?
+            .get("version")?
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    };
+    values
+        .iter()
+        .find(|item| {
+            item.get("loader")
+                .and_then(|loader| loader.get("stable"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        })
+        .or_else(|| values.first())
+        .and_then(version_of)
+}
+
 async fn installer_url(
     client: &reqwest::Client,
     loader: &str,
@@ -777,9 +809,6 @@ async fn install_inner(
     ) {
         return Err("该加载器没有可用的自动安装方式，请使用官方页面手动导入".into());
     }
-    if version.trim().is_empty() {
-        return Err("加载器版本不能为空".into());
-    }
     let instance = read_instances(&app)?
         .into_iter()
         .find(|item| item.id == instance_id)
@@ -787,6 +816,23 @@ async fn install_inner(
     let game_dir = PathBuf::from(&instance.directory).join("game");
     let minecraft = instance.minecraft_version.clone();
     let client = http_client(&app)?;
+    // 界面上那句「可留空，自动安装最新稳定版」得在后端兑现，否则管理页的按钮写着
+    // 「自动安装」、点下去回一句「加载器版本不能为空」。手机上敲不进版本号，只能由我们取。
+    let requested = version.trim().to_string();
+    let version = match requested.as_str() {
+        "" => match loader.as_str() {
+            "fabric" | "legacyfabric" => {
+                let raw = fetch(&client, &fabric_meta_loader_url(&loader, &minecraft)).await?;
+                let values: Vec<Value> = serde_json::from_slice(&raw)
+                    .map_err(|e| format!("加载器版本列表解析失败：{e}"))?;
+                latest_loader_from_meta(&values).ok_or_else(|| {
+                    format!("{} 的 {loader} 版本列表里没有稳定版", minecraft)
+                })?
+            }
+            _ => return Err("加载器版本不能为空".into()),
+        },
+        given => given.to_string(),
+    };
     let source = crate::launch::resolve_download_source(&client, &crate::read_settings(&app).download_source)
         .await;
     ensure_vanilla(&app, &client, &game_dir, &minecraft, &source).await?;
@@ -796,7 +842,7 @@ async fn install_inner(
     if matches!(loader.as_str(), "fabric" | "legacyfabric")
         && (cfg!(target_os = "android") || java.is_err())
     {
-        return install_fabric_profile(
+        let mut result = install_fabric_profile(
             &app,
             &client,
             &instance_id,
@@ -806,7 +852,14 @@ async fn install_inner(
             &version,
             &source,
         )
-        .await;
+        .await?;
+        if requested.is_empty() {
+            result.log = format!(
+                "版本留空，已取 {} 最新稳定版 {version}\n{}",
+                loader, result.log
+            );
+        }
+        return Ok(result);
     }
     let url = installer_url(&client, &loader, &minecraft, &version).await?;
     if !allowed_installer_url(&url) {
@@ -1686,6 +1739,45 @@ fn finish_install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_loader_version_takes_the_latest_stable() {
+        // meta 的列表按新到旧排，且最新的不一定 stable：0.21.0 是候选版，0.20.1 才是稳定版。
+        let values: Vec<Value> = serde_json::json!([
+            {"loader": {"version": "0.21.0", "stable": false}},
+            {"loader": {"version": "0.20.1", "stable": true}},
+            {"loader": {"version": "0.19.3", "stable": true}},
+        ])
+        .as_array()
+        .unwrap()
+        .clone();
+        assert_eq!(latest_loader_from_meta(&values).as_deref(), Some("0.20.1"));
+        // 一个 stable 都没有时退回首项，而不是报「列表为空」。
+        let none: Vec<Value> = serde_json::json!([{"loader": {"version": "1.2.3"}}])
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(latest_loader_from_meta(&none).as_deref(), Some("1.2.3"));
+        assert_eq!(latest_loader_from_meta(&[]), None);
+        // 版本字段缺失/空白不能被当成有效答案。
+        let broken: Vec<Value> = serde_json::json!([{"loader": {"version": "  ", "stable": true}}])
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(latest_loader_from_meta(&broken), None);
+    }
+
+    #[test]
+    fn legacy_fabric_has_its_own_meta_host() {
+        assert_eq!(
+            fabric_meta_loader_url("fabric", "26.4.1"),
+            "https://meta.fabricmc.net/v2/versions/loader/26.4.1"
+        );
+        assert_eq!(
+            fabric_meta_loader_url("legacyfabric", "1.8.9"),
+            "https://meta.legacyfabric.net/v2/versions/loader/1.8.9"
+        );
+    }
 
     #[test]
     fn fabric_profile_must_match_the_instance_version() {
