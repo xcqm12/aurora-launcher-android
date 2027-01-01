@@ -1631,19 +1631,27 @@ pub(crate) async fn prefetch_jna_native(
 /// MC 26.4.1 要的四组实体库（OpenAL / FreeType / shaderc / SPIRV-Cross）及其传递依赖，
 /// 打成 `aurora-natives-<abi>.zip`，由 `scripts/android-natives-pack.sh` 产出。
 ///
-/// 只有一个源，这是有意的：这颗 zip 从来没进过仓库（`git ls-files` 里那目录只有
-/// `aurora-android-jre-index.json`），也没挂进任何 `android-*` release，所以 JRE 索引那种
-/// 「GitHub / Gitee 仓库副本兜底」在这里是三条 URL 里两条必 404——挂着兜底名只会把根因
-/// 伪装成「所有下载源都失败」。要加兜底，先把 zip 提交进安卓仓再回来加一条。
+/// 两条源，顺序是量出来的（2027-01-01，测试机 ff56b154 / 5G，同一颗 6,449,513 B 的包）：
+/// Gitee 仓库副本 4.756 s = 1,356,013 B/s；分发站跑满 120 s 只到 3,997,142 B = 33,309 B/s。
+/// 本机直连也是同一比例（1,398,133 vs 38,222）。慢的不是 nginx——在 45 上回环自取同一个
+/// URL 是 38,960,450 B/s——是境内的跨境链路。所以快源放前面，自家站留作兜底：它慢但只依赖
+/// 我们自己。两颗 zip 已进仓（`server/distribution-site/download/runtimes/android/`，
+/// sha256 与线上字节相同），Gitee raw 会 302 到 `raw.giteeusercontent.com`，reqwest 默认跟。
+/// 换镜像不会把「镜像被换包」变成「装上坏包」：包内 `manifest.json` 逐颗 sha256，对不上就
+/// 整包作废、继续试下一条。GitHub 上也有同一份（`raw.githubusercontent.com/xcqm12/…`，走中转
+/// 取回 sha256 相同），但不进候选：这台机直连 `raw.githubusercontent.com` 是
+/// `curl: (35) Recv failure: Connection was reset`，挂一条境内必死的源就是上一轮把超时
+/// 伪装成「所有下载源都失败」的那个毛病。
 ///
 /// 为什么不随 APK 装：这十四颗约 18 MiB，压在 APK 里每改一次界面都要重下整包；而且
 /// `libz.so.1`、`libbz2.so.1.0` 这种带版本号尾巴的名字，安卓安装器解 APK 时只认
 /// `lib*.so`，不保证落到 `/data/app/…/lib/<abi>/`。所以走「启动前按 manifest 校验后取到
 /// 实例 natives 目录」这条，和 JNA 那颗官方 aar 完全同一做法。
 pub(crate) fn android_natives_candidates(abi_dir: &str) -> Vec<String> {
-    vec![format!(
-        "https://aurora.qlm.org.cn/download/runtimes/android/aurora-natives-{abi_dir}.zip"
-    )]
+    vec![
+        format!("https://gitee.com/xcqmtd/aurora-launcher-android/raw/main/server/distribution-site/download/runtimes/android/aurora-natives-{abi_dir}.zip"),
+        format!("https://aurora.qlm.org.cn/download/runtimes/android/aurora-natives-{abi_dir}.zip"),
+    ]
 }
 
 /// 组件包里的清单。`name` 就是落位后的文件名（脚本里已经按 MC/LWJGL 期望的名字改过）。
@@ -2843,18 +2851,21 @@ mod tests {
     }
 
     #[test]
-    fn natives_zip_url_points_at_the_only_live_source() {
-        // 这颗 zip 只在分发站上（2027-01-01 `gh api` 查过两个仓的 release 资产和目录树，
-        // 仓里只有 JRE 索引 JSON）。以前这里摆着两条仓库副本，断言的是「形状对不对」，
-        // 而它们必然 404——所以 `fetch_first` 报出来的「所有下载源都失败」把慢源超时
-        // 和死源混成了一句话。改成只留一条，并把包名钉死。
+    fn natives_zip_prefers_the_measured_fast_source() {
+        // 顺序就是这一条的判据：Gitee 仓库副本在前（真机 1,356,013 B/s），分发站在后
+        // （同一台机 33,309 B/s，120 s 下不完 6 MiB）。两条都指向仓里真实存在的路径，
+        // 不再摆必 404 的形状断言。
         let urls = android_natives_candidates("arm64-v8a");
         assert_eq!(
             urls,
-            vec!["https://aurora.qlm.org.cn/download/runtimes/android/aurora-natives-arm64-v8a.zip".to_string()]
+            vec![
+                "https://gitee.com/xcqmtd/aurora-launcher-android/raw/main/server/distribution-site/download/runtimes/android/aurora-natives-arm64-v8a.zip".to_string(),
+                "https://aurora.qlm.org.cn/download/runtimes/android/aurora-natives-arm64-v8a.zip".to_string(),
+            ]
         );
-        assert!(android_natives_candidates("armeabi-v7a")[0]
-            .ends_with("aurora-natives-armeabi-v7a.zip"));
+        for url in android_natives_candidates("armeabi-v7a") {
+            assert!(url.ends_with("aurora-natives-armeabi-v7a.zip"), "{url}");
+        }
     }
 
     #[test]
