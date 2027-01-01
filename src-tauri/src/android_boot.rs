@@ -218,10 +218,14 @@ fn boot_android(
     // 注意 `ensure_jvm` 只建一次：若这一轮之前自检已经把 JVM 起起来了，这条 `-D` 就进不去，
     // 日志还是会往 `/logs` 去——那是自检路径的既有代价，不影响启动本身。
     let mut vm_opts: Vec<String> = Vec::new();
-    if let Some(idx) = plan.game_args.iter().position(|arg| arg == "--gameDir") {
-        if let Some(dir) = plan.game_args.get(idx + 1) {
-            vm_opts.push(format!("-Duser.dir={dir}"));
-        }
+    let game_dir = plan
+        .game_args
+        .iter()
+        .position(|arg| arg == "--gameDir")
+        .and_then(|idx| plan.game_args.get(idx + 1))
+        .cloned();
+    if let Some(dir) = &game_dir {
+        vm_opts.push(format!("-Duser.dir={dir}"));
     }
     // HotSpot 的崩溃报告默认落在**进程 CWD**，而安卓 app 的 CWD 是 `/`，写不进去。test14 的现场
     // 就是这个：`Reloading ResourceManager` 之后 signal 11，logcat 里只有 libsigchain 那六行
@@ -232,15 +236,48 @@ fn boot_android(
     // test18 起的参数注入口。放在这里而不是文件里，理由有两层：一是建 VM 之前就定死的东西
     // `System.setProperty` 补不上（`-Xint` 这类只能进 `JavaVMOption`）；二是外部数据目录
     // app 自己读不到（`shell:ext_data_rw 660`，test17 实测），而属性口已经跑通。
-    // 一轮只塞一个变量，例如 `setprop debug.aurora.jvmopts -Xint`。
+    // 一轮只塞一个变量，例如 `setprop debug.aurora.jvmopts -Xint`；填 `none` 才是「什么都不注入、
+    // 走 VM 自己的分层编译」。
+    //
+    // 这里必须有个默认值，否则新装机一定在崩溃循环里：0.7.5.5 之前属性为空时我们一个 JIT 参数
+    // 都不塞，于是跑的是 HotSpot 默认的分层编译。round E（属性清空、目击者已修好）实测能走到
+    // `Setting user: Player` → `Created window using SDL video driver: android` →
+    // `Reloading ResourceManager`，然后 `Zygote: Process N exited due to signal 11`，
+    // 一屏画面都没有。round F 单变量换 `-XX:TieredStopAtLevel=1`（回执确实是 `mixed mode`，
+    // 说明 C1 真的开着）22 次同样的段错误；round G 再单变量换 `-XX:-UseCompressedOops`，
+    // 照样段错误。三轮里 `exited cleanly (139)` 都是 0——也就是说自杀的是 VM，不是我们。
+    // 唯一验证过能出帧的仍是 `-Xint`（test18/test19 第一帧真的上屏）。慢，但能玩；
+    // 崩溃循环连玩的机会都不给。
     #[cfg(target_os = "android")]
     {
         let injected = crate::debug_prop("debug.aurora.jvmopts");
-        if !injected.is_empty() {
-            for opt in injected.split_whitespace() {
-                vm_opts.push(opt.to_string());
+        let (opts, source) = jit_options(&injected);
+        for opt in opts.split_whitespace() {
+            vm_opts.push(opt.to_string());
+        }
+        println!(
+            "[aurora-boot] JVM 档位：[{}] 来源={source}",
+            if opts.is_empty() { "空（VM 默认分层编译）" } else { opts }
+        );
+    }
+    // 低负载 options.txt。必须写在建 VM 之前：《Minecraft》是在 `Options` 构造完之后
+    // `load()` 读这份文件的，起进程再改就没机会了。手机端「装完就卡」有一半是这份默认值造成的
+    // ——桌面那套 renderDistance 12 + 华丽云 + AO，在带 ANGLE 的手机上直接掉到个位数帧。
+    #[cfg(target_os = "android")]
+    if let Some(dir) = &game_dir {
+        match apply_lowload_options(dir) {
+            Ok(changed) => {
+                if changed.is_empty() {
+                    println!("[aurora-boot] 低负载预设：options.txt 里这些键都已有值，一个字没改");
+                } else {
+                    println!(
+                        "[aurora-boot] 低负载预设写入 {} 项：{}",
+                        changed.len(),
+                        changed.join(" ")
+                    );
+                }
             }
-            println!("[aurora-boot] 属性注入 JVM 参数：{injected}");
+            Err(error) => println!("[aurora-boot] 低负载预设没写成：{error}"),
         }
     }
     // JNA 要把自带的 `libjnidispatch.so` 解到一个可写目录，取的是 `java.io.tmpdir`。那颗
@@ -1242,9 +1279,188 @@ fn install_bundled_library(
     }
 }
 
+/// 安卓首启写进 `options.txt` 的低负载预设。每一项都是 26.4 的真键名与真取值格式，
+/// 从 `client-26.4.1.jar` 的 `net/minecraft/client/Options.class` 里核出来的，不是照抄旧版：
+///
+/// * 行式是 `键:值`，读侧 `OPTION_SPLITTER = Splitter.on(':').limit(2)`（`bipush 58` = `':'`），
+///   写侧的值走 `OptionInstance.codec().encodeStart(JsonOps.INSTANCE, get())`，所以布尔就是
+///   `true`/`false`、浮点就是 `0.5` 这种 JSON 数字。
+/// * 枚举取的是各自 codec 里的序列化名，不是枚举常量名：`CloudStatus.OFF` 的名字字面量就是
+///   `false`（`FAST`→`fast`、`FANCY`→`true`），`GraphicsPreset.FAST`→`fast`，
+///   `InactivityFpsLimit` 两个值是 `minimized`/`afk`（默认 `AFK`）。
+/// * `particles` 用的是 `ParticleStatus.LEGACY_CODEC`（构造点 `getstatic LEGACY_CODEC`），
+///   即按 `id` 存，`MINIMAL.id == 2`。
+///
+/// 为什么是这几项：`inactivityFpsLimit` 的默认值 `afk` 会让《Minecraft》在 60 秒没有输入时把帧率
+/// 上限压到 `min(framerateLimit, 30)`、600 秒压到 10（`FramerateLimitTracker.getFramerateLimit`
+/// 的 tableswitch），手机上「盯着屏幕看两秒就变幻灯片」就是这一条；改成 `minimized` 只保留
+/// 窗口最小化时的节流。其余几项是纯填充率与区块开销。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const LOWLOAD_OPTIONS: &[(&str, &str)] = &[
+    ("renderDistance", "2"),
+    ("simulationDistance", "2"),
+    ("graphicsPreset", "fast"),
+    ("cloudStatus", "false"),
+    ("ambientOcclusion", "false"),
+    ("entityShadows", "false"),
+    ("vignette", "false"),
+    ("improvedFog", "false"),
+    ("improvedTransparency", "false"),
+    ("cutoutLeaves", "false"),
+    ("mipmapLevels", "0"),
+    ("maxAnisotropyBit", "0"),
+    ("biomeBlendRadius", "0"),
+    ("menuBackgroundBlurriness", "0"),
+    ("screenEffectScale", "0.0"),
+    ("fovEffectScale", "0.0"),
+    ("entityDistanceScaling", "0.5"),
+    ("particles", "2"),
+    ("inactivityFpsLimit", "minimized"),
+    ("enableVsync", "false"),
+];
+
+/// 没属性时给手机端的 JIT 档。理由全在调用点的注释里（round E/F/G 三轮实测），一句话：
+/// 这台 VM 上任何开 JIT 的组合都在建窗口之后真段错误，只有解释执行出过帧。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const ANDROID_JIT_DEFAULT: &str = "-Xint";
+
+/// 属性值 → （真正注入的参数串, 来源标签）。抽出来是因为建 VM 那段整块是 `cfg(android)`，
+/// 在宿主机上根本编译不到；判断逻辑本身跟平台无关，就该能在宿主机上测。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn jit_options(property: &str) -> (&str, &'static str) {
+    match property {
+        "" => (ANDROID_JIT_DEFAULT, "内置默认"),
+        "none" => ("", "属性=none"),
+        other => (other, "属性"),
+    }
+}
+
+/// 把预设并进已有的 `options.txt` 文本，返回（新文件内容, 这次真正新增或改动的 `键:值`）。
+///
+/// `override_existing` 为真时替换预设里那些键的旧行；为假时**只补文件里没有的键**，已有的行
+/// 原样留着——玩家在游戏内视频设置里动过的东西不该每次启动都被抹平。原有行序与 `dataVersion`
+/// 那一行都不动，预设项追加在文件末尾；读侧是 `Splitter.on(':').limit(2)`，追加的行照旧生效。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn merge_lowload_options(existing: Option<&str>, override_existing: bool) -> (String, Vec<String>) {
+    let mut kept: Vec<String> = Vec::new();
+    let mut seen: Vec<&'static str> = Vec::new();
+    let mut changed: Vec<String> = Vec::new();
+    if let Some(text) = existing {
+        for line in text.lines() {
+            let key = line.split(':').next().unwrap_or("");
+            let Some((name, value)) = LOWLOAD_OPTIONS.iter().find(|(k, _)| *k == key) else {
+                kept.push(line.to_string());
+                continue;
+            };
+            if seen.contains(name) {
+                // 旧文件里同一个键写了两遍，只认第一条；留着两行会互相覆盖。
+                continue;
+            }
+            seen.push(name);
+            let wanted = format!("{name}:{value}");
+            if override_existing && line != wanted {
+                changed.push(wanted.clone());
+                kept.push(wanted);
+            } else {
+                kept.push(line.to_string());
+            }
+        }
+    }
+    for (key, value) in LOWLOAD_OPTIONS {
+        if seen.contains(key) {
+            continue;
+        }
+        let wanted = format!("{key}:{value}");
+        kept.push(wanted.clone());
+        changed.push(wanted);
+    }
+    let mut out = kept.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    (out, changed)
+}
+
+/// 落盘。标记文件 `<game>/aurora-lowload.stamp` 决定这份预设是「本机第一次应用」还是「已经
+/// 应用过、之后交给玩家」，所以覆盖只发生一次，玩家后续在游戏里的改动不会被反复抹掉。
+/// `debug.aurora.lowload` 是测试口：`0` 整个跳过，`force` 每次启动都覆盖（A/B 用）。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn apply_lowload_options(game_dir: &str) -> Result<Vec<String>, String> {
+    #[cfg(target_os = "android")]
+    let mode = crate::debug_prop("debug.aurora.lowload");
+    #[cfg(not(target_os = "android"))]
+    let mode = String::new();
+    lowload_apply(game_dir, &mode)
+}
+
+/// 真正干活的那一层。`mode` 单独收成参数，是因为上面那段读属性整个是 `cfg(android)`，
+/// 宿主机上永远走不到——而 `force` / `restore` 这两档恰恰是帧率对照要用的，必须能测。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn lowload_apply(game_dir: &str, mode: &str) -> Result<Vec<String>, String> {
+    if mode == "0" {
+        return Ok(Vec::new());
+    }
+    let path = std::path::Path::new(game_dir).join("options.txt");
+    let stamp = std::path::Path::new(game_dir).join("aurora-lowload.stamp");
+    let bak = std::path::Path::new(game_dir).join("options.txt.aurora-bak");
+    if mode == "restore" {
+        // 预设动的是玩家自己的文件，就得留一条放回原样的路。帧率 A/B 的「关」那一侧也只能靠它：
+        // 这份文件在 app 内部目录，adb 读不到（`shell:ext_data_rw 660`，test17 实测）。
+        return match std::fs::read_to_string(&bak) {
+            Ok(text) => {
+                std::fs::write(&path, &text)
+                    .map_err(|e| format!("写 {} 失败：{e}", path.display()))?;
+                let _ = std::fs::remove_file(&stamp);
+                Ok(vec!["restore:玩家原件已放回".to_string()])
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(format!("没有 {}，没有可放回的原件", bak.display()))
+            }
+            Err(error) => Err(format!("读 {} 失败：{error}", bak.display())),
+        };
+    }
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("读 {} 失败：{error}", path.display()));
+            }
+            None
+        }
+    };
+    let first_apply = !stamp.exists();
+    let force = mode == "force";
+    let override_existing = force || first_apply || existing.is_none();
+    let (text, changed) = merge_lowload_options(existing.as_deref(), override_existing);
+    if changed.is_empty() && !override_existing {
+        return Ok(changed);
+    }
+    if let Some(text) = &existing {
+        if !bak.exists() {
+            // 只在第一次动这份文件之前存一份原件，之后不再覆盖——否则「放回原样」放回去的
+            // 会是上一轮已经改过的版本。
+            let _ = std::fs::write(&bak, text);
+        }
+    }
+    std::fs::write(&path, &text).map_err(|e| format!("写 {} 失败：{e}", path.display()))?;
+    if !stamp.exists() {
+        // 标记内容就是这份预设本身，出问题的时候在日志之外还有一份能对着看的原件。
+        let _ = std::fs::write(&stamp, format!("{}\n", LOWLOAD_OPTIONS
+            .iter()
+            .map(|(k, v)| format!("{k}:{v}"))
+            .collect::<Vec<_>>()
+            .join("\n")));
+    }
+    Ok(changed)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{apk_source, install_bundled_library, map_path, BundledSource};
+    use super::{
+        apk_source, apply_lowload_options, install_bundled_library, jit_options,
+        lowload_apply, map_path,
+        merge_lowload_options, BundledSource, ANDROID_JIT_DEFAULT, LOWLOAD_OPTIONS,
+    };
     use std::fs;
     use std::io::Write;
     use std::path::Path;
@@ -1361,5 +1577,133 @@ mod tests {
         assert_eq!(source.label(), "/data/app/x/base.apk!/arm64-v8a");
         assert!(apk_source("/data/app/x/base.apk", "resources.arsc").is_none());
         assert!(apk_source("/data/app/x/base.apk", "lib/libaurora_launcher_lib.so").is_none());
+    }
+
+    /// 没有 options.txt 时（全新实例），预设就是整份文件，每一项都得落进去。
+    #[test]
+    fn lowload_preset_fills_a_missing_file() {
+        let (text, changed) = merge_lowload_options(None, true);
+        assert_eq!(changed.len(), LOWLOAD_OPTIONS.len());
+        for (key, value) in LOWLOAD_OPTIONS {
+            assert!(
+                text.contains(&format!("{key}:{value}\n")),
+                "{key}:{value} 没写进去"
+            );
+        }
+        assert!(text.ends_with('\n'), "每行都得有自己的换行，末行也不能缺");
+    }
+
+    /// 已经有文件、且不是第一次应用时：玩家设过的值一个字都不许改，缺的键才补。
+    #[test]
+    fn lowload_preset_keeps_what_the_player_set() {
+        let (text, changed) =
+            merge_lowload_options(Some("dataVersion:4440\nrenderDistance:16\nlang:zh_cn\n"), false);
+        assert!(text.starts_with("dataVersion:4440\n"), "{text}");
+        assert!(text.contains("renderDistance:16\n"), "玩家设过的不能动");
+        assert!(text.contains("lang:zh_cn\n"), "非预设项原样保留");
+        assert!(text.contains("simulationDistance:2\n"), "缺的键要补上");
+        assert_eq!(
+            text.lines().filter(|l| l.starts_with("renderDistance:")).count(),
+            1
+        );
+        assert!(!changed.iter().any(|l| l.starts_with("renderDistance:")));
+    }
+
+    /// 覆盖模式只动预设里的键，重复行收敛成一份，别的键连值带序都不变。
+    #[test]
+    fn lowload_preset_override_replaces_only_preset_keys() {
+        let (text, changed) = merge_lowload_options(
+            Some("dataVersion:4440\nrenderDistance:12\nlang:zh_cn\nrenderDistance:8\n"),
+            true,
+        );
+        assert!(text.contains("renderDistance:2\n"));
+        assert_eq!(
+            text.lines().filter(|l| l.starts_with("renderDistance:")).count(),
+            1,
+            "{text}"
+        );
+        assert!(text.contains("lang:zh_cn\n"));
+        assert!(changed.iter().any(|l| l == "renderDistance:2"));
+    }
+
+    /// 落盘那套状态机：没标记 = 覆盖一次并留下标记；有了标记 = 只补空缺，玩家改回去的值不再被抹平。
+    #[test]
+    fn lowload_applies_once_then_leaves_the_file_alone() {
+        let dir = temp("lowload");
+        let game = dir.to_string_lossy().to_string();
+        let first = apply_lowload_options(&game).expect("全新目录要写整份预设");
+        assert_eq!(first.len(), LOWLOAD_OPTIONS.len());
+        let text = fs::read_to_string(dir.join("options.txt")).expect("文件落在磁盘上");
+        assert!(text.contains("inactivityFpsLimit:minimized\n"));
+        assert!(dir.join("aurora-lowload.stamp").exists(), "标记要落下");
+
+        // 玩家在游戏里把视野调回 12 并另存了一份（只剩两行，其余键由预设补齐）。
+        fs::write(dir.join("options.txt"), "dataVersion:4440\nrenderDistance:12\n")
+            .expect("改写玩家版本");
+        let second = apply_lowload_options(&game).expect("第二轮");
+        assert!(
+            !second.iter().any(|l| l.starts_with("renderDistance:")),
+            "覆盖只能发生一次"
+        );
+        let again = fs::read_to_string(dir.join("options.txt")).expect("文件还在");
+        assert!(again.contains("renderDistance:12\n"), "玩家的值留着");
+        assert!(again.contains("particles:2\n"), "缺的键补上");
+    }
+
+    #[test]
+    fn lowload_backup_and_restore_round_trip() {
+        let dir = temp("lowload-rt");
+        let game = dir.join("g");
+        fs::create_dir_all(&game).expect("建游戏目录");
+        let original = "dataVersion:4440\nrenderDistance:12\ncloudStatus:true\n";
+        fs::write(game.join("options.txt"), original).expect("写玩家原件");
+        // 第一次上 force：预设盖过去，同时留一份只写一次的原件备份。
+        let changed = lowload_apply(&game.to_string_lossy(), "force").expect("force 一轮");
+        assert!(changed.iter().any(|l| l == "renderDistance:2"), "该报告盖掉的行");
+        let now = fs::read_to_string(game.join("options.txt")).expect("文件还在");
+        assert!(now.contains("renderDistance:2\n"), "预设生效");
+        assert_eq!(
+            fs::read_to_string(game.join("options.txt.aurora-bak")).expect("备份在"),
+            original,
+            "备份必须是玩家原件，不是上一轮的产物"
+        );
+        // 再 force 一次，备份不许被覆盖——否则「放回原样」放回去的是改过的。
+        fs::write(game.join("options.txt"), "dataVersion:4440\nrenderDistance:8\n")
+            .expect("改写");
+        let _ = lowload_apply(&game.to_string_lossy(), "force").expect("第二轮 force");
+        assert_eq!(
+            fs::read_to_string(game.join("options.txt.aurora-bak")).expect("备份还在"),
+            original,
+            "第二次动文件时不能再覆盖备份"
+        );
+        // restore 放回原件并清掉 stamp，这样下一轮正常启动又会按「只补缺」重来一次。
+        let back = lowload_apply(&game.to_string_lossy(), "restore").expect("restore");
+        assert_eq!(back, vec!["restore:玩家原件已放回".to_string()]);
+        assert_eq!(
+            fs::read_to_string(game.join("options.txt")).expect("文件还在"),
+            original,
+            "帧率对照的「关」那一侧要靠这条回到桌面默认值"
+        );
+        assert!(!game.join("aurora-lowload.stamp").exists(), "stamp 要一起清掉");
+        // 没有备份时 restore 必须说实话，不能假装放回了。
+        fs::remove_file(game.join("options.txt.aurora-bak")).expect("删备份");
+        let err = lowload_apply(&game.to_string_lossy(), "restore").expect_err("无备份应报错");
+        assert!(err.contains("options.txt.aurora-bak"), "报错要说清楚缺什么：{err}");
+    }
+
+    #[test]
+    fn jit_default_covers_an_empty_property() {        // 新装机没有属性，这一条决定它是能玩还是崩溃循环——不能是「什么都不注入」。
+        assert_eq!(
+            jit_options(""),
+            (ANDROID_JIT_DEFAULT, "内置默认"),
+            "属性为空时必须落到内置默认档"
+        );
+        // 反过来也要能真的清空，否则 round E 那种「走 VM 默认分层编译」的对照轮做不出来。
+        assert_eq!(jit_options("none"), ("", "属性=none"));
+        assert_eq!(jit_options("-Xint"), ("-Xint", "属性"));
+        assert_eq!(
+            jit_options("-XX:TieredStopAtLevel=1 -XX:-UseCompressedOops"),
+            ("-XX:TieredStopAtLevel=1 -XX:-UseCompressedOops", "属性")
+        );
     }
 }
