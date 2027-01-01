@@ -10,17 +10,21 @@
 //!
 //! 三条硬约束，缺一条就不该装它：
 //!
-//! 1. **不改行为**。处理完按原处置放行：原来就是 `SIG_DFL` 就恢复默认再主动 `raise(sig)`，
-//!    原来是真处理函数就原样调用。进程结局与上一轮完全一致（Zygote 照旧报
-//!    `exited due to signal 11`），前端那套「exited due to signal」的判读不用改。
+//! 1. **不改行为**——但「接管」这件事要看 pc。原来就是 `SIG_DFL` 就恢复默认再主动 `raise(sig)`；
+//!    原来是真处理函数就原样调用，然后**比对现场里的 pc**：原 handler 把 pc 挪走了，说明这发信号
+//!    是它自己救回来的（HotSpot 的隐式空检查与 safepoint 轮询就是故意撞页再改现场重来），这时候
+//!    唯一正确的处置是返回执行。C 轮之前这里只看「返回了没有」，把可恢复的轮询判成死局、补一发
+//!    信号再 `_exit(139)`，等于我们自己把 JIT 打开的进程杀了。真崩（pc 不动）的结局与上一轮一致
+//!    （Zygote 照旧报 `exited due to signal 11`），前端那套「exited due to signal」的判读不用改。
 //! 2. **只用 async-signal-safe 的东西**。崩溃点什么都可能是——也可能是持着 loader 锁的 `dlopen`，
 //!    所以这里不分配、不加锁、不走 `format!`/`println!`/`dladdr`，只用 `open`/`read`/`close`
 //!    加手写 hex 加 `__android_log_write`（libsigchain 自己也是从处理函数里这么打 logcat 的）。
 //!    映射信息一律从 `/proc/self/maps` 现读现解析：它比 `dladdr` 多给出**文件内偏移**，
 //!    而那一列可以直接喂给 `llvm-addr2line -e <未剥离的 .so>`。
 //! 3. **封顶**。HotSpot 的隐式空检查本来就要主动撞 SIGSEGV 再由自己的 handler 兜住，一次启动
-//!    可能出现几十次「正常」信号；所以只放行前 `EVENTS_CAP` 次，并用 `IN_HANDLER` 排掉
-//!    处理函数自己踩坏指针造成的二次崩溃。
+//!    可能出现几十次「正常」信号；所以现场只留前 `EVENTS_CAP` 次，并用 `IN_HANDLER` 排掉
+//!    处理函数自己踩坏指针造成的二次崩溃。round E 的实测是每轮启动 300 多发交回，所以
+//!    连「交回原 handler」这一行也要按 `CHATTER_CAP` 限量——取证不该变成卡顿的一部分。
 
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_void};
@@ -34,6 +38,9 @@ const MAPS_PATH: [u8; 16] = *b"/proc/self/maps\0";
 const ALT_STACK_SIZE: usize = 64 * 1024;
 /// 一次启动最多留几份现场。见文件头第 3 条。
 const EVENTS_CAP: u32 = 8;
+/// 「交回原 handler」这一行最多写几次。真机一轮启动有 300 多发可恢复信号，这行不做限量的话
+/// 就是 300 多次同步 logcat 写入，全花在游戏线程的信号处理里。
+const CHATTER_CAP: u32 = 12;
 /// `signum` 直接当下标，bionic 的有效信号号都 < 32。
 const NSIG: usize = 32;
 /// 一个装着 JVM + WebView + SDL 的 app 进程有 2–3 千条映射，只留 240 条的话高位地址（我们那些
@@ -231,6 +238,12 @@ static TABLE: Raw<[Map; MAX_MAPS]> = Raw(unsafe { core::mem::zeroed() });
 static OLD_ACT: Raw<[libc::sigaction; NSIG]> = Raw(unsafe { core::mem::zeroed() });
 static MAP_COUNT: AtomicU32 = AtomicU32::new(0);
 static EVENTS: AtomicU32 = AtomicU32::new(0);
+/// 其中「原 handler 改了现场、自己救回来」的次数。这一列必须和 `EVENTS` 分开数：
+/// 隐式空检查与 safepoint 轮询本来就要主动撞 SIGSEGV，一次启动可能几十次，混在一个计数里
+/// 就把真正那份现场挤掉了。
+static RECOVERED: AtomicU32 = AtomicU32::new(0);
+/// 一共往原 handler 交回过多少发。只用来给「交回」那行日志限量，见 `chain`。
+static CHAINED: AtomicU32 = AtomicU32::new(0);
 static IN_HANDLER: AtomicBool = AtomicBool::new(false);
 
 extern "C" {
@@ -242,7 +255,28 @@ extern "C" {
 /// 必须在 `ensure_jvm` **之后**调：libsigchain 会截走 `sigaction`，装晚至少能确定这里的
 /// `old` 是 HotSpot/ART 处理完之后的状态——`old=0(SIG_DFL)` 就是「JVM 起来了却没人接 signal 11」
 /// 的直接证据，那正是 test15 推断的东西。
+///
+/// 但「看着像帮忙，其实可能是凶手」这一点一直没分开测过：round E 那条
+/// `E/libsigchain: reverting to SIG_DFL handler for signal 11` 说的是**我们挂上去之后**
+/// sigchain 把 signal 11 的处置改回了默认动作，那以后 HotSpot 的隐式空检查/安全点轮询就没人
+/// 接管了，下一发直接以 signal 11 终止。E/F/G 三轮开着 JIT 全是在有目击者的情况下崩的，
+/// 「这台 VM 的 JIT 本身不行」和「目击者把可恢复信号变成了致命」这两个假设谁也没被排除。
+/// `debug.aurora.witness=0` 就是那台 A/B 的开关：什么都不装，JIT 崩不崩只由 VM 自己说。
+/// 属性值 → 装不装。空值 = 装（默认行为不能变，否则新装机没人看现场）；
+/// `0/off/none/false` = 不装。整个模块是 `cfg(android)`，所以这段判断只能在真机上验，
+/// 宿主机没有用例位；口径和 `android_boot::jit_options` 一致。
+fn witness_disabled(property: &str) -> bool {
+    matches!(
+        property.trim().to_ascii_lowercase().as_str(),
+        "0" | "off" | "none" | "false"
+    )
+}
+
 pub fn install() -> String {
+    let switch = crate::debug_prop("debug.aurora.witness");
+    if witness_disabled(&switch) {
+        return format!("属性 debug.aurora.witness={switch} → 一个处理函数都没装，signal 11 全交回原处");
+    }
     let mut note = String::new();
     unsafe {
         // 顺带把 test15 那个假设的现场值取出来：HotSpot 的 `set_signal_handlers()` 里有
@@ -856,6 +890,24 @@ fn sig_name(sig: c_int) -> &'static [u8] {
     }
 }
 
+/// 读现场里的 pc。交回原 handler 前后各读一次，差值就是「它有没有改现场」。
+#[cfg(target_arch = "aarch64")]
+unsafe fn pc_of(uctx: *mut c_void) -> u64 {
+    if uctx.is_null() {
+        0
+    } else {
+        (*uctx.cast::<libc::ucontext_t>()).uc_mcontext.pc as u64
+    }
+}
+#[cfg(target_arch = "arm")]
+unsafe fn pc_of(uctx: *mut c_void) -> u64 {
+    if uctx.is_null() {
+        0
+    } else {
+        (*uctx.cast::<libc::ucontext_t>()).uc_mcontext.arm_pc as u64
+    }
+}
+
 /// 把信号交回原来的处置。这一条决定「装目击者」是不是真的不改行为。
 unsafe fn chain(sig: c_int, info: *const libc::siginfo_t, uctx: *mut c_void) {
     let old = if (sig as usize) < NSIG {
@@ -868,17 +920,50 @@ unsafe fn chain(sig: c_int, info: *const libc::siginfo_t, uctx: *mut c_void) {
         let f: extern "C" fn(c_int, *const libc::siginfo_t, *mut c_void) =
             core::mem::transmute(h);
         // test16 只看到「交回去之后进程照样死」，分不清是那个 handler 认下了这发信号却没救回来，
-        // 还是它压根没接管（返回了）。两条 log 夹住这一次调用，落在哪条上就是哪种。
-        let mut pre = Buf::new();
-        pre.t("[aurora-crash] 交回原 handler 0x")
-            .hex(h as u64)
-            .t("，下面这条「已返回」没出现就是它自己吞下或死在里面");
-        pre.emit();
+        // 还是它压根没接管。两条 log 夹住这一次调用，再看 pc 有没有被挪走：挪走了就是它救回来的。
+        let before = pc_of(uctx);
+        // 这一行以前是每发信号写一次 logcat。真机一轮启动有 300 多发可恢复的轮询/隐式空检查，
+        // 全都同步走一遍 `__android_log_write`，等于把取证的成本压在游戏线程的信号处理里——
+        // 我们正在查的就是「玩起来非常卡」，不能自己再往里加。所以和前后的 pc 一样只记前若干次。
+        let n = CHAINED.fetch_add(1, Ordering::Relaxed);
+        let talk = n < CHATTER_CAP;
+        if talk {
+            let mut pre = Buf::new();
+            pre.t("[aurora-crash] 交回原 handler 0x")
+                .hex(h as u64)
+                .t("，下面这条「已返回」没出现就是它自己吞下或死在里面");
+            pre.emit();
+        }
         f(sig, info, uctx);
+        let after = pc_of(uctx);
+        if after != before {
+            // 原 handler 改了 pc = 它靠改现场把这一发救回来了。HotSpot 的 safepoint 轮询
+            // （`ldr wzr,[polling_page]` 故意撞 PROT_NONE 那一页）和隐式空检查走的都是这条路：
+            // handler 把 pc 挪过那条取数指令，然后**正常返回**。「返回」在这类实现里恰恰是
+            // 成功的信号，不是没接管——旧版本在这里只看「返回了没有」，于是把一次可恢复的轮询
+            // 当成死局，恢复默认动作再补一发，最后 `_exit(139)` 自己杀了进程。
+            // 真机上 C1 那一轮崩的 si_addr 每次都正好等于 x8，而指令窗口末尾就是
+            // `f9401b88`(`ldr x8,[x28,#48]`) + `b940011f`(`ldr wzr,[x8]`)，就是这个形状。
+            let n = RECOVERED.fetch_add(1, Ordering::Relaxed);
+            if n < EVENTS_CAP {
+                let mut b = Buf::new();
+                b.t("[aurora-crash] 原 handler 0x")
+                    .hex(h as u64)
+                    .t(" 把 pc 从 0x")
+                    .hex(before)
+                    .t(" 挪到 0x")
+                    .hex(after)
+                    .t("（第 ")
+                    .dec(u64::from(n) + 1)
+                    .t(" 次改现场）——它自己恢复的，返回执行");
+                b.emit();
+            }
+            return;
+        }
         let mut post = Buf::new();
         post.t("[aurora-crash] 原 handler 0x")
             .hex(h as u64)
-            .t(" 已返回，没有接管这发信号");
+            .t(" 返回且 pc 一字未改，才算没接管这发信号");
         post.emit();
         // 老 handler 返回了也不能回坏指令上，下面照样恢复默认再补一发。
     } else if h == libc::SIG_IGN {
