@@ -74,10 +74,21 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
     textAlign = Paint.Align.CENTER
     color = Color.WHITE
   }
-  private val hint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(225, 255, 235, 150) }
+  /** 键帽角标：写这颗实际发的键。`Align.RIGHT` 才能贴着右上角排而不溢出。 */
+  private val hint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = Color.argb(225, 255, 235, 150)
+    textAlign = Paint.Align.RIGHT
+  }
 
-  /** 一颗屏上按钮。`id` 就是动作目录里的 id，所以按钮和面板说的永远是同一套名字。 */
-  private class Slot(val id: String, val text: String, val rect: RectF)
+  /**
+   * 一颗屏上按钮。`id` 就是动作目录里的 id，所以按钮和面板说的永远是同一套名字。
+   * `bind` 是这颗现在**实际发出去**的键（背包 → E），从注入层的动作目录读，所以玩家把
+   * 背包改成 Tab 之后屏上这颗跟着变，不会写着 E 发着别的。
+   */
+  private class Slot(val id: String, val text: String, val rect: RectF, val bind: String?)
+
+  /** 动作 id → 当前绑定的显示名。目录读不到时是空的，屏上只写中文名，不瞎猜一个键。 */
+  private val bindNames = HashMap<String, String>()
 
   private val slots = mutableListOf<Slot>()
   private var stickCx = 0f
@@ -105,6 +116,27 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
   private var cursorY = 0f
 
   /**
+   * 系统栏与挖孔压下来的那圈不能摸的地方（屏像素）。test22 量到的第一个硬缺陷就在这：
+   * 顶排角标原本从 y=16 起画，而状态栏占掉上面 144 px，`dumpsys window` 里
+   * `Window{… u0 StatusBar}` 是我们的上层窗口——手指落在状态栏上的触摸根本到不了本 View，
+   * 于是「隐藏」点不动、模式切不了，收起之后连「唤出」都摸不到。
+   */
+  private var insetL = 0f
+  private var insetT = 0f
+  private var insetR = 0f
+  private var insetB = 0f
+
+  // layout() 每次按 insets 重算，place() 与 onDraw 都读这四个值。
+  private var safeL = 0f
+  private var safeT = 0f
+  private var safeR = 0f
+  private var safeB = 0f
+
+  /** 底部接口行的左边界与上边界，提示语要给它让位（不然两行字叠在一起）。 */
+  private var bottomRowLeft = 0f
+  private var bottomRowTop = 0f
+
+  /**
    * View 像素 → 窗口像素。SDL 建的窗口就是 Surface 尺寸，但状态栏/挖孔会让两者差一截，
    * 差一点就是「点右下角却点中别处」，所以按 `nativeWindowSize()` 的实测值换算。
    */
@@ -121,6 +153,11 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
     setBackgroundColor(Color.TRANSPARENT)
     // 盖在 SDLSurface 上面；SDL 自己的隐藏输入框也在同一个 parent 里，不抢触摸。
     elevation = 24f
+    // insets 一变就重排；把 insets 原样返回，别把它吃掉——SDLSurface 也要这份。
+    setOnApplyWindowInsetsListener { _, insets ->
+      if (readInsets()) relayout()
+      insets
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -153,6 +190,10 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
       // 收起状态**不能**设成 GONE：GONE 的 View 收不到触摸，那颗「唤出」角标就永远点不到了。
       visibility = VISIBLE
       invalidate()
+      // attach 那一刻游戏窗口往往还没建，读到的 windowID=0 是**旧值**，拿它下结论会把
+      // 「注入没通」和「读得太早」混成一件事。挂个慢速刷新，屏上那行始终是现在的状态。
+      removeCallbacks(stateTicker)
+      postDelayed(stateTicker, STATE_MS)
       return
     }
     if (attempt < PROBE_TRIES) {
@@ -168,10 +209,58 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
     if (ready) SdlMinecraftActivity.nativeSetTuning(sensitivity, maxStep, deadZone, if (invertY) 1 else 0)
   }
 
+  /** 半秒一次的只读刷新；文本没变就不重绘，免得在屏幕上一闪一闪。 */
+  private val stateTicker = object : Runnable {
+    override fun run() {
+      if (!ready) return
+      val line = try {
+        SdlMinecraftActivity.nativeInputState()
+      } catch (t: Throwable) {
+        null
+      }
+      if (line != null && line != lastStateLine) {
+        lastStateLine = line
+        Log.i(TAG, line)
+        invalidate()
+      }
+      postDelayed(this, STATE_MS)
+    }
+  }
+
+  override fun onDetachedFromWindow() {
+    removeCallbacks(stateTicker)
+    super.onDetachedFromWindow()
+  }
+
   /** 冷启动把存好的映射推回注入层。坏 JSON 在 Rust 侧逐条丢弃，这里不用防。 */
   private fun restoreKeymap() {
     if (!ready) return
     prefs.getString(KEY_KEYMAP, null)?.let { SdlMinecraftActivity.nativeKeymapApply(it) }
+    refreshBindNames()
+  }
+
+  /**
+   * 从注入层读每条动作**当前**绑定，供键帽角标用。目录是那份 JSON 的唯一作者（Rust
+   * `catalog_json`），所以这里只做显示层的缩写：`鼠标左键` 截成 `左键`，芯片只有那么宽。
+   */
+  private fun refreshBindNames() {
+    val json = try {
+      SdlMinecraftActivity.nativeActionCatalog()
+    } catch (t: Throwable) {
+      null
+    } ?: return
+    try {
+      val actions = JSONObject(json).getJSONArray("actions")
+      for (i in 0 until actions.length()) {
+        val a = actions.getJSONObject(i)
+        bindNames[a.getString("id")] = a.getString("name").removePrefix("鼠标")
+      }
+    } catch (t: Throwable) {
+      Log.w(TAG, "读动作目录失败，键帽不显示键名：${t.javaClass.simpleName}")
+      return
+    }
+    if (width > 0) layout(width.toFloat(), height.toFloat())
+    invalidate()
   }
 
   /**
@@ -210,8 +299,66 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
 
   override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
     super.onSizeChanged(w, h, oldw, oldh)
+    readInsets()
     layout(w.toFloat(), h.toFloat())
     syncCursor(true)
+  }
+
+  /**
+   * 读系统栏 + 挖孔压掉的边。`rootWindowInsets` 在 attach 之前是 null，所以两条路都留：
+   * 拿得到就用它（API 23+，本包 minSdk 24），拿不到就退回 `getWindowVisibleDisplayFrame`——
+   * 后者给的是「可见帧」，状态栏/导航条都已经扣掉了，缺的只是挖孔。
+   */
+  private fun readInsets(): Boolean {
+    var l = 0f
+    var t = 0f
+    var r = 0f
+    var b = 0f
+    val ri = if (android.os.Build.VERSION.SDK_INT >= 23) rootView?.rootWindowInsets else null
+    if (ri != null) {
+      l = ri.systemWindowInsetLeft.toFloat()
+      t = ri.systemWindowInsetTop.toFloat()
+      r = ri.systemWindowInsetRight.toFloat()
+      b = ri.systemWindowInsetBottom.toFloat()
+      if (android.os.Build.VERSION.SDK_INT >= 28) {
+        ri.displayCutout?.let { c ->
+          l = maxOf(l, c.safeInsetLeft.toFloat())
+          t = maxOf(t, c.safeInsetTop.toFloat())
+          r = maxOf(r, c.safeInsetRight.toFloat())
+          b = maxOf(b, c.safeInsetBottom.toFloat())
+        }
+      }
+    } else if (width > 0 && height > 0) {
+      val vis = android.graphics.Rect()
+      getWindowVisibleDisplayFrame(vis)
+      if (vis.width() > 0 && vis.height() > 0) {
+        l = vis.left.toFloat()
+        t = vis.top.toFloat()
+        r = (width - vis.right).toFloat().coerceAtLeast(0f)
+        b = (height - vis.bottom).toFloat().coerceAtLeast(0f)
+      }
+    }
+    // 荒谬值当没有：整屏都被吃掉时（悬浮窗、分屏）宁可贴边画，也不要画到看不见的地方。
+    if (l + r >= width * 0.6f || t + b >= height * 0.6f) {
+      l = 0f
+      t = 0f
+      r = 0f
+      b = 0f
+    }
+    if (l == insetL && t == insetT && r == insetR && b == insetB) return false
+    insetL = l
+    insetT = t
+    insetR = r
+    insetB = b
+    return true
+  }
+
+  private fun relayout() {
+    if (width > 0 && height > 0) {
+      readInsets()
+      layout(width.toFloat(), height.toFloat())
+      invalidate()
+    }
   }
 
   private fun layout(w: Float, h: Float) {
@@ -219,55 +366,104 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
     val s = uiScale
     val unit = minOf(w, h)
     label.textSize = 0.030f * unit * s
-    hint.textSize = 0.026f * unit
+    hint.textSize = 0.018f * unit * s
     val gap = 0.006f * w
     val chipW = 0.060f * w * s
     val chipH = 0.070f * h * s
+    val left = insetL
+    val top = insetT
+    val right = w - insetR
+    val bottom = h - insetB
+    safeL = left
+    safeT = top
+    safeR = right
+    safeB = bottom
 
     // 右上角三颗固定：面板、模式、隐藏。隐藏必须留一颗能再叫出来的地方（见 makeVisible）。
-    rectTo(hideRect, w - chipW - gap, gap, chipW, chipH)
-    rectTo(modeRect, hideRect.left - chipW - gap, gap, chipW, chipH)
-    rectTo(panelRect, modeRect.left - chipW - gap, gap, chipW, chipH)
+    rectTo(hideRect, right - chipW - gap, top + gap, chipW, chipH)
+    rectTo(modeRect, hideRect.left - chipW - gap, top + gap, chipW, chipH)
+    rectTo(panelRect, modeRect.left - chipW - gap, top + gap, chipW, chipH)
     // 收起之后只剩这颗角标，位置与「隐藏」重合，摸得熟。
-    rectTo(restoreRect, w - 0.062f * w * s, gap, 0.062f * w * s, 0.062f * h * s)
+    rectTo(restoreRect, right - 0.062f * w * s - gap, top + gap, 0.062f * w * s, 0.062f * h * s)
 
     val iw = 0.044f * w * s
-    var ix = panelRect.right + gap
     if (mode == Mode.PLAY) {
-      stickCx = 0.115f * w
-      stickCy = h - 0.19f * h
+      stickCx = left + 0.115f * w
+      stickCy = bottom - 0.19f * h
       stickR = 0.075f * unit * s
       // 右手拇指区：破坏那颗粒子最大、位置最靠下，其余按用得多的程度往上排。
-      slots.add(Slot("attack", "破坏", rr(w - 0.078f * w * s, h - 0.086f * h * s, 0.112f * w * s, 0.150f * h * s)))
-      slots.add(Slot("use", "放置", rr(w - 0.196f * w * s, h - 0.128f * h * s, 0.096f * w * s, 0.130f * h * s)))
-      slots.add(Slot("jump", "跳跃", rr(w - 0.070f * w * s, h - 0.230f * h * s, 0.096f * w * s, 0.130f * h * s)))
-      slots.add(Slot("sneak", "潜行", rr(w - 0.190f * w * s, h - 0.250f * h * s, 0.090f * w * s, 0.120f * h * s)))
-      slots.add(Slot("sprint", "疾跑", rr(w - 0.292f * w * s, h - 0.150f * h * s, 0.090f * w * s, 0.120f * h * s)))
-      slots.add(Slot("fly", "飞行", rr(w - 0.070f * w * s, h - 0.360f * h * s, 0.090f * w * s, 0.120f * h * s)))
+      // 这些坐标写的是**按钮中心**离右下有多远，所以必须用 rc()；早先用 rr() 当左上角，
+      // 破坏那颗算下来右边界 2696.7、下边界 1276.8，而屏只有 2608x1200——两颗边都出屏。
+      addSlot("attack", "破坏", rc(right - 0.078f * w * s, bottom - 0.086f * h * s, 0.112f * w * s, 0.150f * h * s))
+      addSlot("use", "放置", rc(right - 0.196f * w * s, bottom - 0.128f * h * s, 0.096f * w * s, 0.130f * h * s))
+      addSlot("jump", "跳跃", rc(right - 0.070f * w * s, bottom - 0.230f * h * s, 0.096f * w * s, 0.130f * h * s))
+      addSlot("sneak", "潜行", rc(right - 0.190f * w * s, bottom - 0.250f * h * s, 0.090f * w * s, 0.120f * h * s))
+      addSlot("sprint", "疾跑", rc(right - 0.292f * w * s, bottom - 0.150f * h * s, 0.090f * w * s, 0.120f * h * s))
+      addSlot("fly", "飞行", rc(right - 0.070f * w * s, bottom - 0.360f * h * s, 0.090f * w * s, 0.120f * h * s))
       val hb = 0.032f * w * s
-      var hx = 0.30f * w
+      var hx = left + 0.30f * w
       for (i in 0 until 9) {
-        slots.add(Slot("slot_" + (i + 1), (i + 1).toString(), rr(hx, gap, hb, chipH)))
+        addSlot("slot_" + (i + 1), (i + 1).toString(), rr(hx, top + gap, hb, chipH))
         hx += hb + gap * 0.6f
       }
-      slots.add(Slot("wheel_up", "滚+", rr(hx, gap, hb, chipH)))
-      slots.add(Slot("wheel_down", "滚-", rr(hx + hb + gap * 0.6f, gap, hb, chipH)))
-      for ((id, name) in INTERFACE_KEYS) {
-        slots.add(Slot(id, name, rr(ix, h - chipH - gap, iw, chipH)))
-        ix += iw + gap
-      }
+      addSlot("wheel_up", "滚+", rr(hx, top + gap, hb, chipH))
+      addSlot("wheel_down", "滚-", rr(hx + hb + gap * 0.6f, top + gap, hb, chipH))
+      keyRow(INTERFACE_KEYS, iw, chipH, gap, left + 0.30f * w, right, bottom)
     } else {
       // 指针模式：左/中/右竖排在右边缘，位置不动，练得出肌肉记忆。
       val mb = 0.052f * w * s
-      slots.add(Slot("attack", "左键", rr(w - mb * 2.0f, h * 0.34f, mb * 2.0f, chipH * 1.4f)))
-      slots.add(Slot("use", "右键", rr(w - mb * 2.0f, h * 0.34f + chipH * 1.6f, mb * 2.0f, chipH * 1.4f)))
-      slots.add(Slot("pick_block", "中键", rr(w - mb * 2.0f, h * 0.34f + chipH * 3.2f, mb * 2.0f, chipH * 1.4f)))
-      for ((id, name) in POINTER_KEYS) {
-        slots.add(Slot(id, name, rr(ix, h - chipH - gap, iw, chipH)))
-        ix += iw + gap
-      }
+      addSlot("attack", "左键", rr(right - mb * 2.0f - gap, top + 0.34f * h, mb * 2.0f, chipH * 1.4f))
+      addSlot("use", "右键", rr(right - mb * 2.0f - gap, top + 0.34f * h + chipH * 1.6f, mb * 2.0f, chipH * 1.4f))
+      addSlot("pick_block", "中键", rr(right - mb * 2.0f - gap, top + 0.34f * h + chipH * 3.2f, mb * 2.0f, chipH * 1.4f))
+      keyRow(POINTER_KEYS, iw, chipH, gap, left + 0.04f * w, right, bottom)
     }
   }
+
+  /** 底部接口行：从右往左铺，铺到左边越界就换上一行。原来是从右上角那颗的右边界往右长，七颗里有三颗整个出屏。 */
+  private fun keyRow(
+    keys: List<Pair<String, String>>,
+    iw: Float,
+    ih: Float,
+    gap: Float,
+    minX: Float,
+    right: Float,
+    bottom: Float,
+  ) {
+    var x = right - gap
+    var y = bottom - gap - ih
+    bottomRowLeft = x
+    bottomRowTop = y
+    for ((id, name) in keys) {
+      if (x - iw < minX) {
+        x = right - gap
+        y -= ih + gap
+        bottomRowTop = y
+      }
+      addSlot(id, name, RectF(x - iw, y, x, y + ih))
+      x -= iw + gap
+      bottomRowLeft = x
+    }
+  }
+
+  private fun addSlot(id: String, name: String, r: RectF) {
+    place(r)
+    slots.add(Slot(id, name, r, bindNames[id]))
+  }
+
+  /** 兜底：任何分辨率、任何一次转屏都不许把按钮留在屏外或系统栏下面。 */
+  private fun place(r: RectF) {
+    var dx = 0f
+    var dy = 0f
+    if (r.right > safeR) dx = safeR - r.right
+    if (r.left + dx < safeL) dx = safeL - r.left
+    if (r.bottom > safeB) dy = safeB - r.bottom
+    if (r.top + dy < safeT) dy = safeT - r.top
+    if (dx != 0f || dy != 0f) r.offset(dx, dy)
+  }
+
+  /** 中心语义：`(cx, cy)` 是按钮中心。 */
+  private fun rc(cx: Float, cy: Float, w: Float, h: Float) =
+    RectF(cx - w / 2f, cy - h / 2f, cx + w / 2f, cy + h / 2f)
 
   private fun rr(x: Float, y: Float, w: Float, h: Float) = RectF(x, y, x + w, y + h)
 
@@ -281,6 +477,8 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
 
   override fun onDraw(canvas: Canvas) {
     if (!ready) return
+    // 状态栏会随通知栏下拉、沉浸式切换、转屏而变，这里补一次轮询：监听器没被派发时也能跟上。
+    if (readInsets()) layout(width.toFloat(), height.toFloat())
     if (!shown) {
       drawChip(canvas, restoreRect, "唤出")
       return
@@ -291,7 +489,15 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
       canvas.drawRoundRect(slot.rect, 14f, 14f, fill)
       stroke.color = Color.argb(150, 255, 255, 255)
       canvas.drawRoundRect(slot.rect, 14f, 14f, stroke)
-      canvas.drawText(slot.text, slot.rect.centerX(), slot.rect.centerY() + label.textSize / 3f, label)
+      // 有角标时主字往上让半格，否则两颗字在中间叠成一团。
+      val dy = if (slot.bind == null) label.textSize / 3f else -hint.textSize * 0.35f
+      canvas.drawText(slot.text, slot.rect.centerX(), slot.rect.centerY() + dy, label)
+      if (slot.bind != null) {
+        canvas.drawText(
+          slot.bind, slot.rect.right - hint.textSize * 0.35f,
+          slot.rect.top + hint.textSize * 1.05f, hint,
+        )
+      }
     }
     drawChip(canvas, panelRect, "面板")
     drawChip(canvas, modeRect, if (mode == Mode.PLAY) "操作" else "指针")
@@ -317,14 +523,38 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
     canvas.drawCircle(cx, cy, arm * 0.55f, stroke)
     stroke.strokeWidth = 2f
 
+    // 两行字都得留在安全区里。原来 hint 是默认的左对齐、起点又取在屏幕中线，
+    // 于是「左摇杆走路…」和注入层状态那串都从中间往右长，后半截直接出了屏。
+    hint.textAlign = Paint.Align.CENTER
     canvas.drawText(
       if (mode == Mode.PLAY) "左摇杆走路 · 空白处拖动转视角 · 「面板」里看可做操作并改键位"
       else "拖动移动光标 · 单击=左键 · 双指上下滑=滚轮",
-      width / 2f,
-      height - 4f,
-      hint
+      (safeL + minOf(bottomRowLeft, safeR)) / 2f,
+      bottomRowTop - 8f,
+      hint,
     )
-    canvas.drawText(lastStateLine, panelRect.centerX(), panelRect.bottom + hint.textSize + 4f, hint)
+    hint.textAlign = Paint.Align.RIGHT
+    val avail = (safeR - safeL - 4f).coerceAtLeast(0f)
+    // 一行塞不下就别用省略号把后半截砍掉：windowID、来源、窗口尺寸正是「点了没反应」时
+    // 唯一要看的那几个字，砍掉等于没写。在「，光标=」处折成两行。
+    val cut = lastStateLine.indexOf("，光标=")
+    val lines = if (cut > 0) {
+      listOf(lastStateLine.substring(0, cut), lastStateLine.substring(cut + 1))
+    } else {
+      listOf(lastStateLine)
+    }
+    var lineTop = panelRect.bottom + hint.textSize + 4f
+    for (raw in lines) {
+      val n = hint.breakText(raw, 0, raw.length, false, avail, null)
+      canvas.drawText(
+        if (n < raw.length) raw.substring(0, n) + "…" else raw,
+        safeR - 2f,
+        lineTop,
+        hint,
+      )
+      lineTop += hint.textSize + 2f
+    }
+    hint.textAlign = Paint.Align.LEFT
   }
 
   private fun drawChip(canvas: Canvas, r: RectF, name: String) {
@@ -371,7 +601,7 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
       mode = if (mode == Mode.PLAY) Mode.POINTER else Mode.PLAY
       prefs.edit().putString(KEY_MODE, mode.name).apply()
       releaseAll()
-      layout(width.toFloat(), height.toFloat())
+      relayout()
       return
     }
     if (panelRect.contains(x, y)) {
@@ -401,11 +631,29 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
       lastDragY = y
       dragMoved = false
       wheelId = INVALID
+      warpCursorTo(x, y)
     } else if (wheelId == INVALID) {
       // 第二根手指落下来 = 滚轮手势，第一根继续拖光标。
       wheelId = id
       wheelAcc = 0f
       lastLookY = y
+    }
+  }
+
+  /**
+   * 手指落在哪，光标就到哪。`up()` 里「没拖动过就算单击」发的是 attack/使用，而《Minecraft》
+   * 的点击看的是**光标所在的那一格**，不是手指坐标——不挪的话，手指点 A 格、手里剑砍在 B 格，
+   * 原地轻点永远打不到想看的东西。走的是已有的相对量接口，所以 Rust 侧 `clamp_cursor`
+   * 的夹取照样生效，挪完再回读一次，画出来的和发出去的是同一份。
+   */
+  private fun warpCursorTo(x: Float, y: Float) {
+    if (!ready) return
+    syncCursor(true)
+    val dx = x * scaleX - cursorX
+    val dy = y * scaleY - cursorY
+    if (dx != 0f || dy != 0f) {
+      SdlMinecraftActivity.nativeCursorMove(dx, dy)
+      syncCursor(false)
     }
   }
 
@@ -523,7 +771,7 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
   fun makeVisible() {
     shown = true
     prefs.edit().putBoolean(KEY_SHOWN, true).apply()
-    layout(width.toFloat(), height.toFloat())
+    relayout()
     invalidate()
   }
 
@@ -589,8 +837,7 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
     list.addView(numberBox("按钮与字体大小（默认 1.0）", KEY_SCALE) {
       if (it in 0.6f..2.0f) {
         uiScale = it
-        layout(width.toFloat(), height.toFloat())
-        invalidate()
+        relayout()
       }
     })
     list.addView(CheckBox(owner).apply {
@@ -676,6 +923,7 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
       return
     }
     prefs.edit().putString(KEY_KEYMAP, SdlMinecraftActivity.nativeKeymapJson()).apply()
+    refreshBindNames()
     reopenPanel()
   }
 
@@ -766,6 +1014,7 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
     private const val INVALID = -1
     private const val PROBE_TRIES = 40
     private const val PROBE_MS = 200L
+    private const val STATE_MS = 500L
     private const val WHEEL_PX = 60f
     private const val DRAG_SLOPE = 12f
 

@@ -57,6 +57,10 @@ pub const EV_MOUSE_MOTION: u32 = 0x400;
 pub const EV_MOUSE_BUTTON_DOWN: u32 = 0x401;
 pub const EV_MOUSE_BUTTON_UP: u32 = 0x402;
 pub const EV_MOUSE_WHEEL: u32 = 0x403;
+/// 窗口事件从 `0x202` 起（`0x200`/`0x201` 被 SDL 留给 sdl2-compat，见头文件注释）。
+/// 补发尺寸事件要用的是这两颗：`RESIZED` 给逻辑尺寸、`PIXEL_SIZE_CHANGED` 给像素尺寸。
+pub const EV_WINDOW_RESIZED: u32 = 0x206;
+pub const EV_WINDOW_PIXEL_SIZE_CHANGED: u32 = 0x207;
 
 /// `SDL_BUTTON_MASK(X) = 1u << ((X)-1)`（`SDL_mouse.h`）：左=1、中=2、右=4。
 /// `MOTION.state` 里放的是**掩码**而不是按钮号，所以整层只留这一条算式，不留三份常量。
@@ -174,6 +178,19 @@ pub struct WheelEvent {
     pub integer_y: i32,
 }
 
+/// `SDL_WindowEvent`：`SDL_events.h` 里 `data1`/`data2` 是紧跟 windowID 的两个 `Sint32`
+/// （字节偏移 24/28），含义随类型变——尺寸事件里就是宽和高。补发窗口尺寸要用它。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WindowEvent {
+    pub kind: u32,
+    pub reserved: u32,
+    pub timestamp: u64,
+    pub window_id: u32,
+    pub data1: i32,
+    pub data2: i32,
+}
+
 /// `SDL_Event` 联合体。`bytes` 那一格既是 128 字节的占位，也是「先清零再按字段填」的入口。
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -185,6 +202,7 @@ pub union Event {
     pub key: KeyboardEvent,
     pub text: TextInputEvent,
     pub wheel: WheelEvent,
+    pub window: WindowEvent,
     pub bytes: [u8; EVENT_BYTES],
 }
 
@@ -262,6 +280,15 @@ pub fn key_event(window_id: u32, scancode: u16, down: bool, repeat: bool, mod_st
 pub fn text_event(window_id: u32, text: *const u8) -> Event {
     let mut ev = blank(EV_TEXT_INPUT, window_id);
     ev.text.text = text;
+    ev
+}
+
+/// 窗口事件。`RESIZED` 的 data1/data2 是逻辑尺寸、`PIXEL_SIZE_CHANGED` 的是像素尺寸——
+/// 两边都得填对，MC 只从这两颗里取自己那套 GUI/输入坐标系。
+pub fn window_event(kind: u32, window_id: u32, data1: i32, data2: i32) -> Event {
+    let mut ev = blank(kind, window_id);
+    ev.window.data1 = data1;
+    ev.window.data2 = data2;
     ev
 }
 
@@ -691,6 +718,7 @@ pub fn catalog_json(overrides: &BTreeMap<&'static str, Binding>) -> String {
 #[cfg(target_os = "android")]
 mod imp {
     use super::*;
+    use core::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     extern "C" {
@@ -709,6 +737,9 @@ mod imp {
     type GetWindowSizeFn = unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int);
     type SetModStateFn = unsafe extern "C" fn(u16);
     type SdlMallocFn = unsafe extern "C" fn(usize) -> *mut c_void;
+    /// `SDL_GetMouseFocus` / `SDL_GetGrabbedWindow` 这类「无参返回 SDL_Window*」的入口。
+    type WindowGetterFn = unsafe extern "C" fn() -> *mut c_void;
+    type GetWindowFromIdFn = unsafe extern "C" fn(u32) -> *mut c_void;
 
     /// 一次解析、之后只读。`None` 表示「已经试过，没成」，不会反复重试——注入层在
     /// 每个触摸回调上都会被调，解析失败要立刻说得清楚，而不是每帧重新 dlopen。
@@ -722,6 +753,9 @@ mod imp {
         window_size: GetWindowSizeFn,
         set_mods: SetModStateFn,
         malloc: SdlMallocFn,
+        /// 可选：`None` 就是 dlsym 没给，退化成只认键盘焦点。
+        mouse_focus: Option<WindowGetterFn>,
+        from_id: Option<GetWindowFromIdFn>,
         /// 是「已在进程里的同一份 SDL3」（RTLD_NOLOAD 命中）还是新加载的一份。
         /// 前者才是对的：两份 SDL3 会有两个事件队列，游戏永远读不到我们的事件。
         reused: bool,
@@ -768,6 +802,10 @@ mod imp {
             let wsize = sym(handle, b"SDL_GetWindowSize\0");
             let mods = sym(handle, b"SDL_SetModState\0");
             let malloc = sym(handle, b"SDL_malloc\0");
+            // 这两颗只用来「找着那个窗口」，缺了顶多是退化成只认键盘焦点，不该把整个
+            // 注入层判死，所以不进下面的硬门。
+            let mfocus = sym(handle, b"SDL_GetMouseFocus\0");
+            let wfromid = sym(handle, b"SDL_GetWindowFromID\0");
             if push.is_null()
                 || focus.is_null()
                 || wid.is_null()
@@ -801,14 +839,20 @@ mod imp {
                 window_size: core::mem::transmute::<*mut c_void, GetWindowSizeFn>(wsize),
                 set_mods: core::mem::transmute::<*mut c_void, SetModStateFn>(mods),
                 malloc: core::mem::transmute::<*mut c_void, SdlMallocFn>(malloc),
+                mouse_focus: (!mfocus.is_null())
+                    .then(|| core::mem::transmute::<*mut c_void, WindowGetterFn>(mfocus)),
+                from_id: (!wfromid.is_null())
+                    .then(|| core::mem::transmute::<*mut c_void, GetWindowFromIdFn>(wfromid)),
                 reused,
             }
         };
         log(
             LOG_INFO,
             &format!(
-                "输入注入层已接上 SDL3（{}），七个符号齐",
-                if reused { "RTLD_NOLOAD 命中同一份" } else { "注意：新加载了一份" }
+                "输入注入层已接上 SDL3（{}），七个符号齐，可选入口 mouseFocus={} windowFromID={}",
+                if reused { "RTLD_NOLOAD 命中同一份" } else { "注意：新加载了一份" },
+                api.mouse_focus.is_some(),
+                api.from_id.is_some()
             ),
         );
         Some(api)
@@ -818,23 +862,161 @@ mod imp {
         API.get_or_init(resolve).as_ref()
     }
 
-    /// 当前拿键盘焦点的窗口 ID；没窗口（游戏还没建窗口）就是 0，而 0 也被 MC 接受。
-    fn window_id(a: &Api) -> u32 {
-        unsafe {
-            let w = (a.keyboard_focus)();
+    /// 找到的游戏窗口缓存：`(SDL_Window*, windowID, 来源)`。全 0 = 还没找到。
+    /// 每个事件都要用，而 MC 一局里不重建窗口，所以找着一次就存着；手指按在我们的浮层上时
+    /// SDL 的键盘/鼠标焦点会被清掉，不能因为「这一刻没焦点」就把注入一起丢掉。
+    static WIN_PTR: AtomicUsize = AtomicUsize::new(0);
+    static WIN_ID: AtomicU32 = AtomicU32::new(0);
+    static WIN_SRC: AtomicU8 = AtomicU8::new(0);
+
+    const WIN_KEYBOARD: u8 = 1;
+    const WIN_MOUSE: u8 = 2;
+    const WIN_SCAN: u8 = 3;
+
+    fn win_src_name(code: u8) -> &'static str {
+        match code {
+            WIN_KEYBOARD => "键盘焦点",
+            WIN_MOUSE => "鼠标焦点",
+            WIN_SCAN => "扫窗口表",
+            _ => "还没找到窗口",
+        }
+    }
+
+    /// 焦点入口全空也能注入：扫一遍窗口 ID 表，取第一个真有尺寸的。
+    /// Android 上一局只有 MC 那一颗视频窗口，SDL 自己的隐藏窗口没有尺寸。
+    fn scan_for_window(a: &Api) -> Option<*mut c_void> {
+        let from_id = a.from_id?;
+        for id in 1..=64u32 {
+            let w = unsafe { from_id(id) };
             if w.is_null() {
-                0
-            } else {
-                (a.window_id)(w)
+                continue;
+            }
+            let (mut width, mut height) = (0i32, 0i32);
+            unsafe { (a.window_size)(w, &mut width, &mut height) };
+            if width > 0 && height > 0 {
+                return Some(w);
+            }
+        }
+        None
+    }
+
+    /// 补发一次「窗口多大」。开关 `debug.aurora.resizepush`（设成非 0 即开）：同一颗包当场 A/B，
+    /// 没设就一个事件都不推，行为与上一版一字不差。
+    ///
+    /// 这颗是坐标全偏的根因。26.4 的 `Window` 只在 `onResize(int,int)` 里改 `width/height`，
+    /// 而 `onResize` 只由 `SDL_EVENT_WINDOW_RESIZED`(0x206) 触发；Android 上 SDL 直接把窗口开成
+    /// 显示屏尺寸（这台 2608×1200），可那一下 resize 发生在 MC 开始 `pollEvents` 之前，游戏于是
+    /// 一直以为自己还是默认的 854×480。而 `MouseHandler.getScaledXPos` 算的是
+    /// `x * getGuiScaledWidth() / getScreenWidth()`——分母就是这个过期的 width，物理像素坐标
+    /// 被整体放大 3.05 倍，实测点 (427,282) 命中的是预测 (426,234) 位置上下的另一颗按钮。
+    static RESIZE_FOR: AtomicUsize = AtomicUsize::new(0);
+
+    fn resize_push_on() -> bool {
+        let v = crate::debug_prop("debug.aurora.resizepush");
+        !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off")
+    }
+
+    fn remember_window(a: &Api, w: *mut c_void, code: u8) {
+        let id = unsafe { (a.window_id)(w) };
+        let (mut width, mut height) = (0i32, 0i32);
+        unsafe { (a.window_size)(w, &mut width, &mut height) };
+        WIN_PTR.store(w as usize, Ordering::Release);
+        WIN_ID.store(id, Ordering::Release);
+        WIN_SRC.store(code, Ordering::Release);
+        log(
+            LOG_INFO,
+            &format!(
+                "游戏窗口 windowID={} 来源={} 尺寸={}x{}",
+                id,
+                win_src_name(code),
+                width.max(0),
+                height.max(0)
+            ),
+        );
+        // 顺序是算过的：`RESIZED` 先落 `width/height`，`PIXEL_SIZE_CHANGED` 后落 framebuffer
+        // 并顺手触发 `Minecraft.framebufferSizeChanged` → `resizeGui()`（重算 guiScale、
+        // `Screen.resize`、`resyncMousePosition`）。反过来推的话，重算时 width 还是旧的。
+        // 只对「新找到的那颗窗口」推一次；窗口重建会换个指针，于是再来一次。
+        if resize_push_on()
+            && width > 0
+            && height > 0
+            && RESIZE_FOR.swap(w as usize, Ordering::AcqRel) != w as usize
+        {
+            for kind in [EV_WINDOW_RESIZED, EV_WINDOW_PIXEL_SIZE_CHANGED] {
+                let ok = push(a, &window_event(kind, id, width, height));
+                log(
+                    LOG_INFO,
+                    &format!(
+                        "补发窗口尺寸 kind=0x{:04x} windowID={} {}x{} ok={}",
+                        kind, id, width, height, ok
+                    ),
+                );
             }
         }
     }
+
+    fn game_window(a: &Api) -> Option<*mut c_void> {
+        let cached = WIN_PTR.load(Ordering::Acquire);
+        if cached != 0 {
+            let w = cached as *mut c_void;
+            match a.from_id {
+                // 窗口被销毁（换分辨率、重开一局）时 `SDL_GetWindowFromID` 会给空，那就重找。
+                Some(from_id) if unsafe { from_id(WIN_ID.load(Ordering::Acquire)) }.is_null() => {
+                    WIN_PTR.store(0, Ordering::Release);
+                }
+                _ => return Some(w),
+            }
+        }
+        let kb = unsafe { (a.keyboard_focus)() };
+        if !kb.is_null() {
+            remember_window(a, kb, WIN_KEYBOARD);
+            return Some(kb);
+        }
+        if let Some(mouse_focus) = a.mouse_focus {
+            let mf = unsafe { mouse_focus() };
+            if !mf.is_null() {
+                remember_window(a, mf, WIN_MOUSE);
+                return Some(mf);
+            }
+        }
+        if let Some(w) = scan_for_window(a) {
+            remember_window(a, w, WIN_SCAN);
+            return Some(w);
+        }
+        None
+    }
+
+    /// 事件该填的 windowID。填 0 的时候 MC 会当「不是我的窗口」丢掉，所以状态行里
+    /// 必须看得见来源，不然「点了没反应」根本分不清是没窗口还是推进去了没动。
+    fn window_id(a: &Api) -> u32 {
+        match game_window(a) {
+            Some(w) => unsafe { (a.window_id)(w) },
+            None => 0,
+        }
+    }
+
+    /// 前 8 颗、之后每 512 颗打一行：logcat 里要能看见「事件确实带着真 windowID 推进去了」。
+    /// 每颗都打会把日志淹掉，一颗都不打的话「点了没反应」就只能靠猜。
+    static PUSH_COUNT: AtomicU32 = AtomicU32::new(0);
 
     fn push(a: &Api, ev: &Event) -> bool {
         // SDL3 的 SDL_PushEvent 会往传进来的那块内存里补 timestamp（为 0 时取当前 ticks），
         // 所以不能给只读指针——拷一份可写的给它，顺带让调用方 reuse 同一份模板也安全。
         let mut owned = *ev;
-        unsafe { (a.push)(&mut owned) }
+        let ok = unsafe { (a.push)(&mut owned) };
+        let n = PUSH_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        let kind = unsafe { ev.common.kind };
+        // 按键、点击、滚轮、窗口事件一场也就几十上百颗，颗颗都要看得见——「点了没反应」
+        // 只有靠这几行才能分清是没推进去还是推进去没生效。移动是每帧几十颗，只能抽样。
+        let sparse = kind == EV_MOUSE_MOTION;
+        if !sparse || n <= 8 || n % 512 == 0 {
+            let wid = unsafe { ev.common.window_id };
+            log(
+                LOG_INFO,
+                &format!("push #{} kind=0x{:04x} windowID={} ok={}", n, kind, wid, ok),
+            );
+        }
+        ok
     }
 
     /// `SDL_GetKeyboardState` 返回的是 `SDL_NUM_SCANCODES` 长的 bool 数组，且**同一个进程里就是
@@ -947,10 +1129,10 @@ mod imp {
     /// 窗口像素尺寸。MC 建的窗口就是 Surface 尺寸，但**不能拿 View 的尺寸当它**：
     /// 状态栏/挖孔会让两者差一截，光标按 View 尺寸夹就会点不到右下角的按钮。
     fn window_dims(a: &Api) -> (u32, u32) {
-        let w = unsafe { (a.keyboard_focus)() };
-        if w.is_null() {
-            return (0, 0);
-        }
+        let w = match game_window(a) {
+            Some(w) => w,
+            None => return (0, 0),
+        };
         let (mut width, mut height) = (0i32, 0i32);
         unsafe { (a.window_size)(w, &mut width, &mut height) };
         (width.max(0) as u32, height.max(0) as u32)
@@ -983,12 +1165,14 @@ mod imp {
             None => "注入层未就绪：SDL3 没接上".to_string(),
             Some(a) => {
                 let (width, height) = window_dims(a);
+                let id = window_id(a);
                 let state = lock();
                 let (sens, max_step, dead, invert) = state.tuning();
                 format!(
-                    "注入层就绪（{}），windowID={}，窗口={}x{}，光标=({:.0},{:.0})，按住={}，改过的键={}，灵敏度={:.2}/夹幅={:.0}/死区={:.2}/Y反转={}",
+                    "注入层就绪（{}），windowID={}（{}），窗口={}x{}，光标=({:.0},{:.0})，按住={}，改过的键={}，灵敏度={:.2}/夹幅={:.0}/死区={:.2}/Y反转={}",
                     if a.reused { "同一份 SDL3" } else { "另一份 SDL3！" },
-                    window_id(a),
+                    id,
+                    win_src_name(WIN_SRC.load(Ordering::Acquire)),
                     width,
                     height,
                     state.cursor.0,
@@ -1379,6 +1563,14 @@ mod tests {
         assert_eq!(core::mem::offset_of!(WheelEvent, integer_y), 48);
         assert_eq!(core::mem::size_of::<WheelEvent>(), 56);
         assert_eq!(core::mem::offset_of!(TextInputEvent, text), 24);
+        // `SDL_WindowEvent` 的 data1/data2 在 **20/24**，不是 ButtonEvent 那套 24：
+        // 头文件（tag `4efb4a0`）里它是 `type/reserved/timestamp/windowID/data1/data2`，
+        // 而 MouseButtonEvent 在 windowID 之后还夹着 state/clicks/padding/button 四个字节，
+        // 才把 `button` 顶到 24。照抄邻居的偏移就会把补发的尺寸事件写进别人的字段里。
+        assert_eq!(core::mem::offset_of!(WindowEvent, data1), 20);
+        assert_eq!(core::mem::offset_of!(WindowEvent, data2), 24);
+        // 内容 28 字节，但结构体对齐是 8（`Uint64 timestamp`），C 侧同样补到 32。
+        assert_eq!(core::mem::size_of::<WindowEvent>(), 32);
         assert_eq!(core::mem::size_of::<Event>(), 128);
     }
 
@@ -1393,6 +1585,17 @@ mod tests {
         // windowID 与 scancode 不能互相踩：MC 用 windowID 判归属、用 scancode 找键位。
         assert_eq!(unsafe { down.key.window_id }, 7);
         assert_eq!(unsafe { down.key.scancode }, 26);
+    }
+
+    #[test]
+    fn window_event_carries_size_in_the_two_data_slots() {
+        let ev = window_event(EV_WINDOW_RESIZED, 2, 2608, 1200);
+        assert_eq!(unsafe { ev.kind }, EV_WINDOW_RESIZED);
+        assert_eq!(unsafe { ev.window.data1 }, 2608);
+        assert_eq!(unsafe { ev.window.data2 }, 1200);
+        // `data1` 就压在 windowID 后面，写尺寸不能把归属写坏——MC 判完归属才读尺寸。
+        assert_eq!(unsafe { ev.window.window_id }, 2);
+        assert_eq!(unsafe { ev.window.timestamp }, 0);
     }
 
     #[test]
@@ -1517,6 +1720,37 @@ mod tests {
             find_action("pick_block").map(|a| a.default),
             Some(Binding::Button(BTN_MIDDLE))
         );
+    }
+
+    /// 键帽角标显示的就是这张表里的 `name`，所以「背包」这颗必须写 E——《Minecraft》
+    /// 自己 `InputConstants.Key.INPUT_K_E` 的默认物品栏键就是 E，改成别的等于告诉玩家
+    /// 屏上写的键按下去没反应。名字口径也得一起钉住，否则 Kotlin 那边 `removePrefix("鼠标")`
+    /// 会截出看不懂的角标。
+    #[test]
+    fn interface_chips_show_the_key_the_game_actually_uses() {
+        let want = [
+            ("inventory", "背包", Binding::Key(sc::E)),
+            ("pause", "暂停", Binding::Key(sc::ESCAPE)),
+            ("drop", "丢弃", Binding::Key(sc::Q)),
+            ("debug", "调试屏", Binding::Key(sc::F3)),
+            ("perspective", "视角切换", Binding::Key(sc::F5)),
+            ("chat", "聊天", Binding::Key(sc::T)),
+            ("command", "指令", Binding::Key(sc::SLASH)),
+            ("enter", "回车", Binding::Key(sc::RETURN)),
+        ];
+        for (id, _, binding) in want {
+            let spec = find_action(id).unwrap_or_else(|| panic!("{id} 不在动作目录里"));
+            assert_eq!(spec.default, binding, "{id} 的默认键变了，键帽角标要同步改");
+        }
+        assert_eq!(binding_name(Binding::Key(sc::E)), "E");
+        assert_eq!(binding_name(Binding::Button(BTN_LEFT)), "鼠标左键");
+        // 摇杆那四条也得是 WASD，否则「推前」发的不是游戏认的前进键。
+        for id in ["forward", "back", "left", "right"] {
+            assert!(
+                matches!(find_action(id).unwrap().default, Binding::Key(_)),
+                "{id} 的默认绑定必须落在键盘上"
+            );
+        }
     }
 
     #[test]
