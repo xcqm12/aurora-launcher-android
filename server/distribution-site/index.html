@@ -637,16 +637,17 @@ nav a.link.cur::after{width:100%}
         <a class="btn btn-ghost" href="download/Aurora-Launcher-0.7.5.6-standard-linux-x64.rpm">rpm 安装包</a>
       </div>
       <div class="dl">
-        <span class="tag">Android · 实验线 · 正式版 APK 尚未打进真机那条链</span>
+        <span class="tag">Android · 实验线 · 正式版 APK 已把真机那条链整条打进包</span>
         <h4>APK（arm64-v8a / armeabi-v7a）</h4>
-        <small>先说清楚一件事，免得踩空：<b>本页这三个 0.7.5.6 APK 只打了一颗原生库</b>（<code>lib/arm64-v8a/</code> 下仅 <code>libaurora_launcher_lib.so</code>，实测 zip 清单），没有随包的 <code>libSDL3.so</code> / <code>liblwjgl*.so</code> / Vulkan 垫片，也就没有下面「资源预取」与「横屏改写」那两步。<b>所以这三个包只当界面、账号与下载链路的预览用</b>；跑通 26.4.1 的证据出自 <code>…-test19</code> / <code>…-test21</code> 测试包，把这条链打进正式版是下一个 <code>android-*</code> 版本要交付的事。</small>
-        <small>v0.7.5.6 相对 v0.7.5.5 <b>改动只在安卓图标</b>：换掉 Android Studio 模板留下的绿色机器人，补五档密度与自适应图标（矢量底板 + 带 alpha 的前景层，缩进 <code>66/108</code> 安全区，套任何系统遮罩都不会切掉星星），加上 <code>roundIcon</code>；<b>没有一行 Rust/TypeScript 改动</b>。正式版签名 · minSdk 24 / targetSdk 37 · <code>versionCode=7005</code>，覆盖安装不掉存档。</small>
+        <small>0.7.5.6 那三个包每个 ABI 只带 <code>libaurora_launcher_lib.so</code> 一颗（实测 zip 清单），所以当时只能当界面、账号与下载链路的预览用。<b>0.7.5.7 是第一个把整条链打进正式版的包</b>：每个 ABI 各 <b>9 颗</b> —— <code>libaurora_launcher_lib.so</code> + 自研的 <code>liblwjgl.so</code> / <code>liblwjgl_opengl.so</code> / <code>liblwjgl_stb.so</code> / <code>liblwjgl_vma.so</code> + 按上游 SDL3 源码重编的 <code>libSDL3.so</code> + 自写的 Vulkan 垫片 <code>libaurora_vk_surface.so</code> + <code>libflite.so</code> 与 <code>libflite_cmu_us_kal16.so</code>（JNA 找 <code>flite</code> 那一发就是它引出来的，见下）。arm64 那只包与真机跑过 79 fps / 指针切换那一轮的产物<b>逐字节相同</b>（<code>cmp</code> 回 <code>BYTE-IDENTICAL</code>）；universal 里 9 颗有 8 颗与单架构包逐字节相同，只有 <code>libaurora_launcher_lib.so</code> 大 4,096 B（<code>.rodata</code> 一栏，导出符号逐名一致）；armv7 那只只过了静态闸门与 32 位真机导出表比对，没在现役这台纯 64 位机上跑过。</small>
+        <small>0.7.5.7 相对 0.7.5.6 <b>是真的动了引擎侧</b>：内置 <code>-Djdk.lang.Process.launchMechanism=FORK</code> 与 <code>aurora-sigwatch</code> 两道修（根因是 JNA 那次 <code>Runtime.exec</code> 经 <code>libandroid-spawn.so</code> 把父进程的 <code>SIGSEGV</code> 处置打回 <code>SIG_DFL</code>，判定轮四个计数 <code>0/0/0/0</code>）、出厂档换回分层编译（F3 实测 <b>79 fps / Server 5.1 ms</b>，<code>-Xint</code> 那轮是 7 fps / 100.9 ms）、开合成台或背包时浮层自动切鼠标指针并加焦点守卫、崩溃现场写进应用内部目录并在下次启动以 <code>[aurora-crash-prev]</code> 倒回 logcat。正式版签名 · minSdk 24 / targetSdk 37 · <code>versionCode=7005</code>，覆盖安装不掉存档。</small>
         <small>两条路线并行：<b>① 导出 <code>.mrpack</code> 交给手机上的 FCL / Zalith / Amethyst</b>——要玩整合包、玩加载器，今天仍然走这条，触屏按键配 TouchController 模组；<b>② 在 App 进程内 <code>dlopen libjvm.so</code> + <code>JNI_CreateJavaVM</code> 直接起 JVM</b>——不装 Termux、不 root、不依赖任何第三方启动器，路线 ② 的原生层与真机状态见<a href="#android">下面那一节</a>。</small>
         <small>32 位这条路是<b>量出来不通</b>的：Mojang 的 <code>liblwjgl.so</code> 读 ELF 头是 ELF64 / <code>e_machine=62</code>（x86-64），真机 <code>dlopen</code> 原样报 <code>is 64-bit instead of 32-bit</code>——链接器在 ELF 类别这一步就拒了，还没轮到符号（同一只探针 <code>dlopen /system/lib/libEGL.so</code> 与 <code>libc.so</code> 都是 <code>DLOPEN-OK</code>，所以不是探针坏了）；它的 <code>DT_NEEDED</code> 是 <code>libc.so.6</code> / <code>libdl.so.2</code> / <code>libpthread.so.0</code>，这三个 soname 在 bionic 上一个都不存在；MC 26.4.1 的 natives classifier 只有 <code>linux 11 / macos 12 / windows 11</code>，<b>android 条目为 0</b>；那台 32 位测试机只有 PowerVR Rogue GE8320 / OpenGL ES 3.2，没有任何桌面 GL 3.3。这是引擎级的原生库与 GL 转译缺口，不是启动器改改就能通的——我们的做法是<b>自己交叉编译 bionic 版 <code>liblwjgl</code> 与 <code>libSDL3</code></b>，而不是等上游出安卓产物。现役测试机是纯 64 位（<code>abilist32</code> 为空），所以 armv7 包按「已编译、已过静态闸门、未在这台机装过」对待。</small>
-        <a class="btn btn-primary" href="download/Aurora-Launcher-0.7.5.6-universal-release.apk">下载 APK（双 ABI 21.6 MiB）</a>
-        <a class="btn btn-ghost" href="download/Aurora-Launcher-0.7.5.6-arm64-release.apk">仅 arm64 15.2 MiB</a>
-        <a class="btn btn-ghost" href="download/Aurora-Launcher-0.7.5.6-armv7-release.apk">仅 armv7 12.2 MiB（已真机）</a>
-        <a class="btn btn-ghost" href="https://github.com/xcqm12/aurora-launcher/releases/tag/v0.7.5.6">GitHub Release</a>
+        <a class="btn btn-primary" href="download/Aurora-Launcher-0.7.5.7-universal-release.apk">下载 APK（双 ABI 28.65 MiB）</a>
+        <a class="btn btn-ghost" href="download/Aurora-Launcher-0.7.5.7-arm64-release.apk">仅 arm64 19.15 MiB</a>
+        <a class="btn btn-ghost" href="download/Aurora-Launcher-0.7.5.7-armv7-release.apk">仅 armv7 15.33 MiB</a>
+        <a class="btn btn-ghost" href="https://github.com/xcqm12/aurora-launcher-android/releases/tag/android-0.7.5.7">GitHub Release</a>
+        <a class="btn btn-ghost" href="https://gitee.com/xcqmtd/aurora-launcher-android/releases/tag/android-0.7.5.7">Gitee 正式版</a>
       </div>
     </div>
     <div class="note reveal d2">
