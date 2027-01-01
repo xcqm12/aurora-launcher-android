@@ -727,14 +727,25 @@ nav a.link.cur::after{width:100%}
         存档只留与默认不同的条目；移动事件同时写绝对坐标与增量，因为指针被 grab 时游戏读 dx/dy、
         没 grab 时读 <code>x - xpos</code>。屏上那层是单个自绘 View（不引第三方控件库），两种模式、
         多点分流、聊天与指令输入框、常用指令预设。15 个单元测试与两档交叉编译已过，
-        这一层已经<b>真机玩到了</b>：解释模式那一档从主菜单进世界、<code>加载地形中</code> 之后是第一人称画面，
-        <code>破坏</code> 按下去有反应，<code>背包</code> 打开的是生存物品栏，60 秒轮询里一次 signal 11 都没有。
+        这一层已经<b>真机玩到了</b>：默认分层编译那一档从主菜单进世界、<code>加载地形中</code> 之后是第一人称画面，
+        <code>破坏</code> 按下去有反应，<code>背包</code> 打开的是生存物品栏，整轮 <code>exited due to signal 11</code> 为 0。
         同一次排查暴露了一个只有真机才会暴露的问题：屏上点「背包」没反应，<b>不是注入坏了</b>——设备上存着一份把
         背包 映射到 <code>T</code> 的旧覆盖，而 <code>T</code> 已经是「聊天」，<code>restoreKeymap()</code> 会照单恢复持久化值，
         默认键 <code>E</code> 就被盖掉了（清掉之后日志是 <code>映射 背包 → E</code>，状态行从
         <code>改过的键=1</code> 回到 <code>改过的键=0</code>）。所以现在键帽会把<b>这颗实际发的键</b>印在右上角
         （<code>背包 E</code>、<code>丢弃 Q</code>、<code>调试屏 F3</code>…），动作目录读不到时只显示中文名、不瞎猜一个键，
-        这条口径由一个单元测试钉住。<b>角标这一条改动本身还没在真机游戏里看过</b>，仍按「已实现」计。</small>
+        这条口径由一个单元测试钉住。<b>角标这一条改动本身还没在真机游戏里看过</b>，仍按「已实现」计。
+        <b>开合成台 / 背包时浮层会自动切到指针模式</b>：摇杆档里一次点击是「拖镜头」，菜单根本点不动，
+        所以「界面开了没有」得有判据——不读 MC，读 SDL 的窗口状态：<code>MouseHandler.grabMouse</code>
+        开界面时会放开鼠标，<code>nativeWindowGrab()</code> 把「拿到窗口 / 两个查询符号在不在 / 当前是否抓着」
+        打成位交给浮层。这台设备上真起作用的是 <b>relative mode 那一位</b>，只看
+        <code>SDL_GetWindowMouseGrab</code> 永远判不出开界面，所以两者取或。起步还有一条校准：
+        <b>没在这台设备上见过「抓着」之前先落指针档</b>，否则浮层停在摇杆档连菜单都点不动（第一版就是这么失败的）。
+        真机回执：<code>还没见过这台设备抓鼠标，先切指针模式让菜单点得动（位=0x7）</code> →
+        <code>第一次看到窗口抓鼠标（位=0x17），界面自动切指针开始生效</code> → 四对
+        <code>界面开（抓鼠标位=0x7）</code> / <code>界面关（抓鼠标位=0x17）</code>，截图里合成台九格对应角标
+        「指针」、ESC 之后回到「操作」；角标手动点一下会脱离自动跟随，
+        免得玩家刚按下「操作」又被界面事件抢回去。</small>
       </div>
 
       <div class="dl">
@@ -751,30 +762,44 @@ nav a.link.cur::after{width:100%}
         <b>量出来的结论是：这份预设已经不是瓶颈。</b>预设把 <code>renderDistance</code> 与
         <code>simulationDistance</code> 压到 2、<code>graphicsPreset=fast</code>、云 / AO / 实体阴影 / 雾 /
         透明度 / 树叶全关、mipmap 0、各向异性 0、<code>biomeBlendRadius 0</code>、粒子 min、vsync off，
-        真机 F3 原样读数仍是 <code>7 fps</code>、<code>Server: Integrated @ 100.9/50.0 ms</code>、
-        <code>Performance Impactors: JIT: Off</code>——画质见底只剩解释执行，所以下一节那个没定位的崩溃才是性能上限。</small>
+        解释执行那一档的 F3 原样读数仍是 <code>7 fps</code>、<code>Server: Integrated @ 100.9/50.0 ms</code>、
+        <code>Performance Impactors: JIT: Off</code>——画质见底之后剩下的量级差只在 JIT，所以下一节那发崩溃
+        才是真上限；而它已经定位并修好了。<b>分层编译跑起来之后同一屏是 <code>64 fps</code> 与
+        <code>Server: Integrated @ 6.6/50.0 ms</code></b>。</small>
       </div>
 
       <div class="dl">
-        <span class="tag" style="color:#ffc861;border-color:rgba(255,200,97,.45)">能玩 · JIT 那一档仍在查</span>
-        <h4>出帧靠的是内置 <code>-Xint</code>，不是运气</h4>
+        <span class="tag" style="color:#7ce0a8;border-color:rgba(124,224,168,.45)">已定位 · 默认就是分层编译</span>
+        <h4>那发「一开 JIT 就死」的段错误：<code>posix_spawn</code> 把父进程的信号处置打回了默认</h4>
         <small>0.7.5.5 之前属性为空时一个 JIT 参数都不塞，跑的是 HotSpot 默认的分层编译，真机结果是
         <b>活不过建窗口</b>：能走到 <code>Created window using SDL video driver: android</code> 与
         <code>Reloading ResourceManager</code>，随后 <code>Zygote: Process N exited due to signal 11</code>，
         一屏画面都没有。每轮只改一个变量连做三轮（默认分层 / <code>-XX:TieredStopAtLevel=1</code>，回执确认
         <code>mixed mode</code>，22 次同样段错误 / <code>-XX:-UseCompressedOops</code>）都死在同一类地方，
-        所以<b>内置默认改成 <code>-Xint</code></b>——慢，但它是唯一验证过真能出帧的档位，而崩溃循环连玩的机会都不给。
-        崩溃现场由自研的 <code>android_crash_witness.rs</code> 取：<code>sigaltstack</code> + 按架构分手的
-        <code>ucontext</code> 读寄存器，只观察、不改结局。<b>这一轮把「目击者把可恢复信号变成致命」这条假设排除了</b>：
-        日志里 <code>原 handler … 把 pc 从 … 挪到 …（第 1 次改现场）——它自己恢复的</code> 连续出现 5 次以上，
-        说明 HotSpot 的隐式空检查确实走通了整条链；要命那一发在 libsigchain 自己的回溯里是
-        <code>#03 pc 00b22d94 (+0)</code>——没有库名也没有 BuildId，落在匿名可执行映射里，也就是 HotSpot 的
-        code cache，而 <code>reverting to SIG_DFL</code> 是「没有一个 handler 认领」的<b>结果</b>不是原因。
-        A/B 开关 <code>debug.aurora.witness=0</code> 仍然留着；下一步单变量试
-        <code>-XX:-UseBranchProtection</code> 这类与 CPU 特性相关的开关，以及只放行少数纯数学类的
-        <code>-XX:CompileCommand=compileonly,net.minecraft.util.Mth.*</code>——这些都直接塞
-        <code>debug.aurora.jvmopts</code>，不用重新出包。<b>量帧率别用 <code>dumpsys gfxinfo</code></b>：
-        它统计的是应用 UI 层，不是游戏层。</small>
+        当时把 <code>-Xint</code> 提成出厂档——慢，但它是那会儿唯一验证过真能出帧的档位。
+        <b>根因后来在同一份日志里翻到了</b>，就在致死那一发前面几十行：JNA 探 <code>flite</code> 那次
+        <code>Runtime.exec</code> → <code>Java_java_lang_ProcessImpl_forkAndExec</code> →
+        <code>libandroid-spawn.so</code> → <code>sigaction</code> → <code>Setting SIGSEGV to SIG_DFL</code>。
+        安卓的 <code>posix_spawn</code> 是 <b>vfork 语义</b>，<code>exec</code> 之前父子共用同一张信号表，
+        所以那次改写改的是<b>父进程</b>的处置；之后一发本来 HotSpot 会自己挪 pc 修掉的轮询缺页就没人接了，
+        libsigchain 只能打 <code>reverting to SIG_DFL handler for signal 11</code>，进程死在 signal 11。
+        <code>-Xint</code> 不发这类缺页，所以只有它活得下来——「一开 JIT 就死」六轮都是这一件事。
+        两道修：内置注入 <code>-Djdk.lang.Process.launchMechanism=FORK</code>（真 fork 出来的子进程碰不到
+        父进程那张表），以及 <code>aurora-sigwatch</code> 线程 10 ms 查一次处置、真被改回去就按装机那份装回
+        （封顶 16 次，<code>debug.aurora.sigwatch=0</code> 关掉）。四个计数把这条链钉住（同一台机）：
+        默认分层 5 次改写 / 6 次 <code>reverting</code> / 5 次 signal 11 退场；仍走 posix_spawn 但看守开着的那轮
+        改写后 13 ms 装回、后续进世界成功；内置 FORK 之后是 0 / 0 / 0 / 0，<code>libandroid-spawn.so</code>
+        在这份包里一次都没被加载。出厂档就此换回分层编译（<code>ANDROID_JIT_DEFAULT</code> 现在是空串 =
+        什么都不注入），设备上<b>一个属性都没设</b>的常规启动回执 <code>java.vm.info=mixed mode</code>，
+        F3 读到 <code>64 fps</code> / <code>Server: Integrated @ 6.6/50.0 ms</code>（同机四轮
+        <code>65 / 59 / 64 / 60 fps</code>；再把 Vulkan surface 垫片每帧两行的日志去掉——渲染线程上
+        约 128 行/秒、占整份 logcat 的 18%——同一屏读到 <code>79 fps</code> /
+        <code>Server: Integrated @ 5.1/50.0 ms</code>）；解释执行仍能用 <code>setprop debug.aurora.jvmopts -Xint</code>
+        拿回来做对照。崩溃现场仍由自研的 <code>android_crash_witness.rs</code> 取（<code>sigaltstack</code> +
+        按架构分手的 <code>ucontext</code> 读寄存器，只观察、不改结局），A/B 开关
+        <code>debug.aurora.witness=0</code> 留着。<b>量帧率别用 <code>dumpsys gfxinfo</code></b>：它统计的是
+        应用 UI 层（对应层是 <code>VRI-com.aurora.launcher/…MainActivity</code>），不是游戏层；F3 那行
+        <code>T: 120 (mailbox) @120Hz</code> 是同步模式与刷新率，也不是帧率。</small>
       </div>
       <div class="dl">
         <span class="tag">边界 · 不抄代码</span>

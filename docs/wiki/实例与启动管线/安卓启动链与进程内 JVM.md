@@ -3127,6 +3127,147 @@ x86_64，`/system/lib64` 里没有 arm64 的 `libEGL.so`。跑之前先把手机
 Adreno 840 回来跑，`C:\aurora-android\scratch\roundH.sh <jvmopts> <witness>` 已经按
 「一轮一个变量 + 属性回读 + 目击者那行自证」写好了。
 
+## 根因收口：posix_spawn 把父进程的 SIGSEGV 处置打回默认
+
+round E/F/G 那句「崩的是 VM，不是我们」只对了一半。致死那一发的**前因**在同一份日志里往上翻
+三十行就能看到（`C:\aurora-android\tier-g1-tiered.log`，14:06:53.767）：
+
+```
+E/libsigchain(14016): Setting SIGSEGV to SIG_DFL
+E/libsigchain(14016):   #01 pc 0000737c  libsigchain.so (sigaction+220)
+E/libsigchain(14016):   #02 pc 00004d64  /data/data/com.aurora.launcher/android-runtime/jre25-aarch64/libs/libandroid-spawn.so (+0)
+E/libsigchain(14016):   #03 pc 00014ef8  .../libjava.so (+0)
+E/libsigchain(14016):   #04 pc 00014a38  .../libjava.so (Java_java_lang_ProcessImpl_forkAndExec+1320)
+I/RustStdoutStderr(10921): INFO: Looking for library 'flite'      ← 同一毫秒，JNA 在探发音库
+```
+
+链路是：JNA 加载 `libflite.so` 时要给它补可执行位，于是 `Runtime.exec` → JDK 的 spawn 走
+`libandroid-spawn.so`，而 bionic 的 `posix_spawn` 是 **vfork 语义**——`exec` 之前那段时间父子共用
+同一张信号表，子进程把 SIGSEGV 设成 `SIG_DFL` 改的就是**父进程**（10921）的处置。从那以后，一发
+本来 HotSpot 会自己挪 pc 修掉的轮询缺页没人接（`reverting to SIG_DFL handler for signal 11`
+就在 14:06:53.890，距那次改写 123 ms），`#03 pc 0085a71c (+0)` 落进 code cache，进程死在 signal 11。
+`-Xint` 不发这类缺页，所以只有它能活——「一开 JIT 就死」这个占六轮的谜，谜底不在 JIT。
+
+四个计数把这条链钉住（同一台 25102RKBEC，日志都在 `C:\aurora-android\`）：
+
+| 轮 | 处置被改回默认 | 看守装回 | reverting | signal 11 退场 | 进世界 |
+| --- | --- | --- | --- | --- | --- |
+| tier-g1-tiered（默认分层） | 5 | 0 | 6 | 5 | 否 |
+| tier-h2-nullchk（关隐式空检查） | 4 | 0 | 5 | 4 | 否 |
+| world-f1（只编译 server/world） | 1 | 0 | 0 | 0 | 是 |
+| sw-s1（仍走 posix_spawn + 看守开） | 1 | 1 | 0 | 0 | 是 |
+| default-round（内置 `FORK`） | 0 | 0 | 0 | 0 | 是 |
+
+`sw-s1` 那一行是第二道防线自证：14:41:45.852 改写、14:41:45.865 就修回来，隔 13 ms，同一个 10 ms
+轮询周期——`[aurora-crash] 信号看守：sig 11 的处置被改成 0x0，已按装机那份装回（第 1 次）`。
+`world-f1` 说明改写本身不是必然致死，得撞上那一发缺页；所以两道都要：**不改写 + 改写也守回来**。
+
+两道修的落点：
+
+- 预防——`src-tauri/src/android_boot.rs:246` 把 `-Djdk.lang.Process.launchMechanism=FORK` 作为
+  内置 `JavaVMOption` 塞进去（真 fork 的子进程改处置碰不到父进程）。装完 `libandroid-spawn.so`
+  在这份包里再没被加载过：default-round 里它的出现次数是 **0**。
+- 修复——`src-tauri/src/android_crash_witness.rs:506` 的 `aurora-sigwatch` 线程，10 ms 查一次
+  SIGSEGV/SIGBUS 的当前处置，只有从「装机那份」变成 `SIG_DFL`/`SIG_IGN` 才按 `ARM_ACT` 装回，
+  封顶 `REARM_CAP = 16` 次（怕和 VM 退场抢处置），`debug.aurora.sigwatch=0` 关掉。
+
+## 出厂档因此换回分层编译：`-Xint` 退役
+
+`ANDROID_JIT_DEFAULT` 从 `"-Xint"` 改成空串（`src-tauri/src/android_boot.rs:1341`），也就是
+属性为空时**什么都不注入、走 HotSpot 默认的分层编译**；`none` 那个哨兵留着，现在和空串同一件事。
+上一节写的那条 `-Xint` 出厂档（0.7.5.6）就此作废，历史段落在原文里保留没删。
+
+判据不是日志条数，是屏幕。设备上五个 `debug.aurora.*` 全空的常规启动（唯一设的是自动化用的
+`debug.aurora.inproc=1`）：
+
+```
+[aurora-boot] 运行时回执：java.vm.info=mixed mode name=OpenJDK 64-Bit Server VM
+== 结论 档位=mixed mode 重置=0 装回=0 交回默认=0 退场=0 界面开=4 界面关=4
+```
+
+F3 同屏读数（`shots-def/d-f3.png`，多轮 4 张取到的）：
+
+```
+64 fps T: 120 (mailbox) @120Hz
+Server: Integrated @ 6.6/50.0 ms
+```
+
+对照 perf1 那轮的 `-Xint`：`7 fps` / `Server: Integrated @ 100.9/50.0 ms` / `JIT: Off`。四轮
+合起来是 `65 / 59 / 64 / 60 fps`、`6.2 / 6.6 / 5.5 / 7.0 ms`。**「非常卡」这笔账到这里算是还掉了**
+——`T: 120 (mailbox) @120Hz` 仍是同步模式与刷新率，不是帧率，读数以 F3 第一行为准这条口径没变。
+（再往下把垫片每帧刷日志那笔开销去掉之后是 **79 fps / 5.1 ms**，见后一节。）
+
+## 开合成台/背包时浮层自动切指针
+
+`Mode.PLAY` 里一次点击是「拖镜头」（`lookId` 分支），虚拟光标还停在 (0,0)，所以菜单点不动；
+`Mode.POINTER` 才是绝对定位 + 左键 + 双指滚轮。要自动切，得有个「界面开了」的信号。
+
+信号来自 SDL 而不是 MC：`MouseHandler.grabMouse` 在开界面时释放鼠标，Rust 侧把两个查询位打包成
+一个 jint 给浮层（`src-tauri/src/android_input.rs:1240` `nativeWindowGrab`，
+`SdlMinecraftActivity.kt:83`）：
+
+| 位 | 含义 |
+| --- | --- |
+| 1 | 拿到了游戏窗口 |
+| 2 / 4 | `SDL_GetWindowMouseGrab` / `SDL_GetWindowRelativeMouseMode` 这两个符号解析到了 |
+| 8 / 16 | 对应查询当前为真 |
+
+这台设备上真起作用的是 **16**（relative mode），bit 8 一直是 0——所以判据是两者**取或**，只看
+`SDL_GetWindowMouseGrab` 会永远判不出开界面。浮层每 `STATE_MS = 500 ms` 读一次
+（`AuroraInputOverlay.kt:265` `followGui()`），抓到 = 游戏里，放开 = 界面开。
+
+起步校准这条是必须的，不是可选项：第一次装这个包时浮层还停在 PLAY，菜单点不动，脚本连进世界都做不到
+（第一轮就是这么失败的）。规则是**没在这台设备上见过「抓着」之前先落在指针模式**，让菜单先点得动，
+见到第一次抓取再交回自动跟随：
+
+```
+01-01 15:18:44.119 I/aurora-input: 还没见过这台设备抓鼠标，先切指针模式让菜单点得动（位=0x7）
+01-01 15:19:19.642 I/aurora-input: 第一次看到窗口抓鼠标（位=0x17），界面自动切指针开始生效
+01-01 15:19:48.151 I/aurora-input: 界面开（抓鼠标位=0x7，可用=true，跟随=自动）
+01-01 15:19:53.155 I/aurora-input: 界面关（抓鼠标位=0x17，可用=true，跟随=自动）
+```
+
+四对开合（E 开背包 / ESC 关）都按这个形状出现，截图 `shots-def/d-gui.png` 里是合成台九格、
+右上角标「指针」，`d-back.png` 回到「操作」。角标手动点一下会置 `autoFollowGui=false` 脱离自动，
+避免玩家刚按下「操作」又被界面事件抢回去。
+
+**一处误判与它的修法**：通知栏让窗口短暂失焦时 MC 也会放开相对模式，那不是玩家开了界面——
+
+```
+01-01 15:21:37.701 D/FocusPlugin: onNotificationPosted ...
+01-01 15:21:37.702 I/aurora-input: 界面开（抓鼠标位=0x7，可用=true，跟随=自动）   ← 隔 1 ms
+```
+
+这一台的通知是持续在发的（`com.byyoung.setting` 一轮里 210 条），摇杆因此会白闪一秒。修法是在
+`followGui()` 里加 `if (!hasWindowFocus()) return`（`AuroraInputOverlay.kt:279`）：没焦点时这个信号
+不作数，等焦点回来再判，最坏延迟一个 500 ms 轮询周期。下一轮真机复跑（`quiet-round.out`）里
+`界面开` 两次，距最近一条通知分别 0.894 s 与 0.423 s，**没有再出现贴脸误开**，而 E → ESC 那对开合
+照旧（`shots-quiet/q-gui.png` 角标「指针」、`q-back.png` 回到「操作」）。
+
+同一轮还澄清了一件事：**F3 调试屏不算界面**——按 F3 的那 23 秒里 `抓鼠标` 位一直是 0x17，浮层没切走，
+所以盯着帧率玩不会突然失去摇杆。
+
+## 还有一笔没算的开销：垫片每帧刷日志（已改，已验）
+
+`libaurora_vk_surface` 的 `flatten()` 原本每次调用都打「KHR 原始 / 不需要改写」，而它在渲染线程上
+被调。boot-pointer 那轮实测：稳定游玩时约 **128 行/秒**，占整份 logcat 的 18%（23,783 / 129,881）。
+`scripts/vk-surface-pack.sh` 里现在按 `static int budget = 6` 只在头六次说话，垫片重出为
+11,152 B、9 颗 `vk*` 导出、闸门自检通过。
+
+同一台机重跑一轮（`C:\aurora-android\quiet-round.out`，日志 `quiet-round.log`）：
+
+```
+-- 垫片：真 loader = libvulkan.so  启动期 KHR 行=12
+-- 稳态 23 秒：aurora-vksurf 增加 0 行，logcat 总行数增加 12,979（上一轮同窗口约 2,900 / 3,000）
+== 结论 档位=mixed mode 重置=0 退场=0 全程 vksurf=13 总行=107,360 界面开=2 界面关=2
+```
+
+启动期一共 12 行（6 次调用 × 2 行）、之后整轮 13 行，也就是进世界后**一句不说**；我们自己的日志
+占比从 18% 掉到 0.8%（稳态窗口 125 / 15,214 行，剩下的是这台 MIUI 自己的 `FPS-BOOST` /
+`qdgralloc` / `BufferQueueProducer`）。F3 同屏读数因此变成 **79 fps / `Server: Integrated @ 5.1/50.0 ms`**
+（`shots-quiet/q-f3.png`），比上一版同样条件下的 64 fps / 6.6 ms 再高一档——**少往渲染线程塞
+`__android_log_print` 这件事本身就是性能**。
+
 ## 结论
 
 这套 Android 启动链路把原本容易混在一起的问题拆成了五层：
@@ -3137,7 +3278,8 @@ Adreno 840 回来跑，`C:\aurora-android\scratch\roundH.sh <jvmopts> <witness>`
 - **图形层**用 EGL 候选退避证明 Surface 能画出画面，并提供 EGL current 的生命周期；GLES 3 入口点一律通过 `eglGetProcAddress` 动态取，GLES 2 上的扩展列表回退到 `GL_EXTENSIONS` 字符串统计。
 - **反射层**把进程内启动拆成六个可观测阶段，保留失败前面的每一步。
 - **输入层**回答「这块屏上没有鼠标键盘的设备，怎么被游戏当成有」：把手指翻译成 MC 本来就认的
-  鼠标 / 键盘事件，三条状态通道同时喂，映射与语义都在 Rust 里被桌面测试覆盖。
+  鼠标 / 键盘事件，三条状态通道同时喂，映射与语义都在 Rust 里被桌面测试覆盖；再往上一层是
+  「现在该用摇杆还是指针」——读窗口抓鼠标状态判开界面，见不到抓取证据时先让菜单点得动。
 
 对外交接则采取保守策略：不内嵌 GPL 运行层，只做 mrpack 导出、`content://` 转发和共享目录备份，把选择权完全留给用户已安装的应用。picker 在 Android 上的空结果也是同样的原则——宁可让上层显式处理，也不伪造本地路径。
 
