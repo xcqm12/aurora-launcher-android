@@ -24,16 +24,17 @@ use tauri::Manager;
 /// （国内直连 raw.githubusercontent 经常不通，Gitee 原文件可达）。索引里的 `base` 只用来说明
 /// 来源，实际候选 URL 由 `zip_urls` 拼，避免索引被改坏时连兜底一起失效。
 ///
-/// 仓库副本刻意指向 `aurora-launcher-android` 而不是 `main`：安卓版和桌面版已经分分支维护，
-/// 运行层索引属于安卓线，留在 `main` 上会跟着桌面发布一起被改动、回滚。
+/// 仓库副本指的是拆仓后的安卓独立仓 `aurora-launcher-android`，分支 `main`：2027-01-01 之前
+/// 那是桌面仓里的一条同名分支，拆仓时分支删了、名字挪去做了仓库名，所以这两条兜底从拆仓那天起
+/// 就必 404（分发站是第一条，所以装机一直没受影响，受影响的只是「分发站挂了」那种场景）。
 const INDEX_SOURCES: &[&str] = &[
     "https://aurora.qlm.org.cn/download/runtimes/android/aurora-android-jre-index.json",
     concat!(
-        "https://raw.githubusercontent.com/xcqm12/aurora-launcher/aurora-launcher-android/",
+        "https://raw.githubusercontent.com/xcqm12/aurora-launcher-android/main/",
         "server/distribution-site/download/runtimes/android/aurora-android-jre-index.json"
     ),
     concat!(
-        "https://gitee.com/xcqmtd/aurora-launcher/raw/aurora-launcher-android/",
+        "https://gitee.com/xcqmtd/aurora-launcher-android/raw/main/",
         "server/distribution-site/download/runtimes/android/aurora-android-jre-index.json"
     ),
 ];
@@ -206,29 +207,19 @@ fn zip_urls(entry: &IndexEntry, base: &str, version: &str) -> Vec<String> {
         "https://aurora.qlm.org.cn/download/runtimes/android/{}",
         entry.zip
     ));
-    // 安卓分支上的仓库副本：分发站挂了也能拿到，且不依赖任何一条 release 线。
-    for host in [
-        "https://raw.githubusercontent.com/xcqm12/aurora-launcher/aurora-launcher-android",
-        "https://gitee.com/xcqmtd/aurora-launcher/raw/aurora-launcher-android",
-    ] {
-        urls.push(format!(
-            "{host}/server/distribution-site/download/runtimes/android/{}",
-            entry.zip
-        ));
-    }
-    // 安卓线单独发 tag（`android-*`），不蹭桌面的 `v*`：后者一推就触发桌面 CI，
-    // 会把同一批 Release 里的桌面包重新构建一遍。`v*` 仍留在后面兜底，
-    // 0.7.5.6 及以前的运行层包确实挂在 v tag 上。
-    for tag in [format!("android-{version}"), format!("v{version}")] {
-        urls.push(format!(
-            "https://github.com/xcqm12/aurora-launcher/releases/download/{tag}/{}",
-            entry.zip
-        ));
-    }
-    // 桌面版和安卓版分分支之后，`releases/latest` 属于桌面线，指向哪个包不再由安卓决定；
-    // 版本号来自 package_info，未必等于挂着运行层的 tag，所以仍留一条 tag 兜底在最后。
+    // zip 本体不进仓（最大的 64 MB，仓里只有索引 JSON），所以以前那两条 raw 仓库副本
+    // 从一开始就取不到东西，这里不再摆着——多一条必 404 的候选只会把慢源的超时
+    // 拖成「所有下载源都失败」。真正兜底的是 release 资产。
+    //
+    // 安卓线单独发 tag（`android-*`），挂在拆仓后的安卓独立仓；不蹭桌面的 `v*`：后者一推就触发
+    // 桌面 CI，会把同一批 Release 里的桌面包重新构建一遍。`v*` 仍留在后面兜底，
+    // 0.7.5.4 及以前的 Java 21 运行层包确实挂在桌面仓的 v tag 上（本机 gh api 实查）。
     urls.push(format!(
-        "https://github.com/xcqm12/aurora-launcher/releases/latest/download/{}",
+        "https://github.com/xcqm12/aurora-launcher-android/releases/download/android-{version}/{}",
+        entry.zip
+    ));
+    urls.push(format!(
+        "https://github.com/xcqm12/aurora-launcher/releases/download/v{version}/{}",
         entry.zip
     ));
     urls.dedup();
@@ -1244,19 +1235,21 @@ mod tests {
             .iter()
             .position(|url| url.contains("releases/download/android-0.7.5.4"))
             .expect("缺少安卓线自己的 tag 兜底");
-        assert!(urls
+        assert!(
+            urls[android_tag].contains("xcqm12/aurora-launcher-android"),
+            "android tag 挂在拆仓后的安卓独立仓，实际：{}",
+            urls[android_tag]
+        );
+        let v_tag = urls
             .iter()
             .position(|url| url.contains("releases/download/v0.7.5.4"))
-            .unwrap()
-            > android_tag);
-        let latest = urls
-            .iter()
-            .position(|url| url.contains("releases/latest/download/"))
-            .expect("缺少与版本无关的 latest 兜底");
-        assert!(latest > urls
-            .iter()
-            .position(|url| url.contains("releases/download/v0.7.5.4"))
-            .unwrap());
+            .expect("缺少桌面仓 v tag 的历史兜底");
+        assert!(v_tag > android_tag);
+        assert!(
+            urls[v_tag].contains("xcqm12/aurora-launcher/releases"),
+            "0.7.5.4 及以前的 Java 21 包挂在桌面仓，实际：{}",
+            urls[v_tag]
+        );
         assert_eq!(urls.len(), urls.iter().collect::<std::collections::HashSet<_>>().len());
     }
 
@@ -1273,7 +1266,7 @@ mod tests {
             .iter()
             .any(|url| url.ends_with("aurora-android-jre-index.json")
                 && url.contains("server/distribution-site/download/runtimes/android/")));
-        // 分分支之后运行层的仓库副本归安卓线；两条指回 main 的断言都在这里守着，
+        // 拆仓之后运行层的仓库副本归安卓独立仓；两条 URL 都指它的 `main`，
         // 免得哪天桌面发布顺手改到索引，安卓端才发现兜底 404。
         let copies: Vec<&&str> = INDEX_SOURCES
             .iter()
@@ -1284,7 +1277,7 @@ mod tests {
             copies
                 .iter()
                 .all(|url| url.contains("aurora-launcher-android")),
-            "运行层副本必须指向安卓分支，实际：{copies:?}"
+            "运行层副本必须指向安卓独立仓，实际：{copies:?}"
         );
         let index: IndexFile = serde_json::from_str(&text).unwrap();
         assert!(index.base.ends_with("/download/runtimes/android/"));

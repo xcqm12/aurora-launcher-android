@@ -3364,6 +3364,117 @@ bionic 版 `libglfw.so` 和一个能发桌面 GL 入口点的档位（见上面�
 `-javaagent` 那条路（Fabric 某些版本、authlib-injector 一类）在 `JNI_CreateJavaVM` 下挂不挂得上
 还没验过，所以计划里遇到它就明说，不假装能跑。
 
+## test23 真机：Fabric 0.20.1 在手机上装上了，加载器的 JVM 参数也真的进了进程内 JVM
+
+这轮是「连手机测 + 同步支持 fabric/forge/neoforge/optifine」的第一次实机回执，结论分两半：
+**能装、参数进得去**是实测成立的；**没有画面**，所以按「屏幕上没画面就不算能用」这条，
+Fabric 在安卓上仍然只能写成「装得上，起不来，缺两块」。
+
+### 装：APK 里不 exec java 也装成了
+
+新建实例 `2641-1798807062`（26.4.1 + Fabric loader 0.20.1），全程走真 UI，界面回执原文：
+
+```
+已安装 fabric 0.20.1，版本 fabric-loader-0.20.1-26.4.1
+```
+
+这条路本来就是为安卓修的——`install_inner` 在 `cfg!(target_os = "android")` 时直接
+`return install_fabric_profile(...)`，只落清单 + profile 自己的 7 个纯 Java 库，0 个 natives，
+所以不需要 Java。桌面端那条要 exec 安装器 processors 的路在 APK 里是走不了的。
+
+### 起：16 条加载器 JVM 参数确实下发到了 `JNI_CreateJavaVM`
+
+上一轮改的 `AndroidPlan.jvm_args` 在真机上第一次有了回执（`[aurora-boot]` 原文，截掉重复的两条）：
+
+```
+[aurora-boot] 加载器 JVM 参数 16 条：-Xss1M | -XX:+UnlockDiagnosticVMOptions | -XX:-UseBASE64Intrinsics
+| -XX:StackShadowPages=32 | --enable-native-access=ALL-UNNAMED
+| --add-exports=java.base/jdk.internal.misc=ALL-UNNAMED
+| -Djava.library.path=…/game/natives/fabric-loader-0.20.1-26.4.1/java
+| -Djna.tmpdir=… | -Dorg.lwjgl.system.SharedLibraryExtractPath=… | -Dio.netty.native.workdir=…
+| -Dminecraft.launcher.brand=Aurora | -Dminecraft.launcher.version=0.7.5
+| -DFabricMcEmu= net.minecraft.client.main.Main  | -Djava.class.path=…/26.4.1.jar:…asm…:…sponge-mixin…:…fabric-loader-0.20.1.jar
+```
+
+两个必须记下来的事实：
+
+1. **原版实例不是空的**。16 条里 12 条来自 26.4.1 自己那份 JSON（`-Xss1M`、`StackShadowPages=32`、
+   四个 `-D` 落盘目录、`--enable-native-access`…），Fabric 只再加 3 条 + 我们补的
+   `-Djava.class.path`。之前代码注释里写的「原版实例是空的——Mojang 自己的 JSON 不写 jvm 参数」
+   是错的，已按这条回执改掉。
+2. **值里带空格的 `-D` 没被切开**：`-DFabricMcEmu= net.minecraft.client.main.Main ` 原样一条，
+   这正是 `android_jvm_args` 不按空白切 token 的那条规则要保的东西。
+
+### 但没有画面：闸门在原生层预检就判死了
+
+```
+[aurora-boot] 【进程内启动·原生层】包不完整：缺 libjnidispatch.so
+              （…/game/natives/fabric-loader-0.20.1-26.4.1 里没有这颗）
+[aurora-boot] 计划：mainClass net.fabricmc.loader.impl.launch.knot.KnotClient · 要求 Java 25
+              · jar 8 条（缺 67）· natives 可解压 0 个（缺原生包 0）· 游戏参数 20 个 · 资源 已就绪
+```
+
+JVM 根本没起——`attempt` 在 `boot_android` 的十库预检里就返回了。往回倒，两根因都在启动器自己这边：
+
+**① 缺 67 个库。** 安卓装加载器时没人下原版那批库：`ensure_vanilla` 只写版本 JSON + client jar，
+`install_fabric_profile` 只下 profile 的 7 条，而进程内启动整条链**绕开了 `launch::prepare()`**
+（`prepare` 一上来就是 `find_java` + 内置运行时，在 APK 里必死）。所以 classpath 只有
+8 条：原版 jar + 5 个 asm + sponge-mixin + fabric-loader。缺的名单里有
+`com.google.code.gson:gson:2.15.0`、`com.github.oshi:oshi-core-ffm:7.7.2`、`com.azure:azure-json:1.4.0`
+这一堆——就算闸门放过去，Knot 也只会立刻 `NoClassDefFoundError`（这句是推断，闸门在此之前就返回了，
+真机没能走到那一步）。
+
+**② 组件包取不到，而报错把根因遮住了。** 真机看到的是最后那条：
+
+```
+[aurora-boot] 组件：取 aurora-natives-arm64-v8a.zip 失败：所有下载源都失败：
+              https://gitee.com/xcqmtd/aurora-launcher/raw/aurora-launcher-android/…zip: 请求失败：HTTP 404
+```
+
+`fetch_first` 只留最后一条错，所以这句话把两件事混成了一件：拆仓后那两条「仓库副本」兜底早就是死链
+（分支名变成了仓库名，而且这颗 zip 从来没进过仓——`git ls-files` 里那目录只有 JRE 索引 JSON），
+而真正该报的是**第一条分发站在 45 s 整体超时里没下完**：就在这台手机上 `curl` 拉同一颗 zip，
+4,554,198 B 用掉 120.001 s（`code=200 speed=37951B/s`），而客户端那 45 s 连一半都跑不到。
+
+对照证据就在同一段日志里：同一个实例的 5404 个资源对象共 485,408,223 B，从 20:41:35 到 20:48:03
+下完，**6 分 28 秒**——所以这台机的网络不差，慢的只有我们自己那台分发站。JRE 包那条早就用了
+900 s 的慢源专用客户端（`http_client_long`），组件包和库这批却还在用共用的 45 s，这是纯粹的漏配。
+
+### t24 落进代码的四处（截至写完这段话，还没在真机验过）
+
+| 改动 | 位置 | 治的是哪条 |
+| --- | --- | --- |
+| `prefetch_missing_libraries()`：按合并后版本 JSON 把 rules 放行、磁盘上没有的库（含原版 jar）补下来，只补主 artifact，不碰带分类器的 natives jar | `launch.rs` | ① 缺 67 个库 |
+| 安卓启动链改在补库之后再算计划，并用 `http_client_long(app, 600)` 跑补库 / JNA aar / 组件包 | `lib.rs:android_launch_in_process` | ①②，以及 45 s 掐断 4.5 MB 那条 |
+| `fetch_first` 把**每个**候选的错都拼进消息，不再只留最后一条 | `loaders.rs` | 「所有下载源都失败」遮根因 |
+| `android_natives_candidates` 只留分发站这一条活源；`INDEX_SOURCES` / `zip_urls` 指回拆仓后的安卓独立仓 `xcqm12/aurora-launcher-android` + `xcqmtd/aurora-launcher-android` 的 `main`，release 兜底也改到新仓的 `android-*` tag | `launch.rs` / `android_runtime.rs` | 死链兜底 |
+
+`AndroidPlan.jvm_args` 那句被真机否掉的注释也跟着改了（原版 12 条）。
+
+### 这一轮没算干净的几笔
+
+1. **实例目录隔离的代价**：`libraries_root = game_dir/libraries`、`assets_root` 同理，所以每建一个
+   实例都要重来一遍 67 个库 + 485 MB 资源。同一个 26.4.1 建三个实例就是三份。跨实例共享
+   （至少共享 `objects/`）没做。
+2. 一颗资源对象 `error decoding response body` 三次重试后仍失败，闸门放行、由游戏自己报错；
+   同类串也在加载器页顶部当横幅出现过，没查到是截流还是解码。
+3. **Forge / NeoForge 差的是安装器**，不是参数：官方安装器要跑 processors，APK 里 exec 不了 java；
+   1.20.1 那一代还另外卡在 glfw 闸门。**OptiFine 官方版本列表最新只到 26.3**，同样卡 glfw。
+   这三个的 JVM 参数折叠逻辑已经在同一条代码路径上等它们，但「装得上」这一步还没解决。
+4. 十库预检无条件要 `libjnidispatch.so`，而 `prefetch_jna_native` 是按 classpath 里有没有 jna 决定取不取
+   ——①修好之后 jna 会在 classpath 里（它就是那 67 个之一），这两条才自洽。真机上那行
+   `JNA：classpath 里没有 net.java.dev.jna:jna，不需要 JNA 原生层` 就是①的直接症状。
+5. 机上多了一个**误建的 26.2 原版实例** `------1798806584`（点歪了版本下拉），26.2 在 glfw 那一代里，
+   留着只是没删；删实例是破坏性操作，等确认。
+
+### 顺带记一条驱动手法（后面几轮都要用）
+
+`adb shell uiautomator dump` 能把 Tauri WebView 的节点树连 `bounds` 一起吐出来，横屏 2608x1200
+与 `input tap` 的坐标**1:1**，比看截图准（截图会被缩放）。两个坑：原生 `<select>` 弹出的
+`CheckedTextView` 要等渲染完才进树（有时得再 dump 一次）；`input text` 在 MIUI 自带输入法下
+**进不了 WebView 的输入框**，硬件键码能进，但字母会被转成拼音（打出来是「发bric64」），
+数字键码 `KEYCODE_1..9`（8..16）是按 ASCII 原样落的——所以实例名用数字。
+
 ## 结论
 
 这套 Android 启动链路把原本容易混在一起的问题拆成了五层：

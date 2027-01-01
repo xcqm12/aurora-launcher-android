@@ -6616,6 +6616,24 @@ async fn android_launch_in_process(
                 Err(error) => format!("{error}（继续启动，缺资源会另报）"),
             };
             android_boot_log(app, state, instance_id, &format!("资源：{line}"));
+            // 库补齐。这一步以前整条都不存在：安卓装加载器时 `ensure_vanilla` 只写清单 +
+            // client jar，`install_fabric_profile` 只下 profile 自己的 7 个库，原版那 67 个
+            // （LWJGL / gson / jna…）没人下，而进程内路径又整个绕开了桌面端的 `prepare`——
+            // 那里开头就是 `find_java` + 内置运行时，在 APK 里必死。真机回执是「jar 8 条（缺 67）」。
+            // 慢链路专用客户端：单颗 LWJGL 约 1–2 MB，这台机实测 38 KB/s，45 s 整体超时必断
+            // （JRE 包那条用的就是 900 s，见 android_runtime）。
+            let bulk = http_client_long(app, 600).unwrap_or_else(|_| client.clone());
+            let line = match launch::prefetch_missing_libraries(
+                &context,
+                &bulk,
+                &|progress| android_boot_log(app, state, instance_id, &format!("补库：{progress}")),
+            )
+            .await
+            {
+                Ok(text) => text,
+                Err(error) => format!("{error}（继续启动，缺的库会在计划里点名）"),
+            };
+            android_boot_log(app, state, instance_id, &format!("补库：{line}"));
             // JNA 的 Android 原生层。MC 26.4 起 `NativeLibrariesBootstrap.loadLibraries` 第一个
             // 动作就是无条件加载 JNA，而版本 JSON 只给 jna 留了 glibc 分类器——机上缺这颗
             // bionic 的 `libjnidispatch.so`，MC 就只报一句 `library "libc.so.6" not found` 然后
@@ -6624,7 +6642,7 @@ async fn android_launch_in_process(
             match launch::plan_android(&context) {
                 Ok(plan) => {
                     let abi = crate::android_boot::abi_dir_for_this_process();
-                    let jna = match launch::prefetch_jna_native(&plan, &client, abi).await {
+                    let jna = match launch::prefetch_jna_native(&plan, &bulk, abi).await {
                         Ok(text) => text,
                         Err(error) => format!("{error}（继续启动，JNA 会退回 jar 里那颗 glibc 的）"),
                     };
@@ -6633,7 +6651,9 @@ async fn android_launch_in_process(
                     // 这一步和 JNA 那颗同一套做法：启动前按 manifest 校验 sha256 取到实例 natives
                     // 目录，不进 APK 也不碰 Mojang 的 jar 校验链。取不到也照样往下走，让下面的
                     // 九库预检用 linker 的原话告诉我们缺哪颗。
-                    let natives = match launch::prefetch_android_natives(&plan, &client, abi).await {
+                    // 用 `bulk` 不用 `client`：这颗 zip 4.5 MB、只有一个源，机上实测 38 KB/s
+                    // 要 120 s，45 s 整体超时下它永远取不到（真机回执就是这么来的）。
+                    let natives = match launch::prefetch_android_natives(&plan, &bulk, abi).await {
                         Ok(text) => text,
                         Err(error) => format!("{error}（继续启动，缺的库会在预检里点名）"),
                     };

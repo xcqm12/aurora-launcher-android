@@ -279,19 +279,22 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Try each candidate URL in order (mirror first when the source says so).
+///
+/// 每个候选的错都要留在消息里：真机上「组件：所有下载源都失败：…」只看得到最后那条
+/// 404，而根因是第一条分发站在 45 s 整体超时里没下完——两者混成一句话就没法判断该修哪个。
 pub(crate) async fn fetch_first(client: &reqwest::Client, urls: &[String]) -> Result<Vec<u8>, String> {
-    let mut last = String::new();
+    let mut errs: Vec<String> = Vec::with_capacity(urls.len());
     for url in urls {
         match fetch(client, url).await {
             Ok(bytes) => return Ok(bytes),
-            Err(error) => last = format!("{url}: {error}"),
+            Err(error) => errs.push(format!("{url}: {error}")),
         }
     }
-    Err(if urls.len() > 1 {
-        format!("所有下载源都失败：{last}")
+    if errs.is_empty() {
+        Err("没有可用的下载源".to_string())
     } else {
-        last
-    })
+        Err(format!("{} 个下载源都失败：{}", errs.len(), errs.join(" ； ")))
+    }
 }
 
 async fn ensure_vanilla(

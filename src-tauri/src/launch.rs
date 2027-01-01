@@ -1467,6 +1467,90 @@ pub(crate) async fn prefetch_asset_objects(
     ))
 }
 
+/// 安卓进程内启动前的「补库」：把合并后版本 JSON 里 rules 放行、磁盘上却没有的库（含原版
+/// client jar）按 `prepare` 同一套下载机器取回来。
+///
+/// 为什么安卓要单独走这一条：桌面端的补齐在 `prepare` 里，而 `prepare` 一上来就是
+/// `find_java` + 内置运行时，在 APK 里必死，所以进程内路径整个绕开了它。偏偏装加载器时也没人
+/// 补：`install_inner` 走 `ensure_vanilla`（只写清单 + client jar），Android 上
+/// `install_fabric_profile` 只下 profile 自己的 7 个库，原版那 67 个（LWJGL、gson、jna…）
+/// 一个都没落盘。真机回执是「jar 8 条（缺 67）」。
+///
+/// 只补**主 artifact**，不碰带分类器的 natives jar：安卓的实体库来自
+/// `prefetch_android_natives` 那颗 bionic 组件包，jar 里那几颗是 glibc 的，解出来只会顶掉对的。
+pub(crate) async fn prefetch_missing_libraries(
+    ctx: &LaunchContext,
+    client: &reqwest::Client,
+    report: &(dyn Fn(&str) + Send + Sync),
+) -> Result<String, String> {
+    let version = load_version(ctx, &ctx.version_id, 0)?;
+    let features: HashMap<String, bool> = HashMap::new();
+    let mut items: Vec<DownloadItem> = Vec::new();
+    let client_jar_id = version
+        .client_jar_id
+        .clone()
+        .unwrap_or_else(|| ctx.version_id.clone());
+    if json_provides_client(&version)
+        && existing_version_file(ctx, &client_jar_id, &format!("{client_jar_id}.jar")).is_none()
+    {
+        let artifact = version
+            .downloads
+            .as_ref()
+            .and_then(|value| value.client.clone())
+            .ok_or_else(|| "版本 JSON 没有 client jar 下载信息".to_string())?;
+        items.push(DownloadItem {
+            url: artifact.url,
+            path: ctx
+                .game_dir
+                .join("versions")
+                .join(&client_jar_id)
+                .join(format!("{client_jar_id}.jar")),
+            sha1: artifact.sha1,
+            size: artifact.size.unwrap_or(0),
+        });
+    }
+    for library in version.libraries.clone().unwrap_or_default() {
+        if !rules_allow(&library.rules, &features) {
+            continue;
+        }
+        let Some(artifact) = library_artifact(&library, None) else {
+            continue;
+        };
+        // 坐标读不懂的库留给 plan_android 报错，这里不猜路径。
+        let Some(relative) = artifact
+            .path
+            .clone()
+            .or_else(|| maven_path(&library.name))
+        else {
+            continue;
+        };
+        if resolve_existing(ctx, &relative).is_some() {
+            continue;
+        }
+        items.push(DownloadItem {
+            url: artifact.url,
+            path: ctx.libraries_root.join(&relative),
+            sha1: artifact.sha1,
+            size: artifact.size.unwrap_or(0),
+        });
+    }
+    if items.is_empty() {
+        return Ok("库已齐，不用补".to_string());
+    }
+    let total = items.len();
+    let source = resolve_download_source(client, &ctx.download_source).await;
+    download_all(
+        client,
+        items,
+        &source,
+        &ctx.version_id,
+        Pipeline::Native,
+        report,
+    )
+    .await?;
+    Ok(format!("补齐 {total} 个文件（下载源 {source}）"))
+}
+
 /// classpath 里那颗 JNA jar 的版本号。坐标长这样：
 /// `…/libraries/net/java/dev/jna/jna/5.19.1-mojang/jna-5.19.1-mojang.jar`。
 /// Mojang 重打包时在版本号后挂 `-mojang`，Maven 上没这个坐标，取 `-` 前的主干。
@@ -1545,29 +1629,21 @@ pub(crate) async fn prefetch_jna_native(
 }
 
 /// MC 26.4.1 要的四组实体库（OpenAL / FreeType / shaderc / SPIRV-Cross）及其传递依赖，
-/// 打成 `aurora-natives-<abi>.zip`，由 `scripts/android-natives-pack.sh` 产出。候选源和
-/// JRE 索引同一套：分发站优先，GitHub / Gitee 上的仓库副本兜底。
+/// 打成 `aurora-natives-<abi>.zip`，由 `scripts/android-natives-pack.sh` 产出。
+///
+/// 只有一个源，这是有意的：这颗 zip 从来没进过仓库（`git ls-files` 里那目录只有
+/// `aurora-android-jre-index.json`），也没挂进任何 `android-*` release，所以 JRE 索引那种
+/// 「GitHub / Gitee 仓库副本兜底」在这里是三条 URL 里两条必 404——挂着兜底名只会把根因
+/// 伪装成「所有下载源都失败」。要加兜底，先把 zip 提交进安卓仓再回来加一条。
 ///
 /// 为什么不随 APK 装：这十四颗约 18 MiB，压在 APK 里每改一次界面都要重下整包；而且
 /// `libz.so.1`、`libbz2.so.1.0` 这种带版本号尾巴的名字，安卓安装器解 APK 时只认
 /// `lib*.so`，不保证落到 `/data/app/…/lib/<abi>/`。所以走「启动前按 manifest 校验后取到
 /// 实例 natives 目录」这条，和 JNA 那颗官方 aar 完全同一做法。
 pub(crate) fn android_natives_candidates(abi_dir: &str) -> Vec<String> {
-    let tail = format!("runtimes/android/aurora-natives-{abi_dir}.zip");
-    [
-        "https://aurora.qlm.org.cn/download/",
-        concat!(
-            "https://raw.githubusercontent.com/xcqm12/aurora-launcher/aurora-launcher-android/",
-            "server/distribution-site/download/"
-        ),
-        concat!(
-            "https://gitee.com/xcqmtd/aurora-launcher/raw/aurora-launcher-android/",
-            "server/distribution-site/download/"
-        ),
-    ]
-    .into_iter()
-    .map(|base| format!("{base}{tail}"))
-    .collect()
+    vec![format!(
+        "https://aurora.qlm.org.cn/download/runtimes/android/aurora-natives-{abi_dir}.zip"
+    )]
 }
 
 /// 组件包里的清单。`name` 就是落位后的文件名（脚本里已经按 MC/LWJGL 期望的名字改过）。
@@ -1801,7 +1877,9 @@ pub(crate) struct AndroidPlan {
     pub game_args: Vec<String>,
     /// 加载器（Fabric Knot / Forge BootstrapLauncher / modlauncher / launchwrapper）在版本 JSON
     /// `arguments.jvm` 里要求的 JVM 参数，已经折成进程内 JVM 能吃的形状（见 `android_jvm_args`）。
-    /// 原版实例是空的——Mojang 自己的 JSON 不写 jvm 参数。
+    /// 原版实例也不为空：26.4.1 自己那份就带 12 条（`-Xss1M`、`-XX:StackShadowPages=32`、
+    /// `--add-exports`、`-Djava.library.path`、`-Djna.tmpdir` 这一堆），真机回执是 Fabric 实例
+    /// 一共 16 条。丢掉它们时 MC 报的是 `Loading JNA` 崩溃报告，看不出根因。
     pub jvm_args: Vec<String>,
     pub asset_index: String,
     pub assets_ready: bool,
@@ -2765,19 +2843,18 @@ mod tests {
     }
 
     #[test]
-    fn natives_zip_urls_cover_site_and_repo_copies() {
+    fn natives_zip_url_points_at_the_only_live_source() {
+        // 这颗 zip 只在分发站上（2027-01-01 `gh api` 查过两个仓的 release 资产和目录树，
+        // 仓里只有 JRE 索引 JSON）。以前这里摆着两条仓库副本，断言的是「形状对不对」，
+        // 而它们必然 404——所以 `fetch_first` 报出来的「所有下载源都失败」把慢源超时
+        // 和死源混成了一句话。改成只留一条，并把包名钉死。
         let urls = android_natives_candidates("arm64-v8a");
-        assert_eq!(urls.len(), 3);
-        assert!(urls[0].starts_with("https://aurora.qlm.org.cn/"));
-        for url in &urls {
-            assert!(
-                url.ends_with("runtimes/android/aurora-natives-arm64-v8a.zip"),
-                "包名拼错：{url}"
-            );
-        }
-        // 仓库副本必须落在安卓线分支：v* tag 的桌面 CI 会重刷发行物，安卓产物不跟它走。
-        assert!(urls[1].contains("/aurora-launcher-android/"));
-        assert!(urls[2].contains("/aurora-launcher-android/"));
+        assert_eq!(
+            urls,
+            vec!["https://aurora.qlm.org.cn/download/runtimes/android/aurora-natives-arm64-v8a.zip".to_string()]
+        );
+        assert!(android_natives_candidates("armeabi-v7a")[0]
+            .ends_with("aurora-natives-armeabi-v7a.zip"));
     }
 
     #[test]
