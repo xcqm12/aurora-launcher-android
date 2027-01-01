@@ -740,6 +740,8 @@ mod imp {
     /// `SDL_GetMouseFocus` / `SDL_GetGrabbedWindow` 这类「无参返回 SDL_Window*」的入口。
     type WindowGetterFn = unsafe extern "C" fn() -> *mut c_void;
     type GetWindowFromIdFn = unsafe extern "C" fn(u32) -> *mut c_void;
+    /// `SDL_GetWindowMouseGrab` / `SDL_GetWindowRelativeMouseMode`。SDL3 的 `SDL_bool` 就是 C `bool`。
+    type WindowBoolFn = unsafe extern "C" fn(*mut c_void) -> bool;
 
     /// 一次解析、之后只读。`None` 表示「已经试过，没成」，不会反复重试——注入层在
     /// 每个触摸回调上都会被调，解析失败要立刻说得清楚，而不是每帧重新 dlopen。
@@ -756,6 +758,11 @@ mod imp {
         /// 可选：`None` 就是 dlsym 没给，退化成只认键盘焦点。
         mouse_focus: Option<WindowGetterFn>,
         from_id: Option<GetWindowFromIdFn>,
+        /// 「游戏现在抓不抓鼠标」。MC 一开界面（合成台、背包、暂停菜单）就把 `grabMouse` 放开，
+        /// 这是不碰 MC 一个字节就能拿到「界面开着」这件事的唯一通道——浮层据此自动切指针模式。
+        /// 两颗都缺符号就是不做自动切换，行为与上一版一致。
+        mouse_grab: Option<WindowBoolFn>,
+        rel_mode: Option<WindowBoolFn>,
         /// 是「已在进程里的同一份 SDL3」（RTLD_NOLOAD 命中）还是新加载的一份。
         /// 前者才是对的：两份 SDL3 会有两个事件队列，游戏永远读不到我们的事件。
         reused: bool,
@@ -806,6 +813,8 @@ mod imp {
             // 注入层判死，所以不进下面的硬门。
             let mfocus = sym(handle, b"SDL_GetMouseFocus\0");
             let wfromid = sym(handle, b"SDL_GetWindowFromID\0");
+            let grab = sym(handle, b"SDL_GetWindowMouseGrab\0");
+            let rel = sym(handle, b"SDL_GetWindowRelativeMouseMode\0");
             if push.is_null()
                 || focus.is_null()
                 || wid.is_null()
@@ -843,16 +852,22 @@ mod imp {
                     .then(|| core::mem::transmute::<*mut c_void, WindowGetterFn>(mfocus)),
                 from_id: (!wfromid.is_null())
                     .then(|| core::mem::transmute::<*mut c_void, GetWindowFromIdFn>(wfromid)),
+                mouse_grab: (!grab.is_null())
+                    .then(|| core::mem::transmute::<*mut c_void, WindowBoolFn>(grab)),
+                rel_mode: (!rel.is_null())
+                    .then(|| core::mem::transmute::<*mut c_void, WindowBoolFn>(rel)),
                 reused,
             }
         };
         log(
             LOG_INFO,
             &format!(
-                "输入注入层已接上 SDL3（{}），七个符号齐，可选入口 mouseFocus={} windowFromID={}",
+                "输入注入层已接上 SDL3（{}），七个符号齐，可选入口 mouseFocus={} windowFromID={} mouseGrab={} relativeMode={}",
                 if reused { "RTLD_NOLOAD 命中同一份" } else { "注意：新加载了一份" },
                 api.mouse_focus.is_some(),
-                api.from_id.is_some()
+                api.from_id.is_some(),
+                api.mouse_grab.is_some(),
+                api.rel_mode.is_some()
             ),
         );
         Some(api)
@@ -1212,6 +1227,38 @@ mod imp {
         let x = i64::from(state.cursor.0.to_bits());
         let y = i64::from(state.cursor.1.to_bits());
         (x << 32) | (y & 0xffff_ffff)
+    }
+
+    /// 窗口抓不抓鼠标，打包成一个 int 送过去。MC 一开界面（合成台、背包、暂停菜单）就把
+    /// `grabMouse` 放开，所以这是「界面开着」的信号，浮层据此自动切指针模式——不改 MC 一个字节。
+    ///
+    /// bit0=找到窗口，bit1=有 `SDL_GetWindowMouseGrab`，bit2=有 `SDL_GetWindowRelativeMouseMode`，
+    /// bit3=grab 当前为真，bit4=relative mode 当前为真。两颗符号只要有一颗为真就算「游戏里」。
+    /// 「一直没抓过」这件事由调用方分两种情况处理（见 `AuroraInputOverlay.followGui`）：还没见过
+    /// 一次「抓着」之前按界面处理走指针模式（标题界面用操作模式点不动），见过一次之后才跟着开合切。
+    #[no_mangle]
+    pub extern "system" fn Java_com_aurora_launcher_SdlMinecraftActivity_nativeWindowGrab(
+        _env: jni::JNIEnv<'_>,
+        _class: jni::objects::JClass<'_>,
+    ) -> jni::sys::jint {
+        let Some(a) = api() else { return 0 };
+        let Some(w) = game_window(a) else { return 0 };
+        let grab = a.mouse_grab.map(|f| unsafe { f(w) });
+        let rel = a.rel_mode.map(|f| unsafe { f(w) });
+        let mut bits = 1;
+        if grab.is_some() {
+            bits |= 2;
+        }
+        if rel.is_some() {
+            bits |= 4;
+        }
+        if grab == Some(true) {
+            bits |= 8;
+        }
+        if rel == Some(true) {
+            bits |= 16;
+        }
+        bits
     }
 
     #[no_mangle]

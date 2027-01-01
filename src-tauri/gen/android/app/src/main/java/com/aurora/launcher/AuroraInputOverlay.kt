@@ -46,6 +46,10 @@ import kotlin.math.sqrt
  * - 操作模式：进了世界之后。左摇杆走路（走路/奔跑/游泳共用），右侧空白拖动转视角，
  *   破坏/放置/跳跃/潜行/疾跑/飞行在右手拇指区，快捷栏与界面键沿边排。
  *
+ * 开合成台／背包／菜单时自动切到指针模式、关掉自动切回操作模式，判据是 SDL 窗口的抓鼠标状态
+ * （见 `followGui`）；还没见过这台设备抓鼠标之前先给指针模式，否则标题界面的「单人游戏」点不动。
+ * 顶排那颗角标仍然能手动切，手动切只让位这一次开合，下一次交还自动。
+ *
  * 「哪个槽位发哪个键」由 Rust 的动作目录给出，面板里当场能改、能存、能恢复默认——发事件时
  * 是按 id 现查绑定的，所以改完立刻生效，不需要重启游戏。
  */
@@ -55,6 +59,27 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
 
   private val prefs: SharedPreferences = owner.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
   private var mode = if (prefs.getString(KEY_MODE, null) == Mode.POINTER.name) Mode.POINTER else Mode.PLAY
+
+  /**
+   * 这台设备的 MC 到底有没有用「抓鼠标」表示界面开合——见过一次「抓着」才算承认这个信号。
+   * 没承认之前一律按「界面开着」给指针模式：标题界面与主菜单本来就不抓，而操作模式点不动菜单按钮；
+   * 真进了世界看到一次抓鼠标就切回操作模式，之后再按开合跟随。
+   * 万一某台设备的 MC 从头到尾都不碰 grab，代价是停在指针模式，玩家手动切「操作」后也不会被抢回去
+   * （没有开合就没有切换），比停在操作模式点不动菜单要轻。
+   */
+  private var grabUsable = false
+
+  /** 上一次读到的界面状态，只用来认「变了没有」。 */
+  private var guiOpen = false
+
+  /** 校准完成之前先按指针模式起步，只提示一次，别每半秒刷一条。 */
+  private var bootPointerDone = false
+
+  /** 玩家手动切过模式之后就不再自动跟，直到下一次界面开合把控制权还回来。 */
+  private var autoFollowGui = true
+
+  /** 读不到 native 符号时只报一次，别每半秒刷一条日志。 */
+  private var grabBroken = false
 
   /** 整层可见性：隐藏后触摸必须原样交给 SDL，不然游戏里点不动任何东西。 */
   private var shown = prefs.getBoolean(KEY_SHOWN, true)
@@ -213,6 +238,7 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
   private val stateTicker = object : Runnable {
     override fun run() {
       if (!ready) return
+      followGui()
       val line = try {
         SdlMinecraftActivity.nativeInputState()
       } catch (t: Throwable) {
@@ -225,6 +251,66 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
       }
       postDelayed(this, STATE_MS)
     }
+  }
+
+  /**
+   * 界面一开就切到指针模式，一关就切回操作模式。判据是 SDL 窗口的抓鼠标状态：MC 的
+   * `MouseHandler.grabMouse` 在开合成台／背包／菜单时被放开，`SDL_SetWindowMouseGrab` 与
+   * `SDL_GetWindowRelativeMouseMode` 一起变假——这是不碰 MC 一个字节就能知道「界面开着」的
+   * 唯一引擎级信号，而指针模式要的就是这批绝对坐标界面。
+   *
+   * 见 [grabUsable]：没亲眼见过一次「抓着」之前按「界面开着」处理（菜单点得动要紧），
+   * 见到第一次就切回操作模式，之后才跟着开合走。
+   */
+  private fun followGui() {
+    if (grabBroken) return
+    val bits = try {
+      SdlMinecraftActivity.nativeWindowGrab()
+    } catch (t: Throwable) {
+      grabBroken = true
+      Log.w(TAG, "读不到窗口抓鼠标状态，界面自动切指针不做了：${t.javaClass.simpleName}")
+      return
+    }
+    // 窗口还没建（启动器界面、游戏没起）时整份是 0，那不是「界面开着」。
+    if (bits and BIT_WIN == 0) return
+    val grabbed = bits and (BIT_GRAB or BIT_REL) != 0
+    if (!grabUsable) {
+      // 校准还没完成：这台设备到底用不用「抓鼠标」表示界面开合，只有亲眼见过一次「抓着」才知道。
+      if (grabbed) {
+        grabUsable = true
+        guiOpen = false
+        Log.i(TAG, "第一次看到窗口抓鼠标（位=0x${bits.toString(16)}），界面自动切指针开始生效")
+        if (autoFollowGui) applyMode(Mode.PLAY)
+      } else if (!bootPointerDone) {
+        // 标题界面与主菜单本来就不抓鼠标，而操作模式下单击发的是 attack／使用（见 `onTouchEvent`
+        // 的 `lookId` 分支），光标还停在 (0,0)——于是「单人游戏」一颗都点不动。校准完成之前一律
+        // 当界面开着处理，菜单先点得动；进了世界看到抓鼠标自然切回操作模式。
+        bootPointerDone = true
+        Log.i(TAG, "还没见过这台设备抓鼠标，先切指针模式让菜单点得动（位=0x${bits.toString(16)}）")
+        if (autoFollowGui) applyMode(Mode.POINTER)
+      }
+      return
+    }
+    val open = !grabbed
+    if (open == guiOpen) return
+    guiOpen = open
+    Log.i(TAG, "界面${if (open) "开" else "关"}（抓鼠标位=0x${bits.toString(16)}，可用=$grabUsable，跟随=${if (autoFollowGui) "自动" else "手动"}）")
+    if (!autoFollowGui) {
+      // 手动切过就让他这次说了算，别抢；下一次开合再交还自动，否则玩家退出背包时会被留在指针模式。
+      autoFollowGui = true
+      return
+    }
+    applyMode(if (open) Mode.POINTER else Mode.PLAY)
+  }
+
+  /** 切模式并落盘。松键 + 重排是原来手动切那颗角标就走的两步，自动切必须一模一样。 */
+  private fun applyMode(next: Mode) {
+    if (mode == next) return
+    mode = next
+    prefs.edit().putString(KEY_MODE, next.name).apply()
+    releaseAll()
+    relayout()
+    invalidate()
   }
 
   override fun onDetachedFromWindow() {
@@ -580,7 +666,8 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
       return false
     }
     when (event.actionMasked) {
-      MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> down(event, event.actionIndex)
+      MotionEvent.ACTION_DOWN -> down(event, event.actionIndex, true)
+      MotionEvent.ACTION_POINTER_DOWN -> down(event, event.actionIndex, false)
       MotionEvent.ACTION_MOVE -> move(event)
       MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> up(event)
     }
@@ -588,7 +675,7 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
     return true
   }
 
-  private fun down(event: MotionEvent, index: Int) {
+  private fun down(event: MotionEvent, index: Int, primary: Boolean) {
     val id = event.getPointerId(index)
     val x = event.getX(index)
     val y = event.getY(index)
@@ -597,24 +684,28 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
       pressSlot(slot.id, true)
       return
     }
-    if (modeRect.contains(x, y)) {
-      mode = if (mode == Mode.PLAY) Mode.POINTER else Mode.PLAY
-      prefs.edit().putString(KEY_MODE, mode.name).apply()
-      releaseAll()
-      relayout()
-      return
-    }
-    if (panelRect.contains(x, y)) {
-      openPanel()
-      return
-    }
-    if (hideRect.contains(x, y)) {
-      shown = false
-      prefs.edit().putBoolean(KEY_SHOWN, false).apply()
-      releaseAll()
-      // 不能设成 GONE——GONE 的 View 收不到触摸，就再也唤不回来了。
-      invalidate()
-      return
+    // 控制位只认第一根手指。指针模式的双指滚轮要的就是第二指落下（见下面 wheelId 那支），
+    // 而模式/面板/收起这三颗都在顶排同一条 y 带上，第二指落偏一点就会被当成"按了模式键"，
+    // 表现为没人碰它自己从指针跳到操作。虚拟按键槽不受此限——按住 W 再点跳跃要的就是多指。
+    if (primary) {
+      if (modeRect.contains(x, y)) {
+        // 手动切 = 玩家要自己说了算，自动跟随让位，直到下一次界面开合再交还（见 followGui）。
+        autoFollowGui = false
+        applyMode(if (mode == Mode.PLAY) Mode.POINTER else Mode.PLAY)
+        return
+      }
+      if (panelRect.contains(x, y)) {
+        openPanel()
+        return
+      }
+      if (hideRect.contains(x, y)) {
+        shown = false
+        prefs.edit().putBoolean(KEY_SHOWN, false).apply()
+        releaseAll()
+        // 不能设成 GONE——GONE 的 View 收不到触摸，就再也唤不回来了。
+        invalidate()
+        return
+      }
     }
     if (mode == Mode.PLAY) {
       if (inStick(x, y) && stickId == INVALID) {
@@ -1015,6 +1106,10 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
     private const val PROBE_TRIES = 40
     private const val PROBE_MS = 200L
     private const val STATE_MS = 500L
+    /** `nativeWindowGrab()` 的位，和 `android_input.rs` 那份一一对应。 */
+    private const val BIT_WIN = 1
+    private const val BIT_GRAB = 8
+    private const val BIT_REL = 16
     private const val WHEEL_PX = 60f
     private const val DRAG_SLOPE = 12f
 

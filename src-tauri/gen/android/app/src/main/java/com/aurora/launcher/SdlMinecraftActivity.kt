@@ -75,6 +75,13 @@ class SdlMinecraftActivity : SDLActivity() {
     /** `(高位 float 位 x) | (低位 float 位 y)`，注入层当前认为的鼠标光标位置。 */
     @JvmStatic external fun nativeCursorGet(): Long
 
+    /**
+     * 游戏窗口抓不抓鼠标，按位打包：bit0=找到窗口，bit1=有 `SDL_GetWindowMouseGrab`，
+     * bit2=有 `SDL_GetWindowRelativeMouseMode`，bit3=grab 为真，bit4=relative mode 为真。
+     * MC 开界面时会放开 grab，[AuroraInputOverlay] 据此自动切指针模式。取不到窗口返回 0。
+     */
+    @JvmStatic external fun nativeWindowGrab(): Int
+
     /** 视角灵敏度 / 单次拖动上限 / 摇杆死区 / 上下反转（0 或 1）。 */
     @JvmStatic external fun nativeSetTuning(
       sensitivity: Float,
