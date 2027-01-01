@@ -233,21 +233,30 @@ fn boot_android(
     // 话都没有——不是它没跑，是它那份东西没有能落盘的地方。指到实例自己的 `<game>/tmp`，
     // 下一轮启动开头再把它转进 logcat（release 包不可调试、adb 也进不来 app 数据目录）。
     vm_opts.push(format!("-XX:ErrorFile={}/hs_err_pid%p.log", plan.tmp_dir));
+    // 别用 posix_spawn 起子进程。JNA 在 `Looking for library 'flite'` 那段引导里会
+    // `Runtime.exec`（给解出来的 dispatch 库补可执行位），而安卓的 `posix_spawn` 是 vfork 语义：
+    // 子进程在 exec 之前把 SIGSEGV 设成默认动作，改的是**父进程**这张表。之后一发本来 HotSpot
+    // 会自己改 pc 修掉的轮询缺页就没人接，libsigchain 只能打 `reverting to SIG_DFL handler
+    // for signal 11`，进程死在 signal 11——「一开 JIT 就死」六轮都是这一件事。
+    // 真 fork 出来的子进程改处置碰不到父进程。同一台机同一份包、看守线程关掉的对照轮：
+    //   属性 `[空]`（posix_spawn）→ `Setting SIGSEGV to SIG_DFL` 出现，JIT 轮 60s 内死 6 次；
+    //   属性 `-Djdk.lang.Process.launchMechanism=FORK` → reset=0、dead=0，走到 `mixed mode`。
+    // `aurora-sigwatch`（android_crash_witness.rs）是第二道：真被改回去也按装机那份守回来。
+    #[cfg(target_os = "android")]
+    vm_opts.push("-Djdk.lang.Process.launchMechanism=FORK".to_string());
     // test18 起的参数注入口。放在这里而不是文件里，理由有两层：一是建 VM 之前就定死的东西
     // `System.setProperty` 补不上（`-Xint` 这类只能进 `JavaVMOption`）；二是外部数据目录
     // app 自己读不到（`shell:ext_data_rw 660`，test17 实测），而属性口已经跑通。
-    // 一轮只塞一个变量，例如 `setprop debug.aurora.jvmopts -Xint`；填 `none` 才是「什么都不注入、
-    // 走 VM 自己的分层编译」。
+    // 一轮只塞一个变量，例如 `setprop debug.aurora.jvmopts -Xint`；`none` 是「什么都不注入」的
+    // 哨兵，现在和内置默认是同一件事，留着是因为旧轮次的对照表都写着它。
     //
-    // 这里必须有个默认值，否则新装机一定在崩溃循环里：0.7.5.5 之前属性为空时我们一个 JIT 参数
-    // 都不塞，于是跑的是 HotSpot 默认的分层编译。round E（属性清空、目击者已修好）实测能走到
-    // `Setting user: Player` → `Created window using SDL video driver: android` →
-    // `Reloading ResourceManager`，然后 `Zygote: Process N exited due to signal 11`，
-    // 一屏画面都没有。round F 单变量换 `-XX:TieredStopAtLevel=1`（回执确实是 `mixed mode`，
-    // 说明 C1 真的开着）22 次同样的段错误；round G 再单变量换 `-XX:-UseCompressedOops`，
-    // 照样段错误。三轮里 `exited cleanly (139)` 都是 0——也就是说自杀的是 VM，不是我们。
-    // 唯一验证过能出帧的仍是 `-Xint`（test18/test19 第一帧真的上屏）。慢，但能玩；
-    // 崩溃循环连玩的机会都不给。
+    // 一段历史，别删：0.7.5.4 及之前属性为空时内置的是 `-Xint`，因为 round E（属性清空、目击者
+    // 已修好）实测能走到 `Setting user: Player` → `Created window using SDL video driver:
+    // android` → `Reloading ResourceManager`，然后 `Zygote: Process N exited due to signal 11`，
+    // 一屏画面都没有；round F 单变量换 `-XX:TieredStopAtLevel=1`（回执 `mixed mode`，说明 C1
+    // 真开着）22 次同样的段错误，round G 换 `-XX:-UseCompressedOops` 照样段错误。当时唯一验证过
+    // 能出帧的只剩 `-Xint`（test18/test19 第一帧真的上屏），于是把它当成出厂档——慢，但不给崩溃循环。
+    // 上面那条 `launchMechanism=FORK` 加 `aurora-sigwatch` 才是治它，所以内置默认换回分层编译。
     #[cfg(target_os = "android")]
     {
         let injected = crate::debug_prop("debug.aurora.jvmopts");
@@ -1319,10 +1328,17 @@ const LOWLOAD_OPTIONS: &[(&str, &str)] = &[
     ("enableVsync", "false"),
 ];
 
-/// 没属性时给手机端的 JIT 档。理由全在调用点的注释里（round E/F/G 三轮实测），一句话：
-/// 这台 VM 上任何开 JIT 的组合都在建窗口之后真段错误，只有解释执行出过帧。
+/// 没属性时给手机端的 JIT 档。空串 = 什么都不塞，走 HotSpot 默认的分层编译。
+///
+/// 0.7.5.4 及之前这里是 `-Xint`，因为 round E/F/G 三轮里「任何开 JIT 的组合」都在建窗口之后真
+/// 段错误，只有解释执行出过帧。根因不在 JIT，在我们的运行环境丢信号处置：JNA 找 `flite` 那次
+/// `Runtime.exec` 走 `libandroid-spawn.so`（bionic 的 posix_spawn 是 vfork 语义），exec 之前把
+/// **父进程**的 SIGSEGV 处置打回 `SIG_DFL`，于是连 HotSpot 本来会自己改 pc 修掉的轮询缺页都没人接。
+/// 两处修好之后 JIT 是真能跑的，同一台机同一份包：`interpreted mode` 的 F3 是 3 fps /
+/// Server 100.9ms，`mixed mode` 是 65/59/64/60 fps / Server 6.2/6.6/5.5/7.0ms。
+/// 解释执行仍然能用 `debug.aurora.jvmopts=-Xint` 拿回来（对照轮要留着）。
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-const ANDROID_JIT_DEFAULT: &str = "-Xint";
+const ANDROID_JIT_DEFAULT: &str = "";
 
 /// 属性值 → （真正注入的参数串, 来源标签）。抽出来是因为建 VM 那段整块是 `cfg(android)`，
 /// 在宿主机上根本编译不到；判断逻辑本身跟平台无关，就该能在宿主机上测。
@@ -1692,13 +1708,17 @@ mod tests {
     }
 
     #[test]
-    fn jit_default_covers_an_empty_property() {        // 新装机没有属性，这一条决定它是能玩还是崩溃循环——不能是「什么都不注入」。
+    fn jit_default_covers_an_empty_property() {
+        // 新装机没有属性，这一条决定它是 3 fps 还是 60 fps：内置默认必须是「什么都不注入」，
+        // 也就是 HotSpot 默认的分层编译。`-Xint` 只在根因（posix_spawn 打回 SIG_DFL）没修掉的
+        // 年代才是能玩的那一档，现在它退成对照轮专用的哨兵。
+        assert_eq!(ANDROID_JIT_DEFAULT, "", "内置默认档要落在分层编译上，不是 -Xint");
         assert_eq!(
             jit_options(""),
             (ANDROID_JIT_DEFAULT, "内置默认"),
             "属性为空时必须落到内置默认档"
         );
-        // 反过来也要能真的清空，否则 round E 那种「走 VM 默认分层编译」的对照轮做不出来。
+        // 反过来也要能真的清空，以及能把解释执行拿回来做对照。
         assert_eq!(jit_options("none"), ("", "属性=none"));
         assert_eq!(jit_options("-Xint"), ("-Xint", "属性"));
         assert_eq!(

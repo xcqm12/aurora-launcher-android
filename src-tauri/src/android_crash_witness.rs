@@ -17,18 +17,20 @@
 //!    信号再 `_exit(139)`，等于我们自己把 JIT 打开的进程杀了。真崩（pc 不动）的结局与上一轮一致
 //!    （Zygote 照旧报 `exited due to signal 11`），前端那套「exited due to signal」的判读不用改。
 //! 2. **只用 async-signal-safe 的东西**。崩溃点什么都可能是——也可能是持着 loader 锁的 `dlopen`，
-//!    所以这里不分配、不加锁、不走 `format!`/`println!`/`dladdr`，只用 `open`/`read`/`close`
-//!    加手写 hex 加 `__android_log_write`（libsigchain 自己也是从处理函数里这么打 logcat 的）。
+//!    所以这里不分配、不加锁、不走 `format!`/`println!`/`dladdr`，只用 `open`/`read`/`close`/`write`
+//!    加手写 hex 加 `__android_log_write`（libsigchain 自己也是从处理函数里这么打 logcat 的），
+//!    外加往装机时就开好的 `CRASH_FD` 写一份副本（logcat 那条通道在致命那发上不可靠，见其注释）。
 //!    映射信息一律从 `/proc/self/maps` 现读现解析：它比 `dladdr` 多给出**文件内偏移**，
 //!    而那一列可以直接喂给 `llvm-addr2line -e <未剥离的 .so>`。
 //! 3. **封顶**。HotSpot 的隐式空检查本来就要主动撞 SIGSEGV 再由自己的 handler 兜住，一次启动
-//!    可能出现几十次「正常」信号；所以现场只留前 `EVENTS_CAP` 次，并用 `IN_HANDLER` 排掉
-//!    处理函数自己踩坏指针造成的二次崩溃。round E 的实测是每轮启动 300 多发交回，所以
-//!    连「交回原 handler」这一行也要按 `CHATTER_CAP` 限量——取证不该变成卡顿的一部分。
+//!    可能出现几十次「正常」信号；所以**完整**现场只留前 `EVENTS_CAP` 次，并用 `IN_HANDLER_TID`
+//!    排掉同一颗线程在处理函数里自己踩坏指针造成的二次崩溃。超预算之后每发仍留一行不含 maps
+//!    解析的流水（`TAIL_CAP`），因为要查的致死那一发永远排在最后。round E 的实测是每轮启动
+//!    300 多发交回，所以连「交回原 handler」这一行也要按 `CHATTER_CAP` 限量——取证不该变成卡顿的一部分。
 
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_void};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 /// `ANDROID_LOG_ERROR`，与 libsigchain 那几行同一个优先级，好对齐着看。
 const LOG_ERROR: c_int = 6;
@@ -38,9 +40,19 @@ const MAPS_PATH: [u8; 16] = *b"/proc/self/maps\0";
 const ALT_STACK_SIZE: usize = 64 * 1024;
 /// 一次启动最多留几份现场。见文件头第 3 条。
 const EVENTS_CAP: u32 = 8;
+/// 「空指针带」那批只留几份。它们形态完全一样（`si_addr` 是个几百以内的小数），留两份够定性，
+/// 剩下的预算必须留给真正致死的那发——这是把 `EVENTS_CAP` 一分为二的唯一理由。
+const LOW_EVENTS_CAP: u32 = 2;
+/// 空指针带的上界。一页之内（`si_addr < 0x1000`）不可能是合法堆地址，只可能是「空对象 + 字段偏移」，
+/// 也就是 HotSpot 用真 SIGSEGV 当空检查实现的那批；越过这条线的一律按主预算记账。
+const NULL_BAND: u64 = 0x1000;
 /// 「交回原 handler」这一行最多写几次。真机一轮启动有 300 多发可恢复信号，这行不做限量的话
 /// 就是 300 多次同步 logcat 写入，全花在游戏线程的信号处理里。
 const CHATTER_CAP: u32 = 12;
+/// 预算之外的「一行流水」上限。致死那一发永远排在最后，只报头几发等于永远看不见凶手；
+/// 但每条都写满现场又会把取证成本压进游戏线程（文件头第 3 条），所以超预算之后每发只留
+/// 一行不含 maps 解析的流水。512 覆盖得住实测一轮的 300 多发。
+const TAIL_CAP: u32 = 512;
 /// `signum` 直接当下标，bionic 的有效信号号都 < 32。
 const NSIG: usize = 32;
 /// 一个装着 JVM + WebView + SDL 的 app 进程有 2–3 千条映射，只留 240 条的话高位地址（我们那些
@@ -222,6 +234,7 @@ impl Buf {
         self.txt(&tmp[i..])
     }
     /// 一条一行：多行条目会被 `adb logcat` 拆得看不出对应关系，libsigchain 也是一帧一条。
+    /// 同时写 `CRASH_FD`：logcat 这条通道在「致死那一发」上会哑，见 `CRASH_FD` 的注释。
     unsafe fn emit(&mut self) {
         self.data[self.len] = 0;
         __android_log_write(
@@ -229,6 +242,11 @@ impl Buf {
             TAG.as_ptr() as *const c_char,
             self.data.as_ptr() as *const c_char,
         );
+        let fd = CRASH_FD.load(Ordering::Relaxed);
+        if fd >= 0 {
+            libc::write(fd, self.data.as_ptr() as *const c_void, self.len);
+            libc::write(fd, b"\n".as_ptr() as *const c_void, 1);
+        }
         self.len = 0;
     }
 }
@@ -236,15 +254,41 @@ impl Buf {
 static ALT_STACK: Raw<[u8; ALT_STACK_SIZE]> = Raw(UnsafeCell::new([0; ALT_STACK_SIZE]));
 static TABLE: Raw<[Map; MAX_MAPS]> = Raw(unsafe { core::mem::zeroed() });
 static OLD_ACT: Raw<[libc::sigaction; NSIG]> = Raw(unsafe { core::mem::zeroed() });
+/// 装机那份 `sigaction` 的副本，给信号看守线程按原样装回去用（见 `spawn_rearm_watch`）。
+static ARM_ACT: Raw<[libc::sigaction; NSIG]> = Raw(unsafe { core::mem::zeroed() });
+/// 已经装回过几次。上限见 `spawn_rearm_watch`。
+static REARMS: AtomicU32 = AtomicU32::new(0);
 static MAP_COUNT: AtomicU32 = AtomicU32::new(0);
 static EVENTS: AtomicU32 = AtomicU32::new(0);
+/// 「空指针带」（`si_addr < 0x1000`，即 HotSpot 隐式空检查那种 `ldr x?, [x0, #12]`）单独计数。
+/// r2-sigof 实测：致死那一发前面排着 ~130 发这种可恢复空检查，与主预算共用 `EVENTS_CAP` 的话
+/// 致命现场永远落在预算外——r5 两轮就是这么把凶手藏起来的（目击者关掉后 17 发一模一样的死，
+/// 说明目击者不是凶手，但也说明它的预算分配方式看不见凶手）。
+static LOW_EVENTS: AtomicU32 = AtomicU32::new(0);
 /// 其中「原 handler 改了现场、自己救回来」的次数。这一列必须和 `EVENTS` 分开数：
 /// 隐式空检查与 safepoint 轮询本来就要主动撞 SIGSEGV，一次启动可能几十次，混在一个计数里
 /// 就把真正那份现场挤掉了。
 static RECOVERED: AtomicU32 = AtomicU32::new(0);
 /// 一共往原 handler 交回过多少发。只用来给「交回」那行日志限量，见 `chain`。
 static CHAINED: AtomicU32 = AtomicU32::new(0);
-static IN_HANDLER: AtomicBool = AtomicBool::new(false);
+/// 重入标志记的是「哪颗线程正在写现场」，不是「有没有人正在写」。用布尔的话，B 线程与 A 线程
+/// 并发踩到信号时会把 B 那一发当成重入吞掉——而两轮现场里出现过相隔 2ms、ucontext 不同的两发，
+/// 正是并发。见 `witness`。
+static IN_HANDLER_TID: AtomicU32 = AtomicU32::new(0);
+/// 崩溃现场的第二条通道：一个在装 handler **之前**就开好的文件 fd，处理函数里只 `write(2)`。
+///
+/// 为什么光有 `__android_log_write` 不够：z1 轮（`compileonly,net/minecraft/server/*.*`）
+/// 整份 logcat 里 `[aurora-crash]` **一条都没有**——`si_addr` 0 次、`把 pc 从` 0 次——
+/// 而进程照样死在 signal 11、libsigchain 照样打了 `reverting to SIG_DFL`。也就是说
+/// 「致死那一发看不见」不只是预算被前面的可恢复信号吃掉，logcat 这条通道本身在致命那发上会哑
+/// （liblog 内部有锁与缓存，而崩溃点完全可能正踩在写日志的途中）。
+/// 属性 `debug.aurora.crashlog` 指到应用自己的外部目录（`/sdcard/Android/data/<pkg>/files/…`，
+/// shell 读得到）就开这条通道；空值 = 不开，默认行为不变。
+/// 装好时先往这个 fd 写一行横幅：**横幅在、致死那发不在**，就证明处理函数压根没被调到，
+/// 而不是「调到了但日志丢了」——这两个假设到 z1 为止一直没分开。
+static CRASH_FD: AtomicI32 = AtomicI32::new(-1);
+/// 现场行里的 pid。`getpid()` 在 bionic 上是真系统调用，处理函数里能调，但没必要——装机时存一次。
+static MY_PID: AtomicI32 = AtomicI32::new(0);
 
 extern "C" {
     fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
@@ -272,12 +316,85 @@ fn witness_disabled(property: &str) -> bool {
     )
 }
 
+/// 按属性开崩溃现场文件，并写一行装机横幅。返回一句话给调用方打进 logcat。
+///
+/// 只在 `install()` 里调（还在普通代码里，能分配、能 `CString`）；处理函数只认 `CRASH_FD`。
+///
+/// 路径只能落在**应用自己的内部目录**（`/data/user/0/<pkg>/…`）：实测 `/sdcard/Android/data/<pkg>/files`
+/// 在这台 Android 17 上对应用本身是 `EACCES`（目录属主是 shell、组 `ext_data_rw` 0770，
+/// 应用读得到 `aurora-auto-launch.txt` 却建不了新文件），而 `/data/local/tmp` 应用更写不进去。
+/// 内部目录 shell 又读不到（release 包不可 `run-as`），所以这个文件由**下一次启动**倒回 logcat：
+/// 进程死在 signal 11 之后系统本来就会自动重开 Activity，那一发的现场就在重开那轮的日志里。
+fn open_crashlog() -> String {
+    let path = crate::debug_prop("debug.aurora.crashlog");
+    if path.trim().is_empty() {
+        return " | 现场文件=未开（属性 debug.aurora.crashlog 为空）".into();
+    }
+    let path = path.trim().to_string();
+    dump_previous(&path);
+    let cpath = match std::ffi::CString::new(path.as_bytes()) {
+        Ok(c) => c,
+        Err(_) => return " | 现场文件=路径里有 NUL，放弃".into(),
+    };
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return format!(" | 现场文件=开不了 [{path}] errno={}", errno());
+    }
+    CRASH_FD.store(fd, Ordering::Relaxed);
+    let banner = format!(
+        "[aurora-crash] 装机 pid={} tid={} fd={fd} 通道=logcat+文件（横幅在而现场不在 = 处理函数没被调到）\n",
+        unsafe { libc::getpid() },
+        unsafe { libc::gettid() },
+    );
+    let n = unsafe {
+        libc::write(
+            fd,
+            banner.as_ptr() as *const c_void,
+            banner.len().min(4096),
+        )
+    };
+    format!(" | 现场文件={path} fd={fd} 横幅 rc={n}")
+}
+
+/// 把上一进程留下的现场倒回 logcat（带 `[aurora-crash-prev]` 前缀，好和本进程的区分）。
+/// 只倒尾部 `PREV_DUMP_LINES` 行：一次启动可能几百发可恢复信号，全倒会把日志冲垮。
+fn dump_previous(path: &str) {
+    const PREV_DUMP_LINES: usize = 500;
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(_) => return,
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let skip = lines.len().saturating_sub(PREV_DUMP_LINES);
+    println!(
+        "[aurora-crash-prev] {path} 共 {} 行，倒出最后 {} 行（上一进程 pid 见行内）",
+        lines.len(),
+        lines.len() - skip
+    );
+    for l in &lines[skip..] {
+        println!("[aurora-crash-prev] {l}");
+    }
+}
+
+/// `errno()` 而不是 `io::Error::last_os_error()`：后者要构造 String，这里只想要一个数。
+fn errno() -> c_int {
+    unsafe { *libc::__errno() }
+}
+
 pub fn install() -> String {
     let switch = crate::debug_prop("debug.aurora.witness");
     if witness_disabled(&switch) {
         return format!("属性 debug.aurora.witness={switch} → 一个处理函数都没装，signal 11 全交回原处");
     }
     let mut note = String::new();
+    let crashlog = open_crashlog();
+    note.push_str(&crashlog);
     unsafe {
         // 顺带把 test15 那个假设的现场值取出来：HotSpot 的 `set_signal_handlers()` 里有
         // `is_first_thread_in_process()` 闸门，而 app 进程的第一个线程是 Zygote fork 出来的
@@ -285,6 +402,7 @@ pub fn install() -> String {
         // 「VM 不是建在第一个线程上」的直接证据。
         let pid = libc::getpid();
         let tid = libc::gettid();
+        MY_PID.store(pid, Ordering::Relaxed);
         note.push_str(&format!(
             "pid={pid} tid={tid} 首线程={} ",
             if pid == tid { "是" } else { "否" }
@@ -306,6 +424,7 @@ pub fn install() -> String {
             let rc = libc::sigaction(sig, &act, &mut old);
             if rc == 0 {
                 (*OLD_ACT.0.get())[sig as usize] = old;
+                (*ARM_ACT.0.get())[sig as usize] = act;
             }
             note.push_str(&format!(
                 " | sig {sig} rc={rc} old={:#x}({}@{})",
@@ -315,7 +434,103 @@ pub fn install() -> String {
             ));
         }
     }
+    note.push_str(&spawn_rearm_watch());
     note
+}
+
+/// 装回次数日志的上限；再往上只记账不打字，免得看守线程自己变成刷屏源。
+const REARM_LOG_CAP: u32 = 8;
+/// 装回总次数上限。留着是为了不在 VM 正常退场时和 HotSpot 抢处置——`set_signal_handlers`
+/// 收尾时也会把 SIGSEGV 改回默认，被我们装回去可能把干净退出变成崩溃。到上限就收工，
+/// 因为要救的是启动阶段那几发，不是整个生命周期。
+const REARM_CAP: u32 = 16;
+
+/// 查一次某信号的处置：被改回默认（或被忽略）就按装机那份原样装回去。
+/// 返回 `Some(第几次)` 表示这一发真装回了。
+///
+/// 只认 `SIG_DFL`/`SIG_IGN` 这两种状态（比大小，不做地址相等判断）：不管这次 `sigaction`
+/// 调用落到 bionic 还是 libsigchain 的插桩，危险状态下两边读出来都是 0，而合法换 handler
+/// （sigchain 的链）不会被误伤。装回的是装机那份，`OLD_ACT` 里记着的 HotSpot 地址跟着一起
+/// 接回来，HotSpot 那套「撞页再改 pc 重来」的恢复逻辑就又能跑。
+///
+/// # Safety
+/// 读的是装机时自己写下的 `ARM_ACT`，且要求该信号确实由本模块装过。
+unsafe fn rearm_if_reset(sig: c_int) -> Option<u32> {
+    let want = (*ARM_ACT.0.get())[sig as usize];
+    if want.sa_sigaction <= libc::SIG_IGN as usize {
+        return None; // 装机那一步没成，没什么可守的
+    }
+    let mut cur: libc::sigaction = core::mem::zeroed();
+    if libc::sigaction(sig, core::ptr::null(), &mut cur) != 0 {
+        return None;
+    }
+    if cur.sa_sigaction > libc::SIG_IGN as usize {
+        return None; // 有人装了别的 handler，不归我们管
+    }
+    if libc::sigaction(sig, &want, core::ptr::null_mut()) != 0 {
+        println!("[aurora-crash] 信号看守：sig {sig} 装不回去 errno={}", errno());
+        return None;
+    }
+    let n = REARMS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= REARM_LOG_CAP {
+        println!(
+            "[aurora-crash] 信号看守：sig {sig} 的处置被改成 {:#x}，已按装机那份装回（第 {n} 次）",
+            cur.sa_sigaction
+        );
+    }
+    Some(n)
+}
+
+/// 看守线程：谁把我们的信号处置改回默认，就按装机那份原样装回去。
+///
+/// 来龙去脉（2027-01-01，测试机 25102RKBEC，`tier-round.sh` 的 g1/h2 与 `world-f1.sh` 的 f1
+/// 三轮对照：g1 5 次重置/6 次 signal 11，h2 4/5，唯一 0 次退场的 f1 只有 1 次重置）——
+/// 每次启动都在 `org.lwjgl.shaderc` 加载完、JNA 找 `flite` 的那一瞬间出现这四帧：
+///
+/// ```text
+/// E/libsigchain: Setting SIGSEGV to SIG_DFL
+///   #01 libsigchain (sigaction+220)
+///   #02 .../jre25-aarch64/libs/libandroid-spawn.so
+///   #04 libjava.so (Java_java_lang_ProcessImpl_forkAndExec...)
+/// ```
+///
+/// AOSP 的 spawn 走 vfork 语义，子进程在 `exec` 之前把 SIGSEGV 设成默认动作，改的就是**父进程**
+/// 这张表。从那以后，一发本来 HotSpot 会自己修掉的轮询缺页（真机日志里能看到
+/// `把 pc 从 … 挪到 … ——它自己恢复的`）没人接了：libsigchain 打
+/// `reverting to SIG_DFL handler for signal 11`，进程死在 signal 11，现场文件里致死那一发是空的
+/// （处理函数压根没被调到），hs_err 也永远写不出来。`-Xint` 不发这类缺页，所以只有它活得下来——
+/// 「一开 JIT 就死」这个持续了六轮的现象全部由此而来。
+///
+/// JNA 那次 `Runtime.exec` 我们改不了（它发生在 `Looking for library 'flite'` 的引导里，
+/// 栈里能看到的最后一层 JDK 帧是 `Java_java_lang_ProcessImpl_forkAndExec`），所以改成守处置。
+fn spawn_rearm_watch() -> String {
+    let switch = crate::debug_prop("debug.aurora.sigwatch");
+    if witness_disabled(&switch) {
+        return format!(" | 信号看守=关（debug.aurora.sigwatch={switch}）");
+    }
+    let spawned = std::thread::Builder::new()
+        .name("aurora-sigwatch".into())
+        .spawn(|| {
+            loop {
+                let mut hit_cap = false;
+                for sig in [libc::SIGSEGV, libc::SIGBUS] {
+                    if let Some(n) = unsafe { rearm_if_reset(sig) } {
+                        hit_cap |= n >= REARM_CAP;
+                    }
+                }
+                if hit_cap {
+                    println!("[aurora-crash] 信号看守：已到 {REARM_CAP} 次上限，收工（怕和 VM 退场抢处置）");
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        })
+        .is_ok();
+    if spawned {
+        " | 信号看守=开（10ms 查一次，关它用 debug.aurora.sigwatch=0）".into()
+    } else {
+        " | 信号看守=线程起不来".into()
+    }
 }
 
 /// 装之前那个 handler 在哪个库里。test16 只报出 `old=0x787d1d90f8(已有 handler)`，
@@ -365,26 +580,28 @@ fn action_kind(h: libc::sighandler_t) -> &'static str {
 }
 
 unsafe extern "C" fn witness(sig: c_int, info: *const libc::siginfo_t, uctx: *mut c_void) {
-    let reentrant = IN_HANDLER.swap(true, Ordering::AcqRel);
-    let nth = EVENTS.fetch_add(1, Ordering::Relaxed);
-    if !reentrant && nth < EVENTS_CAP {
+    let me = libc::gettid() as u32;
+    // 只有同一颗线程在自己的处理函数里再踩坏指针才叫重入；换线程的那一发是另一件事。
+    let reentrant = IN_HANDLER_TID.swap(me, Ordering::AcqRel) == me;
+    let si = if info.is_null() {
+        0
+    } else {
+        (*info).si_addr() as u64
+    };
+    // 分预算：空指针带单独只留 `LOW_EVENTS_CAP` 份，其余走 `EVENTS_CAP`。理由见 `LOW_EVENTS` 的注释。
+    let null_band = si < NULL_BAND;
+    let (nth, cap) = if null_band {
+        (
+            LOW_EVENTS.fetch_add(1, Ordering::Relaxed),
+            LOW_EVENTS_CAP,
+        )
+    } else {
+        (EVENTS.fetch_add(1, Ordering::Relaxed), EVENTS_CAP)
+    };
+    let code = if info.is_null() { 0 } else { (*info).si_code };
+    if !reentrant && nth < cap {
         let mut b = Buf::new();
-        b.t("[aurora-crash] 第 ")
-            .dec(u64::from(nth) + 1)
-            .t("/")
-            .dec(u64::from(EVENTS_CAP))
-            .t(" 次 signal ")
-            .dec(sig as u64)
-            .txt(sig_name(sig))
-            .t(" tid=")
-            .dec(libc::gettid() as u64);
-        read_comm(&mut b);
-        let si = if info.is_null() {
-            0
-        } else {
-            (*info).si_addr() as u64
-        };
-        b.t(" si_addr=").hex(si);
+        head_line(&mut b, nth, cap, sig, me, null_band, si, code);
         b.emit();
         if !uctx.is_null() {
             report(&mut b, uctx as *const libc::ucontext_t, si);
@@ -392,9 +609,94 @@ unsafe extern "C" fn witness(sig: c_int, info: *const libc::siginfo_t, uctx: *mu
             b.t("[aurora-crash] ucontext 为空，寄存器拿不到");
             b.emit();
         }
-        IN_HANDLER.store(false, Ordering::Release);
+    } else if !reentrant && nth < TAIL_CAP {
+        // 预算之外仍要留痕：只报头几发的话，排在最后的致死那一发永远看不见。
+        // 这一条刻意不做 maps 解析、不读指令、不扫栈——一轮 300 多发也只各加一条短行。
+        // 顺带把「此刻这颗信号还有没有人接」读出来：`SIG_DFL` 就意味着下一发直接以信号终止，
+        // 那正是 libsigchain 那行 `reverting to SIG_DFL` 的形状，之前一直没被证伪过。
+        let mut b = Buf::new();
+        head_line(&mut b, nth, cap, sig, me, null_band, si, code);
+        b.t(" 超预算");
+        let mut cur: libc::sigaction = core::mem::zeroed();
+        if libc::sigaction(sig, core::ptr::null(), &mut cur) == 0 {
+            b.t(" 现处置=").t(sigaction_kind(cur.sa_sigaction));
+        } else {
+            b.t(" 现处置=读不到");
+        }
+        b.emit();
+    }
+    if !reentrant {
+        // 必须无条件清零。旧版把这句写在预算之内，于是预算一满标志就永久停在「有人在处理」，
+        // 之后每一发都被判成重入静默吞掉——「致死那发看不见」其实是这么来的。
+        IN_HANDLER_TID.store(0, Ordering::Release);
     }
     chain(sig, info, uctx);
+}
+
+/// 事件行前缀：两档预算共用，所以现场行和流水行对同一发的描述字面一致，能直接对表。
+unsafe fn head_line(
+    b: &mut Buf,
+    nth: u32,
+    cap: u32,
+    sig: c_int,
+    tid: u32,
+    null_band: bool,
+    si: u64,
+    code: c_int,
+) {
+    b.t("[aurora-crash] 第 ")
+        .dec(u64::from(nth) + 1)
+        .t("/")
+        .dec(u64::from(cap))
+        .t(" 次 signal ")
+        .dec(sig as u64)
+        .txt(sig_name(sig));
+    if null_band {
+        b.t(" 空指针带");
+    }
+    b.t(" pid=")
+        .dec(MY_PID.load(Ordering::Relaxed).max(0) as u64)
+        .t(" tid=")
+        .dec(u64::from(tid));
+    read_comm(b);
+    b.t(" si_addr=").hex(si);
+    // `si_code` 是 `si_addr` 之外唯一还能区分「没映射」和「映射了但权限不对」的一列。
+    // 之前只报地址，于是 safepoint 轮询页那发（`---p` 的 PROT_NONE 映射，ACCERR）和真正的
+    // 野指针取数（MAPERR）在日志里长得一模一样。
+    b.t(" si_code=");
+    if code < 0 {
+        b.t("-").dec((code as i64).unsigned_abs());
+    } else {
+        b.dec(code as u64);
+    }
+    b.t("(").t(si_code_name(sig, code)).t(")");
+}
+
+/// 处置那一列的文字形状。`action_kind` 给的是分类，这里还要地址：同一个「已有 handler」
+/// 到底是 HotSpot 的还是我们自己的，只有地址能分。
+fn sigaction_kind(h: libc::sighandler_t) -> &'static str {
+    if h == libc::SIG_DFL {
+        "SIG_DFL(没人接)"
+    } else if h == libc::SIG_IGN {
+        "SIG_IGN"
+    } else {
+        "有人接"
+    }
+}
+
+/// `si_code` 的名字。数值来自 `signal.h`，bionic 与 glibc 一致；认不出来就报 `其它`，
+/// 宁可少认一个名字也不要在这里分支分配。`b"…"` 装不了中文（字节串字面量必须 ASCII），
+/// 所以走 `Buf::t`——它只是把 `&str` 的 UTF-8 字节原样拷进栈上的缓冲，不分配。
+fn si_code_name(sig: c_int, code: c_int) -> &'static str {
+    match (sig, code) {
+        (libc::SIGSEGV, 1) => "SEGV_MAPERR 地址未映射",
+        (libc::SIGSEGV, 2) => "SEGV_ACCERR 权限不允许",
+        (libc::SIGBUS, 1) => "BUS_ADRALN 地址未对齐",
+        (libc::SIGBUS, 2) => "BUS_ADRERR 物理地址不存在",
+        (libc::SIGBUS, 3) => "BUS_OBJERR 对象特定硬件错误",
+        _ if code == 0 => "无（非 SI_FAULT 来源，如 tkill）",
+        _ => "其它",
+    }
 }
 
 /// 寄存器结构按架构不同：aarch64 的 `uc_mcontext` 是 `mcontext_t`（`regs[31] / sp / pc / pstate`），
@@ -548,8 +850,11 @@ unsafe fn regs_all(b: &mut Buf, mc: &Mc) {
 /// armv7 上多数库是 Thumb 码，得换 `-m thumb --adjust-vma=<首字地址|1>` 才对得上。
 /// 只在这段窗口完整地落在同一条可执行映射里时才读，越界读就是处理函数里的二次崩溃。
 unsafe fn code_words(b: &mut Buf, pc: u64) {
-    let half = (CODE_WORDS as u64 / 2) * 4;
-    let first = pc.saturating_sub(half) & !3;
+    // 窗口要把 pc 本身装进去。旧写法是 `pc - (CODE_WORDS/2)*4` 起连取 16 个字，正好盖到
+    // `pc-4` 为止——最想看的这一条指令反而不在窗口里，白读。
+    let pcw = pc & !3;
+    let before = (CODE_WORDS as u64 / 2) - 1;
+    let first = pcw.saturating_sub(before * 4);
     let last = first + (CODE_WORDS as u64) * 4;
     let ok = match lookup(pc) {
         Some(m) => m.exec && first >= m.start && last <= m.end,
@@ -560,7 +865,8 @@ unsafe fn code_words(b: &mut Buf, pc: u64) {
         b.emit();
         return;
     }
-    b.t("[aurora-crash] 指令 @").hex(first).txt(b" =");
+    b.t("[aurora-crash] 指令 @").hex(first);
+    b.t("（第 ").dec(before + 1).t(" 个就是 pc）=");
     let p = first as *const u32;
     for k in 0..CODE_WORDS {
         b.txt(b" ").hex(*p.add(k) as u64);
