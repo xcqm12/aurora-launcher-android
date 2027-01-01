@@ -1799,6 +1799,10 @@ pub(crate) struct AndroidPlan {
     /// `libjnidispatch.so` 就直接抛 UnsatisfiedLinkError。
     pub tmp_dir: String,
     pub game_args: Vec<String>,
+    /// 加载器（Fabric Knot / Forge BootstrapLauncher / modlauncher / launchwrapper）在版本 JSON
+    /// `arguments.jvm` 里要求的 JVM 参数，已经折成进程内 JVM 能吃的形状（见 `android_jvm_args`）。
+    /// 原版实例是空的——Mojang 自己的 JSON 不写 jvm 参数。
+    pub jvm_args: Vec<String>,
     pub asset_index: String,
     pub assets_ready: bool,
     pub notes: Vec<String>,
@@ -1826,6 +1830,69 @@ fn android_natives_key(libraries: &[Library]) -> &'static str {
     } else {
         "none"
     }
+}
+
+/// 把加载器 JSON 的 JVM 参数换成「进程内 JVM 吃得下」的那一份。
+///
+/// 桌面端这些 token 直接接在 argv 上；`JNI_CreateJavaVM` 没有 argv，一条 `JavaVMOption`
+/// 只有一个字符串，`-p` 和它的值分两条时全靠 HotSpot 去翻数组的下一条，所以我们把已知
+/// 带值的旗标一律折成 `=` 形式——谁排在后面都不影响解析。
+///
+/// 三条有意的改写：
+/// - `-cp` / `-classpath` 整对丢掉。classpath 由 `URLClassLoader` 负责，launcher 旗标到了
+///   JNI 这里只会被 `ignore_unrecognized` 静默吞掉；但 Fabric 的 Knot 会读 `java.class.path`
+///   （`fabric-loader-0.20.1.jar` 里 `Knot.class` 常量池有这个串），所以补一条 `-D` 回去。
+/// - `-Xmx` / `-Xms` 丢掉：堆上限是启动器按这台机器的内存定的，不能让版本 JSON 反过来抬高它。
+/// - 带值旗标折成 `=`，其余原样保留，包括值里带空格的 `-DFabricMcEmu= net.minecraft...`——
+///   那种 token 绝对不能按空白切开。
+pub(crate) fn android_jvm_args(tokens: &[String], classpath: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut index = 0usize;
+    while index < tokens.len() {
+        let token = tokens[index].as_str();
+        if token == "-cp" || token == "-classpath" {
+            index += 1;
+            if tokens.get(index).is_some_and(|next| !next.starts_with('-')) {
+                index += 1;
+            }
+            continue;
+        }
+        // 堆大小写成 `-Xmx1G` 这种连写，也写成 `-Xmx` + `1G` 两条，两种都要吃掉：
+        // 手机上堆上限是启动器按这台机器的内存算的，版本 JSON 反过来抬高它只会 OOM 得更好看。
+        if token.starts_with("-Xmx") || token.starts_with("-Xms") {
+            index += 1;
+            if tokens.get(index).is_some_and(|next| !next.starts_with('-')) {
+                index += 1;
+            }
+            continue;
+        }
+        // 已经写成 `--add-opens=A/B=C` 的走不到这里（match 要整串相等），原样落进 out。
+        let folds = matches!(
+            token,
+            "-p" | "--module-path"
+                | "--add-modules"
+                | "--add-opens"
+                | "--add-exports"
+                | "--add-reads"
+                | "--limit-modules"
+                | "--upgrade-module-path"
+                | "-javaagent"
+        );
+        if folds {
+            if let Some(value) = tokens.get(index + 1).filter(|next| !next.starts_with('-')) {
+                let flag = if token == "-p" { "--module-path" } else { token };
+                out.push(format!("{flag}={value}"));
+                index += 2;
+                continue;
+            }
+        }
+        out.push(token.to_string());
+        index += 1;
+    }
+    if !classpath.is_empty() && !out.iter().any(|arg| arg.starts_with("-Djava.class.path=")) {
+        out.push(format!("-Djava.class.path={classpath}"));
+    }
+    out
 }
 
 pub(crate) fn plan_android(ctx: &LaunchContext) -> Result<AndroidPlan, String> {
@@ -1958,7 +2025,7 @@ pub(crate) fn plan_android(ctx: &LaunchContext) -> Result<AndroidPlan, String> {
     placeholders.insert("natives_directory", plan.natives_dir.clone());
     placeholders.insert("launcher_name", "Aurora".into());
     placeholders.insert("launcher_version", env!("CARGO_PKG_VERSION").into());
-    placeholders.insert("classpath", classpath);
+    placeholders.insert("classpath", classpath.clone());
     placeholders.insert("classpath_separator", ":".into());
     placeholders.insert("library_directory", ctx.libraries_root.display().to_string());
     placeholders.insert("user_properties", "{}".into());
@@ -1975,6 +2042,33 @@ pub(crate) fn plan_android(ctx: &LaunchContext) -> Result<AndroidPlan, String> {
     } else if let Some(legacy) = &version.minecraft_arguments {
         for arg in legacy.split_whitespace() {
             plan.game_args.push(replace_placeholders(arg, &placeholders));
+        }
+    }
+
+    // 加载器的 JVM 参数以前整条丢掉，于是 Fabric 的 `-DFabricMcEmu`、Forge 的 `-p` /
+    // `--add-opens` / `-DlegacyClassPath` 一律进不了进程内 JVM——症状是「Knot 起来了但找不到
+    // 游戏」和「BootstrapLauncher 抛 ResolutionException」，看起来像我们 classpath 算错了。
+    if let Some(jvm) = version
+        .arguments
+        .as_ref()
+        .and_then(|value| value.jvm.as_ref())
+    {
+        let raw: Vec<String> = collect_args(jvm, &features)
+            .into_iter()
+            .map(|arg| replace_placeholders(&arg, &placeholders))
+            .collect();
+        if raw.iter().any(|arg| arg == "-cp" || arg == "-classpath") {
+            plan.notes.push(
+                "加载器 JSON 的 -cp 由 URLClassLoader 顶替，另按 Knot 的要求补了 -Djava.class.path。"
+                    .to_string(),
+            );
+        }
+        plan.jvm_args = android_jvm_args(&raw, &classpath);
+        if plan.jvm_args.iter().any(|arg| arg.starts_with("-javaagent")) {
+            plan.notes.push(
+                "加载器要 -javaagent，而进程内 JVM（JNI_CreateJavaVM）挂不挂得上 agent 还没在真机验过。"
+                    .to_string(),
+            );
         }
     }
 
@@ -3224,6 +3318,105 @@ mod tests {
         (root, context)
     }
 
+    /// Forge/NeoForge 的 `arguments.jvm` 写的是「旗标 + 下一条」两条 token，而进程内 JVM 一条
+    /// `JavaVMOption` 只装一个字符串，所以折成 `=`；`-cp` 那一对整对消失，换成 `-Djava.class.path`。
+    /// 词表取自本机 `1.20.1-NeoForge_47.1.106.json` 里真实的那几条。
+    #[test]
+    fn android_jvm_args_folds_jpms_flags_and_replaces_the_classpath() {
+        let raw: Vec<String> = [
+            "-Djava.library.path=/games/natives",
+            "-cp",
+            "/games/versions/1.20.1/1.20.1.jar:/libs/fmlcore.jar",
+            "-p",
+            "/libs/bootstraplauncher-1.1.2.jar:/libs/securejarhandler-2.1.10.jar",
+            "--add-modules",
+            "ALL-MODULE-PATH",
+            "--add-opens",
+            "java.base/java.util.jar=cpw.mods.securejarhandler",
+            "--add-exports",
+            "java.base/sun.security.util=cpw.mods.securejarhandler",
+            "-DlegacyClassPath=/libs/fmlcore.jar",
+        ]
+        .iter()
+        .map(|value| value.to_string())
+        .collect();
+        let out = android_jvm_args(&raw, "/games/a.jar:/games/b.jar");
+        assert_eq!(
+            out,
+            vec![
+                "-Djava.library.path=/games/natives".to_string(),
+                "--module-path=/libs/bootstraplauncher-1.1.2.jar:/libs/securejarhandler-2.1.10.jar"
+                    .to_string(),
+                "--add-modules=ALL-MODULE-PATH".to_string(),
+                "--add-opens=java.base/java.util.jar=cpw.mods.securejarhandler".to_string(),
+                "--add-exports=java.base/sun.security.util=cpw.mods.securejarhandler".to_string(),
+                "-DlegacyClassPath=/libs/fmlcore.jar".to_string(),
+                "-Djava.class.path=/games/a.jar:/games/b.jar".to_string(),
+            ]
+        );
+        // 已经是 `=` 写法的原样保留；自己已经带 java.class.path 时不重复补。
+        let already = android_jvm_args(
+            &[
+                "--add-opens=java.base/java.lang=ALL-UNNAMED".to_string(),
+                "-Djava.class.path=/keep/me.jar".to_string(),
+            ],
+            "/ignored.jar",
+        );
+        assert_eq!(
+            already,
+            vec![
+                "--add-opens=java.base/java.lang=ALL-UNNAMED".to_string(),
+                "-Djava.class.path=/keep/me.jar".to_string()
+            ]
+        );
+    }
+
+    /// Fabric 26.4 的清单里有一条**值带空格**的 `-D`（`-DFabricMcEmu= net.minecraft...`），
+    /// 按空白切开就成了两个错参数。空 classpath 时也不该硬塞一条指向空串的属性。
+    #[test]
+    fn android_jvm_args_never_splits_a_property_on_whitespace() {
+        let raw: Vec<String> = [
+            "-XX:+UnlockDiagnosticVMOptions",
+            "-XX:-UseBASE64Intrinsics",
+            "-DFabricMcEmu= net.minecraft.client.main.Main ",
+        ]
+        .iter()
+        .map(|value| value.to_string())
+        .collect();
+        let out = android_jvm_args(&raw, "");
+        assert_eq!(out, raw);
+        assert!(!out.iter().any(|arg| arg.starts_with("-Djava.class.path")));
+    }
+
+    /// `-javaagent` 同样折成一条；旗标落在末尾、后面没有值时要把旗标本体留着，
+    /// 不能因为「找值没找到」就把它吞掉——那样连报错都看不出少了哪一项。
+    #[test]
+    fn android_jvm_args_keeps_a_dangling_flag_instead_of_swallowing_it() {
+        let out = android_jvm_args(
+            &[
+                "-javaagent".to_string(),
+                "/libs/agent.jar=xuid=1".to_string(),
+            ],
+            "",
+        );
+        assert_eq!(out, vec!["-javaagent=/libs/agent.jar=xuid=1".to_string()]);
+        assert_eq!(
+            android_jvm_args(&["--add-opens".to_string()], ""),
+            vec!["--add-opens".to_string()]
+        );
+    }
+
+    /// 堆大小两种写法都要挡：`-Xmx1G` 连写、`-Xmx` + `1G` 分写。挡不住的话版本 JSON 能把
+    /// 启动器按这台机器算出来的上限顶掉，手机上换来的只是一次更好看的 OOM。
+    #[test]
+    fn android_jvm_args_drops_the_loaders_heap_size() {
+        let raw: Vec<String> = ["-Xmx1G", "-Xss1M", "-Xmx", "2G", "-Xms512M"]
+            .iter()
+            .map(|value| value.to_string())
+            .collect();
+        assert_eq!(android_jvm_args(&raw, ""), vec!["-Xss1M".to_string()]);
+    }
+
     #[test]
     fn android_plan_lists_gaps_without_touching_network() {
         let (root, ctx) = scratch_context("gaps");
@@ -3277,6 +3470,13 @@ mod tests {
             plan.game_args,
             vec!["--username", "Steve", "--assets", "26"]
         );
+        // 版本 JSON 里那条 `-Xmx1G` 不能盖掉启动器按这台机器算出来的堆上限，
+        // 而 Knot 要读的 `java.class.path` 得补上——这两条都是进程内 JVM 特有的取舍。
+        assert!(!plan.jvm_args.iter().any(|arg| arg.starts_with("-Xmx")));
+        assert!(plan
+            .jvm_args
+            .iter()
+            .any(|arg| arg.starts_with("-Djava.class.path=")));
         assert!(plan
             .notes
             .iter()
@@ -3338,6 +3538,67 @@ mod tests {
             "natives 解压要落在计划里的目录"
         );
         assert!(Path::new(&plan.natives_dir).is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Fabric 26.4.1 的真实清单（`meta.fabricmc.net/v2/versions/loader/26.4.1/0.20.1/profile/json`）
+    /// 只有三条 JVM 参数，但 Forge 系那份有 `-cp` 和 `-p`。这里把两种形状放在一起，验的是
+    /// 「计划阶段就把它们折好」，不是「运行时再想办法」。
+    #[test]
+    fn android_plan_carries_loader_jvm_args_into_the_option_vector() {
+        let (root, ctx) = scratch_context("loaderjvm");
+        let version_dir = ctx.game_dir.join("versions").join("26.4.1");
+        fs::create_dir_all(&version_dir).unwrap();
+        fs::write(version_dir.join("26.4.1.jar"), b"client").unwrap();
+        fs::write(version_dir.join("26.4.1.json"),
+            r#"{
+              "id": "fabric-loader-0.20.1-26.4.1",
+              "mainClass": "net.fabricmc.loader.impl.launch.knot.KnotClient",
+              "assets": "26",
+              "arguments": {
+                "game": [],
+                "jvm": [
+                  "-XX:+UnlockDiagnosticVMOptions",
+                  "-DFabricMcEmu= net.minecraft.client.main.Main ",
+                  "-cp", "${classpath}",
+                  "-p", "${library_directory}/cpw/mods/bootstraplauncher/1.1.2/bootstraplauncher-1.1.2.jar",
+                  "--add-opens", "java.base/java.util.jar=cpw.mods.securejarhandler",
+                  {"rules": [{"action": "allow", "os": {"name": "osx"}}], "value": ["-XstartOnFirstThread"]},
+                  {"rules": [{"action": "allow", "os": {"name": "linux"}}], "value": ["-Djava.net.preferIPv6Addresses=system"]}
+                ]
+              },
+              "libraries": [
+                { "name": "net.fabricmc:fabric-loader:0.20.1",
+                  "downloads": { "artifact": { "path": "net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar", "url": "https://example.com/l" } } }
+              ],
+              "downloads": { "client": { "path": "net/minecraft/client/26.4.1/client-26.4.1.jar", "url": "https://example.com/client" } }
+            }"#).unwrap();
+        let loader = ctx
+            .libraries_root
+            .join("net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar");
+        fs::create_dir_all(loader.parent().unwrap()).unwrap();
+        fs::write(&loader, b"jar").unwrap();
+
+        let plan = plan_android(&ctx).unwrap();
+        let joined = |arg: &str| plan.jvm_args.iter().any(|item| item == arg);
+        assert!(joined("-XX:+UnlockDiagnosticVMOptions"));
+        // 带空格的那条必须整串留着（按空白切开会变成两个错参数）。
+        assert!(joined("-DFabricMcEmu= net.minecraft.client.main.Main "));
+        assert!(plan
+            .jvm_args
+            .iter()
+            .any(|arg| arg.starts_with("--module-path=") && arg.ends_with(".jar")));
+        assert!(joined("--add-opens=java.base/java.util.jar=cpw.mods.securejarhandler"));
+        // `-cp` 整对丢掉，改由 -Djava.class.path 顶替，并且要写明这一点。
+        assert!(!plan.jvm_args.iter().any(|arg| arg == "-cp"));
+        assert!(plan
+            .jvm_args
+            .last()
+            .is_some_and(|arg| arg.starts_with("-Djava.class.path=")));
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("-cp") && note.contains("java.class.path")));
         let _ = fs::remove_dir_all(&root);
     }
 }

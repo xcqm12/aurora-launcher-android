@@ -2621,6 +2621,50 @@ soname，装不上就退回 `/system/lib64/libvulkan.so` 的原样行为；Kotli
    才算把「垫片是必要的」这条钉死；
 3. 顺带验 `vkCreateSwapchainKHR` 要不要一起包（本轮故意没包，保持一轮一个变量）。
 
+## test22 真机：三档 A/B 钉死垫片必需的是哪一半
+
+test21 留下的两句——「把改写收窄成只动 transform」和「一轮 A/B 关掉垫片」——这轮一起做掉了，
+而且**没有出两个包**：垫片自己读 `debug.aurora.vksurf` 选档（`off` / `xform` / `full`，进程里
+只读一次），所以三档跑的是同一个 APK、同一个实例、同一个 JIT 档，唯一的变量就是「垫片改不改数据」。
+对照包 `111676b2…1fb4`（20,081,668 B）与 0.7.5.7 出厂那份的差别只有这颗垫片：`.text` 尺寸相同、
+导出符号哈希相同（`56c0cc333e2924c0`）、指令流指纹相同（`8fd4d80740ffd67562cc6ae7`），
+多出来的 8 KiB 全在 `.rodata`（`include_str!` 进去的 RELEASE_NOTES）。
+
+| 档位 | 改了什么 | 设备侧回执（logcat 原文） | 画面 |
+| --- | --- | --- | --- |
+| `off` | 照样 dlopen、照样转发，一个字段不动 | `KHR 原始：currentExtent=2608x1200 min=1x1 max=4096x4096 supportedTransforms=0x1ff currentTransform=0x2` → `KHR 档位=off，原样交回（一个字段没动）` | **歪的**：主菜单整层转了 90°，字竖着写，按钮成三根竖条 |
+| `xform` | 只把 `currentTransform` 钉成 `IDENTITY`、`supportedTransforms` 收到 0x1 | `KHR 已改写（xform）：currentExtent=2608x1200 min=1x1 max=4096x4096 supportedTransforms=0x1 currentTransform=0x1` | **正的** |
+| `full` | 再加 extent 三对宽高交换（0.7.5.7 出厂那份） | `KHR 已改写（full）：currentExtent=1200x2608 min=1x1 max=4096x4096 supportedTransforms=0x1 currentTransform=0x1` | 与 `xform` 同级 |
+
+判据不看日志措辞，只看设备侧的硬事实：
+
+- **合成器那一层**。`off` 档 `dumpsys SurfaceFlinger --layers` 里游戏层带着
+  `toDisplayTransform={ scale x=2.1733 y=0.4601 }`——2608/1200 与 1200/2608，正是 test20
+  那个各向异性拉伸的比值；`xform` 与 `full` 两档这一行不再出现。
+- **截图**。`xform` / `full` 都是读得懂的横屏主菜单（`MINECRAFT` / `JAVA EDITION` /
+  `Happy New Year!` 横排，左下角 `Minecraft 26.4.1`，右下 `© Mojang AB`，按钮
+  单人游戏 / 多人游戏 / Minecraft Realms / 选项… / 退出游戏）；`off` 是同一份内容转 90° 再压扁。
+- **动画还在跑**，所以差别不是「有没有在画」而是「画得正不正」：每档三帧连拍的内容区差异
+  `off 43.168% / 42.064%`、`xform 50.282% / 49.938%`、`full 50.204% / 49.938%`。
+- `xform` 与 `full` 的首帧内容区均值 RGB 差在 0.1 以内（`[69.0,65.7,74.8]` vs
+  `[68.9,65.6,74.8]`），差异百分比差 0.078 个百分点——extent 那三对宽高交换在这台机上
+  没有任何可观测后果，和 test21 猜的「那句是空转」一致。
+
+**落进代码的结论**：垫片必需，必需的是 transform 那半；extent 交换不必要，所以
+`scripts/vk-surface-pack.sh` 的默认档是 `MODE_XFORM`，`full` 只作为回归对照留着。
+一轮结束属性按开局值回读还原（`debug.aurora.inproc=` … `debug.aurora.resizepush=1`）。
+
+**这一轮没算干净的三笔，别当成已验**：
+
+1. `t22-round.sh` 里 `geom()` 的 `grep -A3` 窗口只截到 `toDisplayTransform`，没截到
+   `geomBufferSize` / `geomContentCrop` / `geomBufferTransform`，所以「缓冲形状」这一项三档
+   都没有数据——要按缓冲尺寸下结论得先把那个窗口放宽。
+2. test21 那条「`vkCreateSwapchainKHR` 要不要一起包」这轮仍然没碰，垫片还是只包
+   `vkGetPhysicalDeviceSurfaceCapabilities{,2}KHR`。
+3. 三档都出现 `signal 11 … comm=SDLThread si_addr=0xc si_code=1(SEGV_MAPERR)`（logcat 里
+   `aurora-crash` 行数 498 / 469 / 508），数量与档位无关，所以它是既有的另一条线
+   （test14 之后的资源重载那一发），不是垫片引入的；画面能出来就说明它被接住了。
+
 ## 原生层组件包与十库预检
 
 MC 26.4.1 的 `NativeLibrariesBootstrap.loadLibraries()` 里七个 `loadXxx()` 只有
@@ -3279,6 +3323,46 @@ Server: Integrated @ 6.6/50.0 ms
 `qdgralloc` / `BufferQueueProducer`）。F3 同屏读数因此变成 **79 fps / `Server: Integrated @ 5.1/50.0 ms`**
 （`shots-quiet/q-f3.png`），比上一版同样条件下的 64 fps / 6.6 ms 再高一档——**少往渲染线程塞
 `__android_log_print` 这件事本身就是性能**。
+
+## 加载器实例（Fabric / Forge / NeoForge / OptiFine）在安卓上缺哪几块
+
+安卓这条线以前只带 `arguments.game`，**`arguments.jvm` 整条丢掉**，症状是「Knot 起来了但找不到
+游戏」「BootstrapLauncher 抛 `ResolutionException`」——看着像 classpath 算错了，其实是一个 JVM
+参数都没下发。现在 `AndroidPlan.jvm_args` 把合并后版本 JSON 的 `arguments.jvm` 按 `os.name=linux`
+过一遍规则、填完占位符，交给 `android_jvm_args()` 折成进程内 JVM 吃得下的形状，再由
+`android_boot.rs` 接在 `vm_opts` 最前面（HotSpot 对重复的 `-D`/`-X` 取后者，所以
+`-Duser.dir`、`-XX:ErrorFile`、`launchMechanism=FORK` 和 `debug.aurora.jvmopts` 仍然压得住加载器）。
+
+三条有意的改写，都各自有出处：
+
+- `-cp` / `-classpath` 整对丢掉：classpath 是 `URLClassLoader` 的事，launcher 旗标到了
+  `JNI_CreateJavaVM` 这里只会被 `ignore_unrecognized` 静默吞掉。但 Fabric 的 Knot 会读
+  `java.class.path`——`fabric-loader-0.20.1.jar` 里 771 个 class，只有
+  `net/fabricmc/loader/impl/launch/knot/Knot.class` 的常量池命中这个串——所以补一条
+  `-Djava.class.path=<冒号拼的那份>` 回去。
+- `-Xmx` / `-Xms` 丢掉（连写和分写两种都挡）：手机上堆上限是启动器按这台机器的内存算的，
+  版本 JSON 反过来抬高它换来的只是一次更好看的 OOM。
+- JPMS 那批带值旗标（`-p`、`--module-path`、`--add-modules`、`--add-opens`、`--add-exports`、
+  `--add-reads`、`--limit-modules`、`--upgrade-module-path`、`-javaagent`）一律折成 `=` 一条：
+  桌面端它们是 argv 里的相邻两项，而一条 `JavaVMOption` 只装一个字符串，靠 HotSpot 去翻数组
+  下一条不如自己拼好。**值里带空格的 `-D` 绝对不能按空白切**——Fabric 26.4 清单里就有
+  `-DFabricMcEmu= net.minecraft.client.main.Main ` 这么一条。
+
+四个加载器在这台机上的实测形状，按「能不能装」和「装上了能不能起」分开说：
+
+| 加载器 | 26.4.1 有没有 | 安装要不要 Java | 版本 JSON 的 JVM 参数 | 安卓现状 |
+| --- | --- | --- | --- | --- |
+| Fabric（loader 0.20.1） | **有**，`meta.fabricmc.net/v2/versions/loader/26.4.1/0.20.1/profile/json` 回 200，`inheritsFrom=26.4.1`，mainClass `…knot.KnotClient` | **不要**：`install_fabric_profile` 直接落清单 + 7 个纯 Java 库，0 个 natives | 3 条，无 JPMS | 计划阶段已经带上；真机未验 |
+| Forge | 本机只有 ≤1.20.1 那代（1.12.2 / 1.16.5 / 1.20.1 实测） | **要**：官方安装器要跑 processors，APK 里 exec 不了 java | 1.16.5 是 13 条（`-cp ${classpath}` + `--add-exports`） | 装不上；且那代是 GLFW 那一代，先被 glfw 闸门拦住 |
+| NeoForge | 同上（`maven.neoforged.net` 这台机现在连不上，HTTP 000） | 要 | 本机 `1.20.1-NeoForge_47.1.106.json` 实测 29 条：`-p` 后面七个 jar、`--add-modules ALL-MODULE-PATH`、两条 `--add-opens`、两条 `--add-exports`、`-DlegacyClassPath`、`-DignoreList`、`-DlibraryDirectory` | 同上 |
+| OptiFine | **最新只到 26.3**（BMCLAPI `optifine/versionList` 511 条里 26.x 只有 26.1.2 / 26.2 / 26.3） | 要：`AuroraOptiFineDriver` 反射调 `optifine.Installer.doInstall` | — | 装不上，而且 26.3 及以前同样卡在 glfw 闸门 |
+
+所以顺序是：**Fabric 是唯一一个「现在就有版本可装、装完就差真机一验」的加载器**，
+Forge / NeoForge / OptiFine 差两道——一道是安装器要 exec Java（要么把 processors 用 Rust 重写，
+要么让用户把桌面端装好的 `versions` + `libraries` 同步过来），另一道是 26.3 及以前需要
+bionic 版 `libglfw.so` 和一个能发桌面 GL 入口点的档位（见上面那节闸门）。
+`-javaagent` 那条路（Fabric 某些版本、authlib-injector 一类）在 `JNI_CreateJavaVM` 下挂不挂得上
+还没验过，所以计划里遇到它就明说，不假装能跑。
 
 ## 结论
 

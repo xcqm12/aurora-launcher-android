@@ -254,6 +254,19 @@ fn boot_android(
     // 注意 `ensure_jvm` 只建一次：若这一轮之前自检已经把 JVM 起起来了，这条 `-D` 就进不去，
     // 日志还是会往 `/logs` 去——那是自检路径的既有代价，不影响启动本身。
     let mut vm_opts: Vec<String> = Vec::new();
+    // 加载器（Fabric Knot / Forge 系）在版本 JSON `arguments.jvm` 里要的参数排在最前。
+    // `default_opts` 是把 `extra_opts` 接在自己那串之后的，而 HotSpot 对重复的 `-D`/`-X`
+    // 取后者，所以放前面 = 下面那几条自己的注入仍然压得住加载器。
+    // 打这一行是为了留回执：`ignore_unrecognized = 1` 会把认不下的参数静默吞掉，
+    // 只有先证明它们进了 `JavaVMOption`，崩溃才排得掉「根本没传进去」这一种解释。
+    if !plan.jvm_args.is_empty() {
+        println!(
+            "[aurora-boot] 加载器 JVM 参数 {} 条：{}",
+            plan.jvm_args.len(),
+            plan.jvm_args.join(" | ")
+        );
+        vm_opts.extend(plan.jvm_args.iter().cloned());
+    }
     let game_dir = plan
         .game_args
         .iter()

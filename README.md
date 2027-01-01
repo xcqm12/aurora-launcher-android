@@ -70,7 +70,7 @@ cargo check --offline --target aarch64-linux-android --lib
 cargo check --offline --target armv7-linux-androideabi --lib   # Windows 的 cargo check 默认根本不编译 cfg(target_os = "android")，32 位那遍才是门
 ```
 
-桌面端整仓 `cargo test --offline --lib` 是 **264 个用例，259 passed / 5 ignored**（2027-01-01 实跑，含这一轮新加的 5 个 GLFW 闸门用例）。把语义放在 Rust、几何与绘制放在 Kotlin，正是为了让这套映射逻辑能被 `cargo test` 覆盖到——事件结构 128 字节、各字段偏移、可打印键码规则、`SDL_BUTTON_MASK(X) = 1u << (X - 1)` 这些断言都在桌面测试里钉着。这一轮它确实抓到过一个真错：HID 使用表里字母是**按字母序**排的（A=4…Z=29），所以 Q=20、R=21、T=23，而按键盘物理位置猜出来的 16/17/19 会静默把「聊天」键发到别的键上——编译过、不报错、真机上就是不对。
+桌面端整仓 `cargo test --offline --lib` 是 **269 个用例，264 passed / 5 ignored**（2027-01-01 实跑，含 GLFW 闸门与加载器 JVM 参数这两批各 5 个用例）。把语义放在 Rust、几何与绘制放在 Kotlin，正是为了让这套映射逻辑能被 `cargo test` 覆盖到——事件结构 128 字节、各字段偏移、可打印键码规则、`SDL_BUTTON_MASK(X) = 1u << (X - 1)` 这些断言都在桌面测试里钉着。这一轮它确实抓到过一个真错：HID 使用表里字母是**按字母序**排的（A=4…Z=29），所以 Q=20、R=21、T=23，而按键盘物理位置猜出来的 16/17/19 会静默把「聊天」键发到别的键上——编译过、不报错、真机上就是不对。
 
 真机这一侧只看两样东西：**日志原文**和**截图**。帧率一律以 F3 截图为准（`dumpsys gfxinfo` 量的是应用 UI 层，`T: 120 (mailbox) @120Hz` 是同步模式与刷新率，两个都不是帧率）。
 
@@ -250,8 +250,9 @@ cd src-tauri\gen\android
 - 一个进程只能有一个 JVM：换 Java 大版本（26.4.1 要 25、老版本要 21）要把启动器从最近任务里划掉重开。手机灭屏后系统随时回收后台进程，进程内 JVM 被判死同样只能划掉重开。
 - 重打包的安卓 JRE 里**没有 `cacerts`**（Termux 把信任库放在 `ca-certificates` 包里），HTTPS 会在握手前抛 `trustAnchors` 异常，修法与 JNA aar 同一路子。
 - 横屏是「钉死」而不是「跟随」：手机倒过来拿时画面不会跟过去——这与 swapchain 真的能重建之前能做到的上限一致。
-- Vulkan Surface 垫片里除了 transform 那部分之外还有 extent 重写，**这一半还没做过 A/B 证明它是否必需**。出厂默认已收窄成「只钉 transform」（`MODE_XFORM`），三档都由设备属性 `debug.aurora.vksurf` 现场切（`off` / `xform` / `full`，只读一次），对照包 `Aurora-Launcher-0.7.5.7-t22-arm64-release.apk` 已过三道装机闸门，缺的只是把 64 位测试机接回来跑那一轮。
+- Vulkan Surface 垫片里除了 transform 那部分之外还有 extent 重写，**已经用一轮三档 A/B 钉死必需的是哪一半**：同一个包（对照包 `111676b2…1fb4`，`.text` 与导出符号与出厂那份逐字节相同）用设备属性 `debug.aurora.vksurf` 现场切 `off` / `xform` / `full`。`off` 一个字段都不动 → 画面整层转 90° 再压扁，游戏层带着 `toDisplayTransform={ scale x=2.1733 y=0.4601 }`；`xform` 只钉 transform → 主菜单正了且这一行不再出现；`full` 再加 extent 交换 → 与 `xform` 首帧 RGB 均值差 0.1 以内。所以**必需的是 transform 那半，extent 交换不必要**，出厂默认就是 `MODE_XFORM`。没算干净的两笔也写在主文档里：`geom()` 的 grep 窗口太窄没截到 `geomBufferSize`，`vkCreateSwapchainKHR` 仍然没包。
 - **26.3 及以前那一代进不去，缺的是两样不是一样**：那版 JSON 用 `org.lwjgl:lwjgl-glfw`，Java 侧一定要 dlopen 到一颗 bionic 的 `libglfw.so`（本仓库至今没有——全树 `libglfw*` 实测零命中；MC 1.19.2 的字节码引用了 48 个 `glfw*` 入口点，LWJGL 3.3.1 的 `GLFW` 类还要一次性填 37 个函数指针字段），而它建上下文要的是**桌面 GL** 入口点——这颗 GPU 在 EGL 上请求桌面 GL 3.3 core 直接回 `EGL_BAD_ATTRIBUTE`，只有 glvnd+Mesa（zink / turnip / llvmpipe）或 gl4es 这类翻译层顶得住，ANGLE 与系统 GLES 都不行。卡的**不是** Java：索引里 `21.0.13.1` 双 ABI 早就在，`installed_java_home` 按 `major >= required` 挑最小那份。现在启动链会先探再报：探到 glfw 就下发 `org.lwjgl.glfw.libname`（值是真正 dlopen 成功那一个，不是候选表里第一个），缺哪样就把「查过哪几个位置 / 这一档只发 GLES」原样写进拒绝理由，不再让游戏抛一份看不懂的 `UnsatisfiedLinkError`。
+- **加载器实例（Fabric / Forge / NeoForge / OptiFine）在安卓上各差不同的东西，别混着说**。这轮补的是共同的那一块：`AndroidPlan.jvm_args` 把版本 JSON `arguments.jvm` 折成进程内 JVM 的 `JavaVMOption`（`-cp` 换成 `URLClassLoader` + `-Djava.class.path`——`fabric-loader-0.20.1.jar` 的 `Knot.class` 常量池里确实读这个属性；`-Xmx`/`-Xms` 挡掉不让版本 JSON 抬高堆上限；`-p`/`--add-opens` 这类带值旗标折成 `=` 一条；值里带空格的 `-DFabricMcEmu= net.minecraft...` 整串留着）。按实测：**Fabric 是唯一现在就有版本可装的**——`meta.fabricmc.net` 对 26.4.1 回 200，loader 0.20.1 stable，7 个纯 Java 库 0 个 natives，3 条 JVM 参数无 JPMS，而 `install_fabric_profile` 本来就不需要 Java；**Forge / NeoForge 差两道**（官方安装器要 exec Java 跑 processors，APK 里做不到；且本机那两份 JSON 是 1.16.5 / 1.20.1，属 GLFW 那一代）；**OptiFine 最新只到 26.3**（BMCLAPI `optifine/versionList` 511 条实测），同样卡在 glfw 闸门。`-javaagent` 在 `JNI_CreateJavaVM` 下挂不挂得上还没验过，遇到就在计划里明说。
 - 键帽右上角那颗角标的**显示效果**在真机游戏里还没单独复核过（自动切指针那条已经复核，见上面）——按本仓库的口径，没上屏验证过的东西一律写成「已实现」，不写成「已可用」。
 - 要真玩整合包，当前推荐路线仍是「`.mrpack` → 手机上的 FCL / Zalith / Amethyst」，启动器负责导出与交接。
 
