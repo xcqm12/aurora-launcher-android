@@ -192,15 +192,23 @@ static void *true_sym(const char *name) {
 /* 把「预旋转空间」的竖屏形状改成「窗口逻辑空间」的横屏形状。返回 1 表示改过。 */
 static int flatten(SurfaceCaps *caps, const char *via) {
     const uint32_t t = caps->currentTransform;
-    LOGI("%s 原始：currentExtent=%ux%u min=%ux%u max=%ux%u supportedTransforms=0x%x currentTransform=0x%x",
-         via, caps->currentExtent.width, caps->currentExtent.height,
-         caps->minImageExtent.width, caps->minImageExtent.height,
-         caps->maxImageExtent.width, caps->maxImageExtent.height,
-         caps->supportedTransforms, caps->currentTransform);
+    /* MC 每帧要查好几次 surface capabilities：真机 64fps 时这两行合计约 128 行/秒，
+     * 占整份 logcat 的 18%（23,783/129,881），而且格式化字符串与 __android_log_print 都跑在
+     * 渲染线程上。数值只在头几次有意义（看驱动给的几何），之后照改照返回、不再打印。 */
+    static int budget = 6;
+    const int talk = budget > 0;
+    if (talk) { budget--; }
+    if (talk) {
+        LOGI("%s 原始：currentExtent=%ux%u min=%ux%u max=%ux%u supportedTransforms=0x%x currentTransform=0x%x",
+             via, caps->currentExtent.width, caps->currentExtent.height,
+             caps->minImageExtent.width, caps->minImageExtent.height,
+             caps->maxImageExtent.width, caps->maxImageExtent.height,
+             caps->supportedTransforms, caps->currentTransform);
+    }
     if (t != XFORM_ROTATE_90 && t != XFORM_ROTATE_270) {
         /* IDENTITY / 纯 180 / 驱动报了别的值：都不动。180 在这台机器上到不了
          * （方向已被 SdlMinecraftActivity 钉成单一 landscape），真要出现就照原样交回去。 */
-        LOGI("%s 不需要改写（currentTransform 不是 90°/270°）", via);
+        if (talk) { LOGI("%s 不需要改写（currentTransform 不是 90°/270°）", via); }
         return 0;
     }
     const uint32_t w0 = caps->currentExtent.width, h0 = caps->currentExtent.height;
@@ -214,11 +222,13 @@ static int flatten(SurfaceCaps *caps, const char *via) {
     caps->maxImageExtent.height = w;
     caps->currentTransform = XFORM_IDENTITY;
     caps->supportedTransforms = XFORM_IDENTITY;
-    LOGI("%s 已改写：currentExtent=%ux%u min=%ux%u max=%ux%u supportedTransforms=0x%x currentTransform=0x%x",
-         via, caps->currentExtent.width, caps->currentExtent.height,
-         caps->minImageExtent.width, caps->minImageExtent.height,
-         caps->maxImageExtent.width, caps->maxImageExtent.height,
-         caps->supportedTransforms, caps->currentTransform);
+    if (talk) {
+        LOGI("%s 已改写：currentExtent=%ux%u min=%ux%u max=%ux%u supportedTransforms=0x%x currentTransform=0x%x",
+             via, caps->currentExtent.width, caps->currentExtent.height,
+             caps->minImageExtent.width, caps->minImageExtent.height,
+             caps->maxImageExtent.width, caps->maxImageExtent.height,
+             caps->supportedTransforms, caps->currentTransform);
+    }
     return 1;
 }
 
