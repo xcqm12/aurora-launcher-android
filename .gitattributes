@@ -9,3 +9,4 @@
 *.jar binary
 *.png binary
 *.keystore binary
+*.zip binary
