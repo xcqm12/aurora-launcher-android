@@ -372,8 +372,14 @@ pub fn evaluate(roots: &[PathBuf], abi: &str) -> Vec<Resolution> {
 
 /// 选一档：`auto` 就是「表里第一个可用且能顶住这个窗口后端的」。
 ///
-/// 26.4+ 没有任何一档 `sdl_ready`，所以这里会返回 None，由调用方把原因原样贴给用户——
-/// 这正是当前进不去游戏的真实边界，不该被一个默认值糊过去。
+/// 26.4+ 没有任何一档 `sdl_ready`，所以这一档在 SDL 上必返回 `None`。这不是拦路环，别把它读成
+/// 「进不去游戏」：test24 真机就是一个档位都没下发，游戏自己走
+/// `Using graphics backend Vulkan … Adreno (TM) 840` + `Created window using SDL video driver: android`
+/// 出到主菜单。原因在模块头那条天花板里——SDL 窗口层由 APK 自带的 `libSDL3.so` 顶，而这六档
+/// 是 Termux 形状的 Mesa / ANGLE 前缀，它们能给的只有**桌面 GL 入口点**，26.4+ 只在游戏退回
+/// OpenGL 后端时才需要。也正因如此，SDL 这一代**不能**退而求其次去挑一档：下发
+/// `org.lwjgl.egl.libname` + `EGL_PLATFORM=surfaceless` 会盖到 SDL 自己管的 EGL 上，
+/// 把已经能出帧的那条路弄坏。
 pub fn pick<'a>(list: &'a [Resolution], backend: WindowBackend, forced: &str) -> Option<&'a Resolution> {
     let needs_sdl = backend == WindowBackend::Sdl;
     if !forced.is_empty() && forced != "auto" {
@@ -412,15 +418,33 @@ pub fn summary(chosen: Option<&Resolution>, list: &[Resolution], backend: Window
             props = res.props.len(),
             env = res.env.len()
         ),
-        None => {
-            let detail = list
-                .iter()
-                .map(|item| format!("{}缺{}项", item.id, item.missing.len()))
-                .collect::<Vec<_>>()
-                .join("、");
-            format!("没有能顶住 {} 窗口层的渲染档位；探了 {} 档：{}", backend.label(), list.len(), detail)
-        }
+        None if backend == WindowBackend::Sdl => format!(
+            "SDL 这一代不用挑渲染档位：窗口层是 APK 自带的 libSDL3.so，桌面 GL 只在游戏退回 OpenGL 后端时才要（表里 {n} 档，一个都没下发：{detail}）",
+            n = list.len(),
+            detail = tier_detail(list),
+        ),
+        None => format!(
+            "没有能顶住 {} 窗口层的渲染档位；探了 {} 档：{}",
+            backend.label(),
+            list.len(),
+            tier_detail(list)
+        ),
     }
+}
+
+/// 每档的缺口。写成「文件齐」而不是「缺 0 项」：上一版那句「没有能顶住 SDL 窗口层的渲染档位；
+/// 探了 6 档：system-gles缺0项」自己打自己——文件齐的那一档不是缺东西，是这一代压根不看它。
+fn tier_detail(list: &[Resolution]) -> String {
+    list.iter()
+        .map(|item| {
+            if item.missing.is_empty() {
+                format!("{}文件齐", item.id)
+            } else {
+                format!("{}缺{}项", item.id, item.missing.len())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("、")
 }
 
 /// 系统库目录，给 `java.library.path` 当追加项（`LD_LIBRARY_PATH` 在运行期改了也没用，
@@ -787,18 +811,27 @@ mod tests {
     }
 
     #[test]
-    fn summary_names_what_is_missing_for_the_sdl_layer() {
-        // 空目录：什么 preset 都不成立，SDL 那档要给出「探了几档、各缺几项」而不是空话。
+    fn summary_says_the_sdl_generation_needs_no_tier() {
+        // 空目录：什么 preset 都不成立。SDL 那一代这时**不能**报「没有能顶住窗口层的档位」——
+        // test24 真机就是一个档位都没下发却出了帧，窗口层是 APK 自带的 libSDL3.so。
         let roots = vec![PathBuf::from("/nonexistent-prefix-dir-9z")];
         let list = evaluate(&roots, "aarch64");
         let line = summary(None, &list, WindowBackend::Sdl);
         assert!(line.contains("SDL"), "实际 {line}");
+        assert!(line.contains("libSDL3.so"), "实际 {line}");
         assert!(line.contains(&format!("{} 档", PROFILES.len())), "实际 {line}");
+        assert!(!line.contains("没有能顶住"), "SDL 那行读起来像失败：{line}");
+        // 「缺 0 项」和「顶不住」挤在一句话里是自己打自己，文件齐的要写成文件齐。
+        assert!(line.contains("system-gles文件齐"), "实际 {line}");
+        assert!(!line.contains("缺0项"), "实际 {line}");
         // GLFW 那侧 system-gles 什么都不缺，永远可用——它的价值是让游戏自己报缺哪个符号。
         let glfw = pick(&list, WindowBackend::Glfw, "auto").expect("system-gles 应该总是可用");
         assert_eq!(glfw.id, "system-gles");
         // 给用户看的那行用中文名，不用内部 id——它会直接出现在实例日志和发布说明里。
         assert!(summary(Some(glfw), &list, WindowBackend::Glfw).contains("系统 GLES"));
+        // GLFW 那一代没档可用是真的进不去（桌面 GL 建不出上下文，test11 的 EGL_BAD_ATTRIBUTE），
+        // 所以那侧保留「没有能顶住」的写法。
+        assert!(summary(None, &[], WindowBackend::Glfw).contains("没有能顶住"));
     }
 
     #[test]
