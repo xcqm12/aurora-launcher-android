@@ -273,6 +273,10 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
     }
     // 窗口还没建（启动器界面、游戏没起）时整份是 0，那不是「界面开着」。
     if (bits and BIT_WIN == 0) return
+    // 窗口没焦点时这个信号不作数：弹通知、下拉状态栏都会让 MC 暂时放开相对模式，
+    // 那不是玩家开了界面。真机实测过一发——`15:21:37.701 FocusPlugin onNotificationPosted`
+    // 之后 1ms 就打出 `界面开（抓鼠标位=0x7）`，摇杆白闪一秒。等焦点回来再判。
+    if (!hasWindowFocus()) return
     val grabbed = bits and (BIT_GRAB or BIT_REL) != 0
     if (!grabUsable) {
       // 校准还没完成：这台设备到底用不用「抓鼠标」表示界面开合，只有亲眼见过一次「抓着」才知道。
