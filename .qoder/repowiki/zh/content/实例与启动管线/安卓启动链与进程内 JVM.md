@@ -338,14 +338,14 @@ GPU 线索优先读 `/sys/class/kgsl/kgsl-3d0/gpu_model` 或 mali 路径；都�
 
 ### 六个档位的含义与取舍
 
-| id | label | gl | egl | needs 要点 | sdl_ready | 使用场景 |
-| --- | --- | --- | --- | --- | --- | --- |
-| zink | Mesa Zink（桌面 GL→Vulkan，走 glvnd 分发） | `libGL.so` | `libEGL.so` | glvnd dispatch、GLX、EGL_mesa、`zink_dri.so`、`50_mesa.json` | false | 有 Mesa/Zink 的设备首选，可随仓库分发 |
-| turnip | Mesa Zink + Turnip（高通 Adreno 的 Vulkan ICD） | `libGL.so` | `libEGL.so` | zink 全套 + `libvulkan.so` + `libvulkan_freedreno.so` + freedreno ICD 清单 | false | 高通 Adreno，仅 64 位验证过 |
-| llvmpipe | Mesa Zink + lavapipe（CPU 兜底） | `libGL.so` | `libEGL.so` | zink 全套 + `libvulkan_lvp.so` + lvp ICD 清单 | false | 无 GPU 加速时只够验证渲染链通不通 |
-| angle | ANGLE（GLES-on-Vulkan，仅覆盖 opengles 绑定） | 空 | `libEGL_angle.so` | `libEGL_angle.so` + `libGLESv2_angle.so` | false | 单用不够，需搭配 GL4ES / MobileGlues 之类的翻译层 |
-| system-gles | 系统 GLES 直通（不装翻译层） | 空 | 空 | 无 | false | 什么都不覆盖，纯粹为了让启动日志把缺哪个符号报清楚 |
-| gl4es | GL4ES（桌面 GL→GLES 翻译层） | `libgl4es_114.so` | `libEGL.so` | `libgl4es_114.so` + `libEGL.so` | false | 自备 .so 到运行层 `lib/` 下即可 |
+| id | label | gl | egl | needs 要点 | sdl_ready | desktop_gl | 使用场景 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| zink | Mesa Zink（桌面 GL→Vulkan，走 glvnd 分发） | `libGL.so` | `libEGL.so` | glvnd dispatch、GLX、EGL_mesa、`zink_dri.so`、`50_mesa.json` | false | true | 有 Mesa/Zink 的设备首选，可随仓库分发 |
+| turnip | Mesa Zink + Turnip（高通 Adreno 的 Vulkan ICD） | `libGL.so` | `libEGL.so` | zink 全套 + `libvulkan.so` + `libvulkan_freedreno.so` + freedreno ICD 清单 | false | true | 高通 Adreno，仅 64 位验证过 |
+| llvmpipe | Mesa Zink + lavapipe（CPU 兜底） | `libGL.so` | `libEGL.so` | zink 全套 + `libvulkan_lvp.so` + lvp ICD 清单 | false | true | 无 GPU 加速时只够验证渲染链通不通 |
+| angle | ANGLE（GLES-on-Vulkan，仅覆盖 opengles 绑定） | 空 | `libEGL_angle.so` | `libEGL_angle.so` + `libGLESv2_angle.so` | false | false | 单用不够，需搭配 GL4ES / MobileGlues 之类的翻译层 |
+| system-gles | 系统 GLES 直通（不装翻译层） | 空 | 空 | 无 | false | false | 什么都不覆盖，纯粹为了让启动日志把缺哪个符号报清楚 |
+| gl4es | GL4ES（桌面 GL→GLES 翻译层） | `libgl4es_114.so` | `libEGL.so` | `libgl4es_114.so` + `libEGL.so` | false | true | 自备 .so 到运行层 `lib/` 下即可 |
 
 注意这几条边界：
 
@@ -353,6 +353,18 @@ GPU 线索优先读 `/sys/class/kgsl/kgsl-3d0/gpu_model` 或 mali 路径；都�
 - Angle 只提供 GLES 层，而 MC 桌面版要的是 `org.lwjgl.opengl`（桌面 GL 入口点），所以这一档单独用不起来。
 - `system-gles` 的 `needs` 为空，因此 `usable` 恒为 true——它的价值是让游戏自己报缺哪个符号。
 - 现在没有任何一档标记 `sdl_ready`，所以 26.4+ 下 `pick(backend=Sdl)` 一定返回 `None`；这是行为上的真实边界。
+- `desktop_gl` 是真机量出来的位：这颗 GPU 的驱动在 EGL 上请求桌面 GL 3.3 core 直接回 `EGL_BAD_ATTRIBUTE`（test11 真机原文），ANGLE 与系统 GLES 都只发 ES，所以只有 glvnd+Mesa（zink / turnip / llvmpipe）和 gl4es 这类翻译层算“给得了桌面 GL”。
+
+### 26.3 及以前的闸门：glfw 与桌面 GL 缺一不可
+
+`WindowBackend::Glfw` 只代表“版本 JSON 没把窗口层换成 SDL”，不代表这一代进得去游戏。真要跑，两样东西缺一不可，`android_boot` 在起 JVM 之前逐个 dlopen 探一遍，缺哪样当场说哪样：
+
+- **窗口层**：Java 侧 `org.lwjgl.glfw.GLFW` 要 dlopen 到 `mapLibraryName("glfw")`。`glfw_candidates` 的搜索顺序是裸 soname（`libglfw.so`、`libglfw.so.3`）在最前，再逐个拼 natives 目录与渲染档位命中的 `lib/`；一律用 `/` 拼接，这些串最终交给设备侧的 linker，不是主机的 `Path`。探到才下发 `org.lwjgl.glfw.libname`，值是**真正 dlopen 成功的那一个**，不是候选表里的第一个——`libname` 吃绝对路径是核对过 LWJGL 的 `Configuration` 分支的。
+- **桌面 GL**：上表那一列 `desktop_gl`。只有 glfw 而档位只发 GLES 时，补上文件也照样建不出上下文，所以这一样单独报，不并进“缺 glfw”。
+
+两样都缺时 `glfw_gate` 回 `Missing`，启动链把原因原样贴回界面（`stage = "窗口层"`）并收工，不再让游戏自己抛一份看不懂的 `UnsatisfiedLinkError` 崩溃报告。LWJGL 2 那一代（1.12 及以前）自带窗口层、压根不提 glfw，`jars_reference_glfw` 把它们排除在这道闸门之外——`from_jars` 的兜底方向是 GLFW，不另认一次就是凭空多堵墙。
+
+这一段是有单测钉住的（`glfw_gate_lists_every_path_it_probed` 等四项，主机上 `cargo test --offline --lib` 直接跑）：拒绝的措辞必须把查过的位置逐个吐出来，因为“文件明明在，只是名字差一点”和“这台机器根本没装”在真机上是两条不同的下一步。
 
 ### 求解链路：prefix → locate → resolve → evaluate → pick
 

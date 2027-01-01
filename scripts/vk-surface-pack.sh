@@ -16,11 +16,21 @@
 # 画完交给合成器整幅旋转再拉伸。test19 竖屏时 `currentTransform` 是 IDENTITY、尺寸与面板
 # 一致，所以看起来是对的 —— 横屏必然歪，跟转屏时机无关。
 #
-# 垫片的做法：让这块安卓的 Surface 在 MC 眼里长得跟桌面窗口一样 —— 驱动报 90°/270° 时，
-# 把 currentExtent/min/maxImageExtent 三对宽高交换、`currentTransform` 改成 IDENTITY、
-# `supportedTransforms` 只留 IDENTITY。MC 于是建出横屏形状的 swapchain，把面板旋转留给
-# SurfaceFlinger，这跟所有原生安卓 Vulkan 游戏的形状一样。原始值一律打 logcat，
-# 所以「驱动到底报了什么」这件事在这一轮里既是假设也是证据。
+# 垫片的做法：让这块安卓的 Surface 在 MC 眼里长得跟桌面窗口一样 —— 驱动报 90°/270° 时把
+# `currentTransform` 改成 IDENTITY、`supportedTransforms` 只留 IDENTITY，MC 于是把面板旋转留给
+# SurfaceFlinger。原始值一律打 logcat，所以「驱动到底报了什么」这件事既是假设也是证据。
+#
+# test22 收窄了默认档：test21 真机那 205 行里，`KHR 原始` 打出来就已经是
+# `currentExtent=2608x1200`（`MainActivity` 是 sensorLandscape，面板从没进过竖屏），
+# 而改写后的 extent 是 1200x2608 —— 也就是说「交换宽高」那一半在这台机上不是无效，是**改错了方向**，
+# 只是 MC 按 SDL 窗口尺寸建 swapchain 才没让它露出来（`geomBufferSize` 仍是 2608x1200）。
+# 所以默认只做 transform 那一半。三档由属性 `debug.aurora.vksurf` 现场切，不用重出包：
+#   off   垫片照装照转发，一个字段不动（回答「这颗到底必需吗」——它是唯一能把「装了垫片」和
+#         「改了数据」分开的对照，test21 没有这条，所以「必需」至今只是推断）
+#   xform 只钉 transform（新默认）
+#   full  0.7.5.7 出厂那份（钉 transform + 交换三对 extent），当回归对照
+# 判定口径写死在下面那份 round 脚本里：`dumpsys SurfaceFlinger --layers` 的
+# `geomBufferSize`/`geomContentCrop`/`geomBufferTransform` + 截图肉眼可读，不看日志措辞。
 #
 # 挂钩的位置只有两个：`vkGetInstanceProcAddr` 与 `vkGetDeviceProcAddr`（LWJGL 的
 # `org.lwjgl.vulkan` 绑定的每条实例级/设备级函数都从这两处取地址），另外把「还没有
@@ -61,6 +71,7 @@ cat > "$SRC/vk_surface_shim.c" <<'CS'
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/system_properties.h>
 #include <android/log.h>
 
 #define TAG "aurora-vksurf"
@@ -189,9 +200,47 @@ static void *true_sym(const char *name) {
     return dlsym(g_vk, name);
 }
 
-/* 把「预旋转空间」的竖屏形状改成「窗口逻辑空间」的横屏形状。返回 1 表示改过。 */
+/* 改写档位。test21 的现场把话说死了：真正顶事的是把 `currentTransform`/`supportedTransforms`
+ * 钉成 IDENTITY，而换 extent 那一半在这台机器上是空转（`KHR 原始` 打出来就已经是
+ * `currentExtent=2608x1200`，改写反而把它变成竖屏 1200x2608，只是 MC 用 SDL 窗口的尺寸建
+ * swapchain 才没出事）。所以默认收窄成只改 transform，另外两档留着当场 A/B：
+ *   off / 0     垫片照样装上、照样转发，但一个字段都不动 —— 用来回答「这颗到底必需吗」
+ *   xform / 1   只钉 transform（默认）
+ *   full / 2    0.7.5.7 出厂那份（钉 transform + 交换三对 extent），当回归对照
+ * 属性只在第一次调用时读一次并缓存：MC 每帧查好几次 surface capabilities（真机 64fps 时
+ * 那两行合计约 128 行/秒），按次走属性等于把开销挂上渲染线程。 */
+#define MODE_OFF 0
+#define MODE_XFORM 1
+#define MODE_FULL 2
+static int g_mode = -1;
+
+static int mode(void) {
+    if (g_mode >= 0) { return g_mode; }
+    char val[PROP_VALUE_MAX];
+    val[0] = '\0';
+    /* 返回写进去的字符数（不含 NUL）；空值 = 属性没设，走默认档。 */
+    __system_property_get("debug.aurora.vksurf", val);
+    int picked = MODE_XFORM;
+    int known = 1;
+    if (!strcmp(val, "0") || !strcmp(val, "off") || !strcmp(val, "no") || !strcmp(val, "none")) {
+        picked = MODE_OFF;
+    } else if (!strcmp(val, "1") || !strcmp(val, "xform") || !strcmp(val, "transform")) {
+        picked = MODE_XFORM;
+    } else if (!strcmp(val, "2") || !strcmp(val, "full") || !strcmp(val, "swap")) {
+        picked = MODE_FULL;
+    } else if (val[0]) {
+        known = 0;
+    }
+    g_mode = picked;
+    LOGI("档位=%s（属性 debug.aurora.vksurf=\"%s\"，只读一次；off=不动数据 / xform=只钉 transform / full=再加 extent 交换）",
+         known ? (picked == MODE_OFF ? "off" : picked == MODE_FULL ? "full" : "xform") : "未认识的值，按 xform",
+         val);
+    return picked;
+}
+
+/* 把驱动报的「预旋转」口径改成桌面那套「内容已经是横屏」口径。返回 1 表示改过。 */
 static int flatten(SurfaceCaps *caps, const char *via) {
-    const uint32_t t = caps->currentTransform;
+    const int m = mode();
     /* MC 每帧要查好几次 surface capabilities：真机 64fps 时这两行合计约 128 行/秒，
      * 占整份 logcat 的 18%（23,783/129,881），而且格式化字符串与 __android_log_print 都跑在
      * 渲染线程上。数值只在头几次有意义（看驱动给的几何），之后照改照返回、不再打印。 */
@@ -205,26 +254,36 @@ static int flatten(SurfaceCaps *caps, const char *via) {
              caps->maxImageExtent.width, caps->maxImageExtent.height,
              caps->supportedTransforms, caps->currentTransform);
     }
+    if (m == MODE_OFF) {
+        if (talk) { LOGI("%s 档位=off，原样交回（一个字段没动）", via); }
+        return 0;
+    }
+    const uint32_t t = caps->currentTransform;
     if (t != XFORM_ROTATE_90 && t != XFORM_ROTATE_270) {
         /* IDENTITY / 纯 180 / 驱动报了别的值：都不动。180 在这台机器上到不了
          * （方向已被 SdlMinecraftActivity 钉成单一 landscape），真要出现就照原样交回去。 */
         if (talk) { LOGI("%s 不需要改写（currentTransform 不是 90°/270°）", via); }
         return 0;
     }
-    const uint32_t w0 = caps->currentExtent.width, h0 = caps->currentExtent.height;
-    caps->currentExtent.width = h0;
-    caps->currentExtent.height = w0;
-    uint32_t w = caps->minImageExtent.width;
-    caps->minImageExtent.width = caps->minImageExtent.height;
-    caps->minImageExtent.height = w;
-    w = caps->maxImageExtent.width;
-    caps->maxImageExtent.width = caps->maxImageExtent.height;
-    caps->maxImageExtent.height = w;
+    if (m == MODE_FULL) {
+        /* 这一半在 test21 那台机上从没被 MC 采纳过，还会把本来已经是横屏的 extent 改成竖屏，
+         * 所以只作为对照档保留，不再是默认。 */
+        const uint32_t w0 = caps->currentExtent.width, h0 = caps->currentExtent.height;
+        caps->currentExtent.width = h0;
+        caps->currentExtent.height = w0;
+        uint32_t w = caps->minImageExtent.width;
+        caps->minImageExtent.width = caps->minImageExtent.height;
+        caps->minImageExtent.height = w;
+        w = caps->maxImageExtent.width;
+        caps->maxImageExtent.width = caps->maxImageExtent.height;
+        caps->maxImageExtent.height = w;
+    }
     caps->currentTransform = XFORM_IDENTITY;
     caps->supportedTransforms = XFORM_IDENTITY;
     if (talk) {
-        LOGI("%s 已改写：currentExtent=%ux%u min=%ux%u max=%ux%u supportedTransforms=0x%x currentTransform=0x%x",
-             via, caps->currentExtent.width, caps->currentExtent.height,
+        LOGI("%s 已改写（%s）：currentExtent=%ux%u min=%ux%u max=%ux%u supportedTransforms=0x%x currentTransform=0x%x",
+             via, m == MODE_FULL ? "full" : "xform",
+             caps->currentExtent.width, caps->currentExtent.height,
              caps->minImageExtent.width, caps->minImageExtent.height,
              caps->maxImageExtent.width, caps->maxImageExtent.height,
              caps->supportedTransforms, caps->currentTransform);
@@ -330,22 +389,29 @@ for abi in arm64-v8a armeabi-v7a; do
         -Wl,-soname,libaurora_vk_surface.so -o "$out" "$SRC/vk_surface_shim.c" -llog
   # 自检 1：导出面必须正好是这 9 颗 vk*（多出来的说明写歪了，缺的要命的是 LWJGL 直接 dlsym 的那几颗）。
   exp=$("$RE" --dyn-syms "$out" | awk '$7!="UND"{print $8}' | sed 's/@.*//' | grep -c '^vk' || true)
-  # 自检 2：未解析符号要么带 bionic 的版本标签（`@LIBC` 那一族，NEEDED 里的 `libc.so`/`libdl.so`
-  # 就提供它们），要么来自 NEEDED 里那些本来就不做符号版本化的库。`liblog.so` 就是后者：
-  # `__android_log_print` 没有标签，但它的出处正在这颗库的 NEEDED 里，一样算有处解析。
-  und=$("$RE" --dyn-syms "$out" | awk '$7=="UND"{print $8}' | grep -v '^$' | grep -v '^__android_log_' | grep -vc '@' || true)
+  # 自检 2：未解析符号只有三类可接受：带 bionic 版本标签的（`@LIBC` 那一族，NEEDED 里的
+  # `libc.so`/`libdl.so` 就提供它们）、`liblog.so` 的 `__android_log_*`、`libc.so` 的
+  # `__system_property_*`。后两组那两个库本来就不做符号版本化，所以没标签也算有处解析。
+  und=$("$RE" --dyn-syms "$out" | awk '$7=="UND"{print $8}' | grep -v '^$' | grep -v '^__android_log_' | grep -v '^__system_property_' | grep -vc '@' || true)
+  # 自检 2b：`debug.aurora.vksurf` 这把开关的真身是这颗属性查询加 .rodata 里那个名字。少了任何
+  # 一样，档位代码就是被丢掉了——那这个包根本没有 A/B 能力，必须当场喊出来，别等装到机上
+  # 才发现三个档跑的是同一份行为（那种「A/B 通过」是假的）。
+  propref=$("$RE" --dyn-syms "$out" | awk '$7=="UND"{print $8}' | grep -c '^__system_property_get' || true)
+  proname=$(grep -ac 'debug\.aurora\.vksurf' "$out" || true)
   need=$("$RE" -d "$out" | awk '/NEEDED/ {print $NF}' | tr -d '[]' | tr '\n' ' ')
   glibc=$("$RE" -d "$out" | grep -cE 'NEEDED.*(libc\.so\.6|ld-linux|libpthread|librt\.so|libm\.so\.6)' || true)
   vkdep=$("$RE" -d "$out" | grep -c 'NEEDED.*libvulkan' || true)
   ok=1
   [ "${exp:-0}" -eq 9 ] || { echo "FAIL $abi 导出 vk* 符号 ${exp:-0} 个（应为 9）"; ok=0; }
   [ "${und:-0}" -eq 0 ] || { echo "FAIL $abi 有 $und 个未解析符号"; ok=0; }
+  [ "${propref:-0}" -ge 1 ] || { echo "FAIL $abi 没引用 __system_property_get，vksurf 档位是死代码"; ok=0; }
+  [ "${proname:-0}" -ge 1 ] || { echo "FAIL $abi .rodata 里没有 debug.aurora.vksurf 这个名字"; ok=0; }
   [ "${glibc:-0}" -eq 0 ] || { echo "FAIL $abi 混进 glibc 依赖"; ok=0; }
   # NEEDED 里出现 libvulkan 就是「编译期链上了系统 Vulkan」——那会让 dlopen 时机由 linker 决定，
   # 也让「真 loader 里到底有没有这颗符号」变得不可控。垫片必须只在运行期碰它。
   [ "${vkdep:-0}" -eq 0 ] || { echo "FAIL $abi 编译期就链了 libvulkan"; ok=0; }
   [ "$ok" = 1 ] || fail=1
-  echo "$([ $ok = 1 ] && echo OK || echo FAIL)  libaurora_vk_surface-$abi：$(stat -c %s "$out") B，导出 vk* ${exp:-0} 颗，NEEDED=[${need:-无}]"
+  echo "$([ $ok = 1 ] && echo OK || echo FAIL)  libaurora_vk_surface-$abi：$(stat -c %s "$out") B，导出 vk* ${exp:-0} 颗，属性查询 ${propref:-0} 处 / 属性名 ${proname:-0} 处，NEEDED=[${need:-无}]"
 done
 
 # 符号逐颗点名：拼错一个名字，LWJGL 报的是「库里没有这个函数」，比链接失败难查得多。

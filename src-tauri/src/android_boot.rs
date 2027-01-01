@@ -141,6 +141,14 @@ fn boot_android(
     // getenv 的，等 Java 侧跑起来再设就晚了。（`LD_LIBRARY_PATH` 更特殊：linker 在进程启动时
     // 就缓存过了，运行期改了没用，所以库的位置只能走 `-D` 属性，见 android_runtime 模块头。）
     let abi = crate::android_runtime::abi_key();
+    // LWJGL 2 那一代（1.12 及以前）自带窗口层、压根不提 glfw，`from_jars` 的保守默认也会把它算成
+    // GLFW，所以闸门另认一次「版本自己有没有说要 glfw」——没说的不拦。
+    let glfw_named = crate::android_renderer::jars_reference_glfw(
+        classpath
+            .iter()
+            .map(|path| path.as_str())
+            .chain(plan.missing_natives.iter().map(|coord| coord.as_str())),
+    );
     let backend = crate::android_renderer::WindowBackend::from_jars(
         classpath
             .iter()
@@ -173,6 +181,34 @@ fn boot_android(
     }
     // ② 的属性清单在这里算好：纯字符串逻辑，主机上就能测；JNI 那侧只逐条 setProperty。
     let mut sys_props: Vec<(String, String)> = Vec::new();
+    // 26.3 及以前那一代（版本 JSON 里是 `org.lwjgl:lwjgl-glfw`）在这里收口：Java 侧的
+    // `org.lwjgl.glfw.GLFW` 建窗口前一定要 dlopen 到一颗 glfw，而建完上下文还要**桌面 GL** 的入口点
+    // ——这颗 GPU 在 EGL 上请求桌面 GL 3.3 core 是直接 `EGL_BAD_ATTRIBUTE` 的（test11 真机原文），
+    // ANGLE 与系统 GLES 都只发 ES。两样缺任一样，原先的现场都是游戏自己那份看不懂的
+    // `UnsatisfiedLinkError` 崩溃报告，所以起 JVM 之前先把「查过哪些位置、还差哪几样」说出去。
+    // 探到 glfw 时下发的是**真正 dlopen 成功的那个名字**，不是候选表里的第一个；属性吃绝对路径
+    // （jar 里的 `org.lwjgl.glfw.libname` 默认值才是裸名 `glfw`）。
+    if !uses_sdl && glfw_named {
+        let mut probed: Vec<(String, bool)> = Vec::new();
+        for cand in crate::android_renderer::glfw_candidates(&plan.natives_dir, &extra_dirs) {
+            let ok = crate::android_runtime::open_lib(std::path::Path::new(&cand)).is_ok();
+            probed.push((cand, ok));
+        }
+        match crate::android_renderer::glfw_gate(&probed, chosen) {
+            crate::android_renderer::GlfwGate::Ready(path) => {
+                sys_props.push(("org.lwjgl.glfw.libname".to_string(), path));
+            }
+            crate::android_renderer::GlfwGate::Missing(reason) => {
+                out.stage = "窗口层".into();
+                out.message = reason;
+                // 探表那行一起带上：「哪一档缺几项文件」决定了用户下一步该装哪个组件包。
+                if let Some(item) = renderer.as_ref() {
+                    out.detail = format!("{} {}", out.detail, item.line);
+                }
+                return out;
+            }
+        }
+    }
     // MC 26.4.1 实际带的 lwjgl-3.4.3-mojang.jar 里 `SharedLibraryLoader` 和
     // `org.lwjgl.librarypath` 都还在，所以搜索目录这条不能省；渲染档位给的是绝对路径的
     // `org.lwjgl.*.libname`，它盖在搜索之上，两条一起下发才对得上「有 preset 用 preset、

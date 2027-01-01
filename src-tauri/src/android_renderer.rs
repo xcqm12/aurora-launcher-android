@@ -71,6 +71,10 @@ pub struct Profile {
     pub props: &'static [(&'static str, &'static str)],
     /// 能不能顶住 MC 26.4+ 的 SDL 窗口层。
     pub sdl_ready: bool,
+    /// 这一档能不能给出**桌面 OpenGL** 入口点（`org.lwjgl.opengl` 那套）。26.3 及以前的 MC
+    /// 建上下文要 GL 3.2 core，只有 glvnd+Mesa（zink / turnip / llvmpipe）或 gl4es 这类翻译层顶得住；
+    /// ANGLE 只发 GLES，系统直通什么都没有。缺这一样时补上 glfw 也进不去游戏，所以单独列一位。
+    pub desktop_gl: bool,
     /// 这一档的来路，写进 UI 与发布说明，避免让人以为是我们自己测出来的结论。
     pub note: &'static str,
 }
@@ -100,6 +104,7 @@ pub const PROFILES: &[Profile] = &[
         ],
         props: &[("glfwstub.initEgl", "false")],
         sdl_ready: false,
+        desktop_gl: true, // zink：glvnd + Mesa，桌面 GL 4.6 compat
         note: "对应上游的 Kopper/Zink 档；glvnd+mesa 都是 MIT，可以随本仓库分发。窗口层仍是 GLFW，\
                26.4+ 需要另给 bionic SDL。",
     },
@@ -125,6 +130,7 @@ pub const PROFILES: &[Profile] = &[
         ],
         props: &[],
         sdl_ready: false,
+        desktop_gl: true, // turnip：zink 之上换高通 ICD，仍是桌面 GL
         note: "Turnip 是 Mesa 的一部分（MIT）。清单文件名里的架构段是 `{abi}` 占位，32 位上展开成 \
                arm；Turnip 在 32 位是否可用仍未验证——上游也只给 64 位。",
     },
@@ -149,6 +155,7 @@ pub const PROFILES: &[Profile] = &[
         ],
         props: &[],
         sdl_ready: false,
+        desktop_gl: true, // llvmpipe：软件 Mesa，给的是桌面 GL
         note: "能出画面不代表能玩：软件光栅在手机上只够验证渲染链通不通。",
     },
     Profile {
@@ -163,6 +170,7 @@ pub const PROFILES: &[Profile] = &[
         env: &[("DISABLE_PITCHING", "false")],
         props: &[("org.lwjgl.opengles.libname", "{prefix}/opt/angle-android/vulkan/libGLESv2_angle.so")],
         sdl_ready: false,
+        desktop_gl: false, // angle：只发 GLES，MC 那代要的是桌面 GL 入口点
         note: "ANGLE 只给 GLES，MC 桌面版要的是 `org.lwjgl.opengl`（桌面 GL 入口点），\
                所以这一档单独用不起来，必须配一个 GL→GLES 翻译层（gl4es / MobileGlues 那一类）。\
                留着是给自带渲染器和诊断用的。",
@@ -176,6 +184,7 @@ pub const PROFILES: &[Profile] = &[
         env: &[],
         props: &[],
         sdl_ready: false,
+        desktop_gl: false, // system-gles：什么都不覆盖，安卓驱动只有 ES
         note: "什么都不覆盖，让 LWJGL 自己按 `java.library.path` 找。这台机器上必然找不到\
                `libGL.so`，它的价值是让启动日志把「到底缺哪个符号」原样报出来。",
     },
@@ -195,6 +204,7 @@ pub const PROFILES: &[Profile] = &[
         ],
         props: &[],
         sdl_ready: false,
+        desktop_gl: true, // gl4es：桌面 GL→GLES 翻译层，就是干这个的
         note: "Termux main 里没有 gl4es 包（已按索引确认），本仓库也不分发别家编译的产物；\
                自己放进运行层目录的 `lib/` 下就能被这一档认到。上游用它能到 MC 1.21.4。",
     },
@@ -213,6 +223,7 @@ pub struct Resolution {
     /// 除 `org.lwjgl.librarypath` 之外要补的 JVM 系统属性（键 -> 值，不含 `-D` 前缀）。
     pub props: Vec<(String, String)>,
     pub sdl_ready: bool,
+    pub desktop_gl: bool,
     pub note: String,
 }
 
@@ -347,6 +358,7 @@ pub fn resolve(profile: &Profile, roots: &[PathBuf], abi: &str) -> Resolution {
         env,
         props,
         sdl_ready: profile.sdl_ready,
+        desktop_gl: profile.desktop_gl,
         note,
     }
 }
@@ -438,6 +450,88 @@ pub fn library_path(store: &str, extra: &[String]) -> String {
     parts.extend(extra.iter().cloned());
     parts.dedup();
     parts.join(":")
+}
+
+/// classpath / 缺库清单里到底有没有 glfw 这回事。
+///
+/// 这一条和 `WindowBackend::from_jars` 不能合成一个判断：老到用 LWJGL 2 的版本（1.12 及以前）
+/// 根本不带 glfw，`from_jars` 按「认不出就当 GLFW」的保守方向也会回 `Glfw`，但那时代码不需要
+/// 窗口层垫片。只有版本自己提了 glfw，才轮得到下面那道闸门去拦它。
+pub fn jars_reference_glfw<'a>(mut names: impl Iterator<Item = &'a str>) -> bool {
+    names.any(|name| name.contains("glfw"))
+}
+
+/// GLFW 那一代要的原生窗口库位置，按「先试谁」排。
+///
+/// 前两个是裸 soname：随 APK 装在 `nativeLibraryDir` 的那颗会被本进程的命名空间直接命中，
+/// 和 `libaurora_vk_surface.so` 走的是同一条规则。后面才是绝对路径，覆盖「文件在 Termux 形状的
+/// `prefix/lib` 里，但 soname 搜索到不了」的机器。`libglfw.so.3` 也列上：LWJGL 只 dlopen
+/// `mapLibraryName("glfw")` 那一个名字，而按 SONAME 安装的包常常只有带版本的那颗，多试一个名字
+/// 能把「文件在、名字差一点」和「真没有」区分开——这两件事在真机上是两句话，不是一句「不支持」。
+///
+/// 一律用 `/` 拼：这些串最终交给的是设备侧的 dlopen，不是主机的 `Path`。
+pub fn glfw_candidates(natives_dir: &str, extra_dirs: &[String]) -> Vec<String> {
+    const NAMES: [&str; 2] = ["libglfw.so", "libglfw.so.3"];
+    let mut out: Vec<String> = NAMES.iter().map(|n| n.to_string()).collect();
+    for dir in std::iter::once(natives_dir).chain(extra_dirs.iter().map(|s| s.as_str())) {
+        if dir.is_empty() {
+            continue;
+        }
+        for name in NAMES {
+            let cand = format!("{dir}/{name}");
+            if !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+    }
+    out
+}
+
+/// 26.3 及以前那一代的准入结论。
+pub enum GlfwGate {
+    /// 下发给 `org.lwjgl.glfw.libname` 的值（候选里第一个真能 dlopen 的）。
+    Ready(String),
+    /// 进不去。串是给 UI 看的原话，点名查过哪些位置、还差哪几样。
+    Missing(String),
+}
+
+/// GLFW 那一代要同时有**窗口层**（libglfw.so）和**桌面 GL 入口点**，缺一不可，所以分开报。
+///
+/// 桌面 GL 这一位是真机量出来的：这颗 GPU 的驱动在 EGL 上请求桌面 GL 3.3 core 直接回
+/// `EGL_BAD_ATTRIBUTE`（test11），ANGLE 与系统 GLES 都只发 ES，补上 glfw 也照样建不出上下文。
+/// 只报「缺 glfw」会让人以为丢一颗文件就通了。
+pub fn glfw_gate(probed: &[(String, bool)], tier: Option<&Resolution>) -> GlfwGate {
+    // 借用来判，别把 String 搬进元组：后面还要用 `glfw.is_none()` 决定报哪条缺口。
+    let glfw: Option<&str> = probed.iter().find(|(_, ok)| *ok).map(|(path, _)| path.as_str());
+    let desktop_gl = tier.map(|res| res.usable && res.desktop_gl).unwrap_or(false);
+    if let (Some(path), true) = (glfw, desktop_gl) {
+        return GlfwGate::Ready(path.to_string());
+    }
+    let mut blockers: Vec<String> = Vec::new();
+    if !desktop_gl {
+        blockers.push(match tier {
+            None => "桌面 GL：没选出可用的渲染档位".to_string(),
+            Some(res) if !res.usable => format!(
+                "桌面 GL：档位 {} 缺 {} 项文件，这一档不可用",
+                res.id,
+                res.missing.len()
+            ),
+            Some(res) => format!("桌面 GL：档位 {} 只发 OpenGL ES，给不了 MC 要的桌面 GL 入口点", res.id),
+        });
+    }
+    if glfw.is_none() {
+        let searched = if probed.is_empty() {
+            "一个位置都没探到（natives 目录是空的？）".to_string()
+        } else {
+            format!("{} 个位置：{}", probed.len(), probed.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>().join("、"))
+        };
+        blockers.push(format!("窗口层：没有能 dlopen 的 libglfw.so，查过 {searched}"));
+    }
+    GlfwGate::Missing(format!(
+        "GLFW 那一代（26.3 及以前）还差 {} 样：{}",
+        blockers.len(),
+        blockers.join("；")
+    ))
 }
 
 #[cfg(test)]
@@ -722,5 +816,114 @@ mod tests {
             WindowBackend::Glfw
         );
         assert_eq!(WindowBackend::Sdl.label(), "SDL");
+    }
+
+    fn tier(id: &str, usable: bool, desktop_gl: bool) -> Resolution {
+        Resolution {
+            id: id.to_string(),
+            label: id.to_string(),
+            usable,
+            found: Vec::new(),
+            missing: Vec::new(),
+            env: Vec::new(),
+            props: Vec::new(),
+            sdl_ready: false,
+            desktop_gl,
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn glfw_candidates_try_the_sonames_before_any_path() {
+        let list = glfw_candidates("/data/local/tmp/natives", &["/prefix/lib".to_string(), "/system/lib64".to_string()]);
+        // 裸 soname 排最前：装在 nativeLibraryDir 的那颗只有走这个名字才和 Java 侧用的是同一份实例。
+        assert_eq!(&list[..2], ["libglfw.so", "libglfw.so.3"]);
+        assert!(list.iter().any(|p| p == "/prefix/lib/libglfw.so"));
+        assert!(list.iter().any(|p| p == "/system/lib64/libglfw.so.3"));
+        let empty = glfw_candidates("", &["".to_string(), "/a".to_string()]);
+        // 空目录要跳过：拼出 "/libglfw.so" 这种「根目录刚好有颗 glfw」的假候选最难查。
+        assert!(
+            !empty.iter().any(|p| p == "/libglfw.so" || p == "/libglfw.so.3"),
+            "空目录拼出的「根目录里刚好有颗 glfw」不该进表：{empty:?}"
+        );
+        assert_eq!(empty.len(), 4, "裸名两颗 + /a 两颗：{empty:?}");
+        // 这些串是设备侧 dlopen 吃的，必须始终是 `/`，不能跟着主机分隔符走。
+        assert!(list.iter().all(|p| !p.contains('\\')));
+    }
+
+    #[test]
+    fn glfw_gate_needs_both_the_window_layer_and_desktop_gl() {
+        let probed = vec![
+            ("libglfw.so".to_string(), false),
+            ("/prefix/lib/libglfw.so".to_string(), true),
+        ];
+        // 两样都有才放行，属性值是真正 dlopen 到的那一个（不是候选里第一个）。
+        match glfw_gate(&probed, Some(&tier("zink", true, true))) {
+            GlfwGate::Ready(path) => assert_eq!(path, "/prefix/lib/libglfw.so"),
+            GlfwGate::Missing(why) => panic!("zink + 探到的 glfw 应该放行，实际：{why}"),
+        }
+        // 有 glfw 但档位只发 GLES：拦，而且要说清楚拦的是桌面 GL，不是 glfw。
+        let why = match glfw_gate(&probed, Some(&tier("angle", true, false))) {
+            GlfwGate::Ready(_) => panic!("ANGLE 只发 GLES，不该放行"),
+            GlfwGate::Missing(why) => why,
+        };
+        assert!(why.contains("只发 OpenGL ES"), "{why}");
+        assert!(
+            !why.contains("没有能 dlopen 的 libglfw.so"),
+            "glfw 已经探到了，不该再报缺它：{why}"
+        );
+        // 两样都缺时要一条不漏地列出来——「还差几样」是真机上决定下一步装什么的信息。
+        let both = match glfw_gate(&[("libglfw.so".to_string(), false)], Some(&tier("system-gles", true, false))) {
+            GlfwGate::Ready(_) => panic!("两颗都没有，不该放行"),
+            GlfwGate::Missing(why) => why,
+        };
+        assert!(both.contains("还差 2 样"), "{both}");
+        assert!(both.contains("libglfw.so"), "{both}");
+        // 没选出档位（x86 机器 / 一档都不完整）也是拦，不是拿 nil 当可用。
+        assert!(matches!(glfw_gate(&probed, None), GlfwGate::Missing(_)));
+        assert!(matches!(glfw_gate(&probed, Some(&tier("zink", false, true))), GlfwGate::Missing(_)));
+    }
+
+    #[test]
+    fn glfw_gate_lists_every_path_it_probed() {
+        // 拒绝的措辞必须把查过的位置原样吐出来：真机上「文件明明在」和「根本没装」是两件事。
+        let probed: Vec<(String, bool)> = glfw_candidates("/n", &["/p/lib".to_string()])
+            .into_iter()
+            .map(|p| (p, false))
+            .collect();
+        let why = match glfw_gate(&probed, Some(&tier("zink", true, true))) {
+            GlfwGate::Ready(_) => panic!("一颗都没开起来不该放行"),
+            GlfwGate::Missing(why) => why,
+        };
+        assert!(why.contains(&format!("{} 个位置", probed.len())), "{why}");
+        for (path, _) in &probed {
+            assert!(why.contains(path.as_str()), "缺了 {path}：{why}");
+        }
+        // 候选表是空的（natives 目录没传进来）也要说人话，别写「查过 ：」这种断句。
+        let none = match glfw_gate(&[], Some(&tier("zink", true, true))) {
+            GlfwGate::Missing(why) => why,
+            GlfwGate::Ready(_) => panic!("没探过任何东西"),
+        };
+        assert!(none.contains("一个位置都没探到"), "{none}");
+    }
+
+    #[test]
+    fn lwjgl2_generation_is_not_held_to_the_glfw_door() {
+        assert!(jars_reference_glfw(["lwjgl-glfw-3.4.3-mojang.jar", "lwjgl-3.4.3.jar"].into_iter()));
+        // LWJGL 2 那一代自带窗口层，没有 glfw 这一说；拿这一代的门槛拦它是凭空加墙。
+        assert!(!jars_reference_glfw(["lwjgl-2.9.4-nightly-20150209.jar", "asm-commons.jar"].into_iter()));
+        assert!(!jars_reference_glfw(std::iter::empty()));
+    }
+
+    #[test]
+    fn only_the_translating_tiers_claim_desktop_gl() {
+        // 桌面 GL 这一位是档位的固有属性，写错就等于把「进不去」报成「进得去」。
+        let gl = |id: &str| PROFILES.iter().find(|p| p.id == id).unwrap().desktop_gl;
+        for id in ["zink", "turnip", "llvmpipe", "gl4es"] {
+            assert!(gl(id), "{id} 该有桌面 GL");
+        }
+        for id in ["angle", "system-gles"] {
+            assert!(!gl(id), "{id} 只发 GLES，不该声称有桌面 GL");
+        }
     }
 }
