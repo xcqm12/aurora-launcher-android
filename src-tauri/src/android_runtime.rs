@@ -816,8 +816,13 @@ impl CStringHolder {
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-fn default_opts(java_home: &str, extra_opts: &[String]) -> Vec<String> {
+pub(crate) fn default_opts(java_home: &str, extra_opts: &[String]) -> Vec<String> {
     let mut out = vec![
+        // 加载器版本 JSON 会下发 `-XX:+UseCompactObjectHeaders`（JDK 25 才有）、
+        // `-XX:StackShadowPages` 这类按 JDK 版本生效的开关。我们手上同时有 21 和 25 两档运行层，
+        // 认不出来的写法一个就足够让 JNI_CreateJavaVM 整个失败、屏幕上什么都不出现。
+        // 这条必须排在最前，HotSpot 是顺序解析的。
+        "-XX:+IgnoreUnrecognizedVMOptions".to_string(),
         format!("-Xmx{}m", heap_mib()),
         "-Xss1m".to_string(),
         format!("-Djava.home={java_home}"),

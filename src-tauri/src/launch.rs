@@ -1945,9 +1945,12 @@ pub(crate) fn android_jvm_args(tokens: &[String], classpath: &str) -> Vec<String
         }
         // 堆大小写成 `-Xmx1G` 这种连写，也写成 `-Xmx` + `1G` 两条，两种都要吃掉：
         // 手机上堆上限是启动器按这台机器的内存算的，版本 JSON 反过来抬高它只会 OOM 得更好看。
+        // 连写那条不能当「带值的开关」处理——`-Xmx1G` 自己已经完整，再吞一发就把紧随其后的
+        // `-XX:+Foo` 或主类名当成一条光秃秃的 JVM 参数塞进 JavaVMOption，
+        // JNI_CreateJavaVM 会直接拒掉整次启动。
         if token.starts_with("-Xmx") || token.starts_with("-Xms") {
             index += 1;
-            if tokens.get(index).is_some_and(|next| !next.starts_with('-')) {
+            if token.len() <= 4 && tokens.get(index).is_some_and(|next| !next.starts_with('-')) {
                 index += 1;
             }
             continue;
@@ -3479,7 +3482,24 @@ mod tests {
     /// `-javaagent` 同样折成一条；旗标落在末尾、后面没有值时要把旗标本体留着，
     /// 不能因为「找值没找到」就把它吞掉——那样连报错都看不出少了哪一项。
     #[test]
-    fn android_jvm_args_keeps_a_dangling_flag_instead_of_swallowing_it() {
+    #[test]
+    fn android_jvm_args_drops_both_heap_forms() {
+        // `-Xmx1G` 自己已经完整，再按「带值的开关」吞一发就会把后面的 `-XX:+Foo` 当成
+        // 一条裸 JVM 参数递进去；JNI_CreateJavaVM 认不出来就是整个进程起不来（手机上是黑屏）。
+        let out = android_jvm_args(
+            &[
+                "-Xmx1G".to_string(),
+                "-XX:+Foo".to_string(),
+                "-Xms".to_string(),
+                "512m".to_string(),
+                "-Dx=y".to_string(),
+            ],
+            "",
+        );
+        assert_eq!(out, ["-XX:+Foo", "-Dx=y"]);
+    }
+
+    #[test]    fn android_jvm_args_keeps_a_dangling_flag_instead_of_swallowing_it() {
         let out = android_jvm_args(
             &[
                 "-javaagent".to_string(),

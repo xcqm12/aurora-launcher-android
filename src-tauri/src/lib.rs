@@ -5657,18 +5657,56 @@ fn xml_versions(text: &str) -> Vec<String> {
     versions
 }
 
-fn neoforge_prefix(game_version: &str) -> Option<&'static str> {
-    match game_version {
-        "1.20.2" => Some("20.2."),
-        "1.20.4" => Some("20.4."),
-        "1.20.6" => Some("20.6."),
-        "1.21" => Some("21.0."),
-        "1.21.1" => Some("21.1."),
-        "1.21.2" => Some("21.2."),
-        "1.21.3" => Some("21.3."),
-        "1.21.4" => Some("21.4."),
-        "1.21.5" => Some("21.5."),
-        _ => None,
+/// NeoForge 的号头跟着 Minecraft 走：1.20.2 起是「去掉开头 `1.` 的 major.minor」
+/// （MC 1.21 → `21.0.x`，MC 1.21.4 → `21.4.x`），26.x 的新写法干脆把整串 MC 版本当号头
+/// （MC 26.4.1 → `26.4.1.0-beta`…，实测 maven-metadata.xml 里 26.4.0/26.4.1 是两批）。
+/// 认不出来就是「这个 MC 没有 NeoForge」——返回 `None` 让调用侧清空列表，而不是不筛选，
+/// 那会把全量 1926 条的尾巴（`21.1.269`）当成 MC 26.4.1 的候选。
+fn neoforge_prefix(game_version: &str) -> Option<String> {
+    let parts: Vec<&str> = game_version.trim().split('.').collect();
+    if parts.len() < 2 || parts.iter().any(|part| part.is_empty() || !part.chars().all(|c| c.is_ascii_digit())) {
+        return None;
+    }
+    if parts[0] == "1" {
+        let major = parts[1].parse::<u32>().ok()?;
+        let minor = parts.get(2).and_then(|value| value.parse().ok()).unwrap_or(0);
+        // NeoForge 从 MC 1.20.2 才开始有；1.20/1.20.1 号头能算出 20.0./20.1. 但仓库里没有。
+        if major < 20 || (major == 20 && minor < 2) {
+            return None;
+        }
+        Some(format!("{major}.{minor}."))
+    } else {
+        // 新写法少一段就会串台（`26.4.` 同时套住 26.4.0 与 26.4.1 两批构建）。
+        if parts.len() < 3 {
+            return None;
+        }
+        Some(format!("{}.", game_version.trim()))
+    }
+}
+
+#[cfg(test)]
+mod neoforge_prefix_tests {
+    use super::neoforge_prefix;
+
+    #[test]
+    fn number_head_follows_the_minecraft_scheme() {
+        // 老写法：去掉开头的 1.，MC 1.21 这种没写小版本的按 21.0. 起号。
+        assert_eq!(neoforge_prefix("1.20.2").as_deref(), Some("20.2."));
+        assert_eq!(neoforge_prefix("1.20.4").as_deref(), Some("20.4."));
+        assert_eq!(neoforge_prefix("1.21").as_deref(), Some("21.0."));
+        assert_eq!(neoforge_prefix("1.21.1").as_deref(), Some("21.1."));
+        assert_eq!(neoforge_prefix("1.21.11").as_deref(), Some("21.11."));
+        // 新写法：整串 MC 版本就是号头（真机上 26.4.0 与 26.4.1 是两批构建）。
+        assert_eq!(neoforge_prefix("26.4.1").as_deref(), Some("26.4.1."));
+        assert_eq!(neoforge_prefix("26.3.0").as_deref(), Some("26.3.0."));
+        // NeoForge 从 1.20.2 才有；认不出的写法一律当「这个 MC 没有」，
+        // 不筛选等于把 maven-metadata 的尾巴当成候选列表。
+        assert_eq!(neoforge_prefix("1.20"), None);
+        assert_eq!(neoforge_prefix("1.20.1"), None);
+        assert_eq!(neoforge_prefix("1.12.2"), None);
+        assert_eq!(neoforge_prefix("26.4"), None);
+        assert_eq!(neoforge_prefix("26.1-snapshot-1"), None);
+        assert_eq!(neoforge_prefix(""), None);
     }
 }
 
@@ -5823,8 +5861,9 @@ async fn loader_versions(
             .map_err(|e| format!("NeoForge 版本请求失败：{e}"))?;
             let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
             versions = xml_versions(&text);
-            if let Some(prefix) = neoforge_prefix(&game_version) {
-                versions.retain(|version| version.starts_with(prefix));
+            match neoforge_prefix(&game_version) {
+                Some(prefix) => versions.retain(|version| version.starts_with(&prefix)),
+                None => versions.clear(),
             }
             versions.reverse();
             versions.truncate(40);

@@ -6,7 +6,7 @@ use serde_json::Value;
 use tauri::{Emitter, Manager};
 use sha1::{Digest as Sha1Digest, Sha1};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
     process::{Output, Stdio},
@@ -788,6 +788,536 @@ async fn install_vanilla(
     })
 }
 
+/// 手机里没有可执行的 `java`，官方安装器只能靠子进程跑，所以 forge / neoforge / cleanroom
+/// 以前在手机上永远装不上（`let java = java?` 直接断在这儿）。这条路把安装器 jar 里那份
+/// `install_profile.json` 自己读一遍，按官方安装器同样的规则把 processor 的 main 搬进
+/// 进程内 JVM 执行——那些工具生成的东西（`*-client.jar`、重命名后的 MC jar）在镜像上
+/// 下载不到，跳过它们就等于装不上。
+///
+/// 刻意**不**调安装器自己的 `SimpleInstaller.main`：它在收尾时 `System.exit`
+/// （1.20.1 那颗 jar 反编译里有两处），进程内 JVM 一 exit 整个启动器就跟着没了。
+/// 也刻意不让 Java 侧发一个网络请求：重打包 JRE 里没有 `cacerts`，Java 的 HTTPS 只会报
+/// `unable to find valid certification path`，所以每一颗库都由我们经镜像候选先落盘。
+struct InProcInstall<'a> {
+    app: &'a tauri::AppHandle,
+    client: &'a reqwest::Client,
+    instance_id: &'a str,
+    loader: &'a str,
+    version: &'a str,
+    requested_empty: bool,
+    game_dir: &'a Path,
+    minecraft: &'a str,
+    installer: &'a Path,
+    source: &'a str,
+}
+
+async fn install_with_inproc_java(ctx: InProcInstall<'_>) -> Result<LoaderInstallResult, String> {
+    let raw = installer_entry(ctx.installer, "install_profile.json")
+        .ok_or_else(|| "安装器里没有 install_profile.json，认不出它的结构".to_string())?;
+    let profile: Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("解析 install_profile.json 失败：{e}"))?;
+    let json_name = profile
+        .get("json")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("version.json")
+        .trim_start_matches('/')
+        .to_string();
+    let child: Value = {
+        let bytes = installer_entry(ctx.installer, &json_name)
+            .ok_or_else(|| format!("安装器里没有 {json_name}"))?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("解析 {json_name} 失败：{e}"))?
+    };
+    let id = child
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| format!("{json_name} 里没有 id"))?
+        .to_string();
+    let libraries = ctx.game_dir.join("libraries");
+    let scratch = ctx
+        .installer
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ctx.game_dir.to_path_buf());
+    fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
+
+    // 安装器把 `net.minecraftforge:forge:<ver>` 那颗 shim jar 直接打在 jar 里，镜像上没有，
+    // 官方安装器叫这一步 "extract to local repo"。少铺这一步，启动时会缺一个库。
+    let seeded = extract_installer_maven(ctx.installer, &libraries)?;
+    let mut log = format!(
+        "{} 安装器已认下：profile id {id}，铺出安装器自带库 {seeded} 颗\n",
+        ctx.installer.file_name().and_then(os_name).unwrap_or_default()
+    );
+
+    // 装完就在同一个界面里点「启动」是常态，而一个进程只能有一个 JVM：谁先建起来，谁的参数
+    // 就一路用到底。所以 Java 档位必须跟原版计划算出来的那一档一致（MC 26.4.1 要的是 Java 25）；
+    // 装在 21 上、游戏要 25，等于白跑一趟，还要用户重开启动器才看得见区别。
+    let required = json_java_major(&child)
+        .or_else(|| vanilla_java_major(ctx.game_dir, ctx.minecraft))
+        .unwrap_or(21);
+    log.push_str(&format!("安装按 Java {required} 跑（与原版计划同一档）\n"));
+
+    let map = installer_placeholders(&ctx, &profile, &libraries, &scratch, &mut log)?;
+    // 有些 data 项指向的库既不在安装器里、也不在镜像上（比如 server 侧才生成的
+    // `net.minecraft:client:<ver>`），客户端用不到就不拦，缺了再说。
+    let processors = processors_for_side(&profile, "client");
+    if processors.is_empty() {
+        return Err(format!(
+            "{} 的这个版本没有客户端侧的 processor，但也没有可直接下载的成品——手机这条路暂时接不了",
+            ctx.loader
+        ));
+    }
+    let total = processors.len();
+    for (index, processor) in processors.iter().enumerate() {
+        let jar_coord = processor
+            .get("jar")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("第 {} 个安装步骤没有 jar", index + 1))?;
+        emit_loader_progress(ctx.app, "补齐安装工具", jar_coord, index as u64 + 1, total as u64);
+        let mut classpath = Vec::new();
+        classpath.push(
+            ensure_repo_library(&ctx, jar_coord, &libraries, &mut log)
+                .await?
+                .display()
+                .to_string(),
+        );
+        let jar_path = classpath[0].clone();
+        if let Some(deps) = processor.get("classpath").and_then(Value::as_array) {
+            for dep in deps {
+                let Some(coord) = dep.as_str().map(str::trim).filter(|value| !value.is_empty())
+                else {
+                    continue;
+                };
+                classpath.push(
+                    ensure_repo_library(&ctx, coord, &libraries, &mut log)
+                        .await?
+                        .display()
+                        .to_string(),
+                );
+            }
+        }
+        let main_class = manifest_main_class(Path::new(&jar_path))
+            .ok_or_else(|| format!("{jar_coord} 的清单里没有 Main-Class，无法进程内执行"))?;
+        let args: Vec<String> = processor
+            .get("args")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let args = substitute_tokens(&args, &map)?;
+        println!(
+            "[aurora-boot] 安装步骤 {}/{}：{main_class} {}",
+            index + 1,
+            total,
+            args.join(" ")
+        );
+        let app = ctx.app.clone();
+        let main_for_log = main_class.clone();
+        let text = tokio::task::spawn_blocking(move || {
+            crate::android_boot::run_java_headless(
+                &app,
+                required,
+                &classpath,
+                &main_class,
+                &args,
+                &[],
+            )
+        })
+        .await
+        .map_err(|e| format!("安装步骤线程失败：{e}"))??;
+        log.push_str(&format!("{main_for_log} ✓ {}\n", last_line(&text)));
+        // profile 自带的 `outputs` 是「这颗产物应该长成什么样」唯一的官方口径
+        // （`{"{PATCHED}": "{PATCHED_SHA}"}`），对不上就是白跑，别把半截 jar 留给启动。
+        if let Some(outputs) = processor.get("outputs").and_then(Value::as_object) {
+            for (path_token, sha_token) in outputs {
+                let path = substitute_tokens(&[path_token.clone()], &map)?
+                    .pop()
+                    .unwrap_or_default();
+                let expected = substitute_tokens(&[sha_token.to_string()], &map)?
+                    .pop()
+                    .unwrap_or_default()
+                    .trim_matches('\'')
+                    .to_lowercase();
+                if expected.is_empty() {
+                    continue;
+                }
+                match file_sha1(Path::new(&path)) {
+                    Some(actual) if actual == expected => {
+                        log.push_str(&format!(
+                            "产物校验 ✓ {} sha1 {actual}\n",
+                            Path::new(&path)
+                                .file_name()
+                                .and_then(os_name)
+                                .unwrap_or_default()
+                        ));
+                    }
+                    Some(actual) => {
+                        return Err(format!(
+                            "安装步骤跑完了，但 {} 的 sha1 是 {actual}，安装器期望 {expected}",
+                            Path::new(&path)
+                                .file_name()
+                                .and_then(os_name)
+                                .unwrap_or_default()
+                        ));
+                    }
+                    None => return Err(format!("安装步骤跑完了，但产物 {} 不在磁盘上", path)),
+                }
+            }
+        }
+    }
+
+    let version_dir = ctx.game_dir.join("versions").join(&id);
+    fs::create_dir_all(&version_dir).map_err(|e| e.to_string())?;
+    let json_path = version_dir.join(format!("{id}.json"));
+    write_atomic(
+        &json_path,
+        &serde_json::to_vec_pretty(&child).map_err(|e| e.to_string())?,
+    )?;
+    log.insert_str(0, &format!("写入版本清单：{}\n", json_path.display()));
+    update_instance_loader(ctx.app, ctx.instance_id, ctx.version, &id)?;
+    if ctx.requested_empty {
+        log = format!(
+            "版本留空，已取 {} 最新稳定版 {}\n{}",
+            ctx.loader, ctx.version, log
+        );
+    }
+    Ok(LoaderInstallResult {
+        version_id: id,
+        installer: json_path.display().to_string(),
+        log: tail_log(&log, 4000),
+    })
+}
+
+/// 从安装器 jar 里读一个条目。安装器就是普通 zip，`install_profile.json`、`version.json`、
+/// `data/client.lzma`、`maven/**` 全在里面。
+fn installer_entry(jar: &Path, name: &str) -> Option<Vec<u8>> {
+    let file = fs::File::open(jar).ok()?;
+    let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file)).ok()?;
+    let mut entry = archive.by_name(name).ok()?;
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut entry, &mut buf).ok()?;
+    Some(buf)
+}
+
+/// 把安装器 jar 里的 `maven/**` 铺到库目录。已经在那儿的文件不覆盖——
+/// 上一次安装跑完的产物（`*-client.jar`）比安装器里那份旧的更该留着。
+fn extract_installer_maven(jar: &Path, libraries: &Path) -> Result<usize, String> {
+    let file = fs::File::open(jar).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
+    let mut count = 0usize;
+    for index in 0..archive.len() {
+        let mut entry = match archive.by_index(index) {
+            Ok(entry) => entry,
+            Err(_) => continue,
+        };
+        let name = entry.name().to_string();
+        let Some(rel) = name.strip_prefix("maven/") else {
+            continue;
+        };
+        if rel.is_empty() || rel.ends_with('/') {
+            continue;
+        }
+        let target = libraries.join(rel);
+        if target.exists() {
+            continue;
+        }
+        let mut buf = Vec::new();
+        if std::io::Read::read_to_end(&mut entry, &mut buf).is_err() {
+            continue;
+        }
+        write_atomic(&target, &buf)?;
+        count += 1;
+    }
+    Ok(count) }
+
+/// 占位符表：官方安装器硬编码的那几个，加上 `data` 里每一项。
+/// `data` 的值有三种写法——`[坐标]` 是库目录里的文件，`/xxx` 是安装器 jar 内部的条目，
+/// `'文本'` 是字面量。解释错了，Java 只会回一句看不出所以然的 `FileNotFoundException`。
+fn installer_placeholders(
+    ctx: &InProcInstall<'_>,
+    profile: &Value,
+    libraries: &Path,
+    scratch: &Path,
+    log: &mut String,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    let vanilla_jar = ctx
+        .game_dir
+        .join("versions")
+        .join(ctx.minecraft)
+        .join(format!("{}.jar", ctx.minecraft));
+    let put = |map: &mut BTreeMap<String, String>, key: &str, value: &Path| {
+        map.insert(key.to_string(), value.display().to_string());
+    };
+    put(&mut map, "ROOT", ctx.game_dir);
+    put(&mut map, "INSTALLER", ctx.installer);
+    put(&mut map, "LIBRARY_DIR", libraries);
+    put(&mut map, "MINECRAFT_JAR", &vanilla_jar);
+    put(&mut map, "MINECRAFT_CLIENT", &vanilla_jar);
+    put(&mut map, "JAR_DIR", libraries);
+    map.insert("SIDE".to_string(), "client".to_string());
+    // 官方安装器里 client 这一侧的路径前缀是空串，server 才是 "server/"。
+    map.insert("SIDEPATH".to_string(), String::new());
+    map.insert(
+        "NAME".to_string(),
+        profile
+            .get("profile")
+            .and_then(Value::as_str)
+            .unwrap_or("forge")
+            .to_string(),
+    );
+    map.insert(
+        "VERSION".to_string(),
+        profile
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    );
+    map.insert(
+        "MINECRAFT_VERSION".to_string(),
+        ctx.minecraft.to_string(),
+    );
+    let data = match profile.get("data").and_then(Value::as_object) {
+        Some(values) => values.clone(),
+        None => Default::default(),
+    };
+    for (key, entry) in data {
+        let Some(token) = installer_data_value(&entry, "client") else {
+            continue;
+        };
+        let token = token.trim().to_string();
+        let value = if let Some(coord) = token
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+        {
+            match installer_coord_path(coord) {
+                Some(rel) => libraries.join(rel).display().to_string(),
+                None => continue,
+            }
+        } else if let Some(inner) = token.strip_prefix('/') {
+            // `BINPATCH = /data/client.lzma`：这颗只在安装器 jar 里，得先搬到磁盘，
+            // Java 工具只认文件路径。
+            let name = inner.rsplit('/').next().unwrap_or(inner);
+            let target = scratch.join(format!("aurora-{}-{name}", ctx.loader));
+            if !target.exists() {
+                let bytes = installer_entry(ctx.installer, inner)
+                    .ok_or_else(|| format!("安装器里没有 {inner}（占位符 {key}）"))?;
+                write_atomic(&target, &bytes)?;
+                log.push_str(&format!("取出 {inner}（{} B）\n", bytes.len()));
+            }
+            target.display().to_string()
+        } else {
+            token.trim_matches('\'').to_string()
+        };
+        map.insert(key, value);
+    }
+    Ok(map)
+}
+
+/// `data[KEY]` 有两种形状：`{"client": "…", "server": "…"}` 和裸字符串。
+fn installer_data_value(entry: &Value, side: &str) -> Option<String> {
+    match entry {
+        Value::String(text) => Some(text.clone()),
+        Value::Object(map) => map
+            .get(side)
+            .or_else(|| map.get("common"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
+/// Maven 坐标 → 仓库相对路径，认安装器写法 `group:artifact:version:classifier@ext`。
+/// `launch::maven_path` 只会发 `.jar` 尾巴，而 data 里有 `@zip`/`@txt`，差一个后缀
+/// 就是去要一个 404。
+fn installer_coord_path(coord: &str) -> Option<String> {
+    let cleaned = coord
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_matches('\'');
+    let (body, ext) = match cleaned.split_once('@') {
+        Some((body, ext)) if !ext.trim().is_empty() => (body, ext.trim().to_string()),
+        _ => (cleaned, "jar".to_string()),
+    };
+    let parts: Vec<&str> = body.split(':').collect();
+    if parts.len() < 3 || parts[0].is_empty() || parts[1].is_empty() || parts[2].is_empty() {
+        return None;
+    }
+    let stem = match parts.get(3).map(|value| value.trim()).filter(|value| !value.is_empty()) {
+        Some(classifier) => format!("{}-{}-{}", parts[1], parts[2], classifier),
+        None => format!("{}-{}", parts[1], parts[2]),
+    };
+    Some(format!(
+        "{}/{}/{}/{}.{}",
+        parts[0].replace('.', "/"),
+        parts[1],
+        parts[2],
+        stem,
+        ext
+    ))
+}
+
+/// 只留下这一侧要跑的步骤：`sides` 缺省表示两侧都跑。MC 26.4.1 那颗 Forge 的四个
+/// installertools 步骤全标着 `server`，客户端只剩 binarypatcher 一步——按 `sides` 过滤
+/// 正是这一步在手机上可行的原因。
+fn processors_for_side(profile: &Value, side: &str) -> Vec<Value> {
+    profile
+        .get("processors")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|processor| {
+            match processor.get("sides").and_then(Value::as_array) {
+                Some(sides) => sides.iter().filter_map(Value::as_str).any(|value| value == side),
+                None => true,
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+/// 替换 `{KEY}`。认不出的全大写占位符直接报错，而不是原样递给 Java——留着一个
+/// `{MC_SLIM}` 只会换来一句看不出所以然的报错。
+fn substitute_tokens(items: &[String], map: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(items.len());
+    for raw in items {
+        let mut text = raw.clone();
+        for (key, value) in map {
+            let token = format!("{{{key}}}");
+            if text.contains(&token) {
+                text = text.replace(&token, value);
+            }
+        }
+        if let Some(start) = text.find('{') {
+            let rest = &text[start..];
+            if let Some(end) = rest.find('}') {
+                let inner = &rest[1..end];
+                if inner.len() > 1 && inner.chars().all(|c| c.is_uppercase() || c == '_') {
+                    return Err(format!(
+                        "安装器参数里有没认出的占位符 {{{inner}}}（原文 {raw}）"
+                    ));
+                }
+            }
+        }
+        out.push(text);
+    }
+    Ok(out)
+}
+
+/// 读 jar 清单的 `Main-Class`。
+fn manifest_main_class(jar: &Path) -> Option<String> {
+    let bytes = installer_entry(jar, "META-INF/MANIFEST.MF")?;
+    main_class_from_manifest(&String::from_utf8_lossy(&bytes))
+}
+
+/// 清单里超过 72 字节的值会折行，续行以一个空格开头；不拼回去，长类名就会被截断。
+fn main_class_from_manifest(raw: &str) -> Option<String> {
+    let text = raw.replace("\r\n", "\n");
+    let mut logical: Vec<String> = Vec::new();
+    for line in text.lines() {
+        match line.strip_prefix(' ') {
+            Some(rest) if !logical.is_empty() => logical.last_mut()?.push_str(rest),
+            _ => logical.push(line.to_string()),
+        }
+    }
+    logical
+        .iter()
+        .find_map(|row| row.strip_prefix("Main-Class:"))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// 版本 JSON 里的 `javaVersion.majorVersion`；没写就当没写，交给上一层兜底。
+fn json_java_major(value: &Value) -> Option<u32> {
+    value
+        .get("javaVersion")
+        .and_then(|item| item.get("majorVersion"))
+        .and_then(Value::as_u64)
+        .map(|major| major as u32)
+}
+
+/// 加载器自己的 JSON 经常不带 javaVersion（Forge 26.4.1 那份就没有），照抄原版的。
+fn vanilla_java_major(game_dir: &Path, minecraft: &str) -> Option<u32> {
+    let raw = fs::read(
+        game_dir
+            .join("versions")
+            .join(minecraft)
+            .join(format!("{minecraft}.json")),
+    )
+    .ok()?;
+    json_java_major(&serde_json::from_slice(&raw).ok()?)
+}
+
+fn last_line(text: &str) -> &str {
+    text.trim_end()
+        .rsplit(" → ")
+        .next()
+        .unwrap_or(text.trim())
+}
+
+fn os_name(value: &std::ffi::OsStr) -> Option<String> {
+    Some(value.to_string_lossy().to_string())
+}
+
+/// 安装器要用的一颗库：先认库目录里已有的（安装器自带、上一次下载留的），没有就按
+/// 「Forge 官方 → NeoForge 官方 → Maven 中央」三个源各试镜像候选。这三颗源都在 Java 侧
+/// 够不着的地方（没 `cacerts`），只能由我们自己下。
+async fn ensure_repo_library(
+    ctx: &InProcInstall<'_>,
+    coord: &str,
+    libraries: &Path,
+    log: &mut String,
+) -> Result<PathBuf, String> {
+    let rel = installer_coord_path(coord).ok_or_else(|| format!("认不出坐标 {coord}"))?;
+    let target = libraries.join(&rel);
+    if target.is_file() {
+        return Ok(target);
+    }
+    let mut failures = Vec::new();
+    for base in [
+        "https://maven.minecraftforge.net/",
+        "https://maven.neoforged.net/releases/",
+        "https://repo1.maven.org/maven2/",
+    ] {
+        let urls = crate::launch::candidates(&format!("{base}{rel}"), ctx.source, ctx.minecraft);
+        match download_to_progressing(
+            ctx.app,
+            ctx.client,
+            &urls,
+            &target,
+            None,
+            0,
+            "补齐安装工具",
+            coord,
+        )
+        .await
+        {
+            Ok(()) => {
+                log.push_str(&format!("补安装工具 {coord} ✓（{base}）\n"));
+                return Ok(target);
+            }
+            Err(err) => {
+                fs::remove_file(&target).ok();
+                failures.push(format!("{base}：{}", tail_log(&err, 160)));
+            }
+        }
+    }
+    Err(format!(
+        "{coord} 三个源都没拉到（{} 条候选）：{}",
+        failures.len(),
+        failures.last().cloned().unwrap_or_default()
+    ))
+}
+
 async fn install_inner(
     app: tauri::AppHandle,
     instance_id: String,
@@ -883,10 +1413,13 @@ async fn install_inner(
     let installer = PathBuf::from(&instance.directory)
         .join("downloads")
         .join(&file_name);
+    // 安装器 jar 是 5–50 MB 的单文件，共用客户端的 45s 整体超时会在慢链路上把它掐成半截，
+    // 而 zip 读到一半只会报「认不出结构」，看不出是断流。大文件一律走放宽超时的客户端。
+    let big = crate::http_client_long(&app, 600)?;
     let installer_urls = crate::launch::candidates(&url, &source, &minecraft);
     download_to_progressing(
         &app,
-        &client,
+        &big,
         &installer_urls,
         &installer,
         None,
@@ -902,13 +1435,32 @@ async fn install_inner(
     if matches!(loader.as_str(), "forge" | "neoforge" | "cleanroom") {
         predownload_installer_libraries(
             &app,
-            &client,
+            &big,
             &installer,
             &game_dir,
             &source,
             &minecraft,
         )
         .await?;
+    }
+
+    // 手机里没有可执行的 `java`，官方安装器只能靠进程内 JVM 一步步搬；桌面端照旧
+    // 起子进程走那条已经跑了很多年的路。用 `cfg!` 而不是 `#[cfg]`，两边都参与编译。
+    if cfg!(target_os = "android") && matches!(loader.as_str(), "forge" | "neoforge" | "cleanroom")
+    {
+        return install_with_inproc_java(InProcInstall {
+            app: &app,
+            client: &big,
+            instance_id: &instance_id,
+            loader: &loader,
+            version: &version,
+            requested_empty: requested.is_empty(),
+            game_dir: &game_dir,
+            minecraft: &minecraft,
+            installer: &installer,
+            source: &source,
+        })
+        .await;
     }
 
     let java = java?;
@@ -1940,5 +2492,161 @@ not a lib").is_empty());
         // A valid empty zip (EOCD only) parses but has no entries.
         let empty_zip = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
         assert!(!verify_jar_contains(empty_zip, "x").unwrap_or(true));
+    }
+/// 从真机那轮要用的 f2641-ip.json 里抄下来的 install_profile.json（安装器原样，只把与服务端有关的
+/// 参数尾巴剪短）。这条夹具锁的是官方写法，改动前先看它。
+const FORGE_2641_PROFILE: &str = r#"
+{"version":"26.4.1-forge-68.0.4","minecraft":"26.4.1","json":"/version.json",
+ "processors":[{"sides":["server"],"jar":"net.minecraftforge:installertools:1.4.6","classpath":["net.sf.jopt-simple:jopt-simple:6.0-alpha-3","com.google.code.gson:gson:2.10.1","de.siegmar:fastcsv:2.2.2","net.minecraftforge:srgutils:0.6.2","org.ow2.asm:asm-commons:9.10.1","org.ow2.asm:asm-tree:9.10.1","org.ow2.asm:asm:9.10.1"],"args":["--task","EXTRACT_FILES"]},
+  {"sides":["server"],"jar":"net.minecraftforge:installertools:1.4.6","classpath":["net.sf.jopt-simple:jopt-simple:6.0-alpha-3","com.google.code.gson:gson:2.10.1","de.siegmar:fastcsv:2.2.2","net.minecraftforge:srgutils:0.6.2","org.ow2.asm:asm-commons:9.10.1","org.ow2.asm:asm-tree:9.10.1","org.ow2.asm:asm:9.10.1"],"args":["--task","BUNDLER_EXTRACT"]},
+  {"sides":["server"],"jar":"net.minecraftforge:installertools:1.4.6","classpath":["net.sf.jopt-simple:jopt-simple:6.0-alpha-3","com.google.code.gson:gson:2.10.1","de.siegmar:fastcsv:2.2.2","net.minecraftforge:srgutils:0.6.2","org.ow2.asm:asm-commons:9.10.1","org.ow2.asm:asm-tree:9.10.1","org.ow2.asm:asm:9.10.1"],"args":["--task","BUNDLER_EXTRACT"],"outputs":{"{MC_UNPACKED}":"{MC_UNPACKED_SHA}"}},
+  {"sides":["server"],"jar":"net.minecraftforge:binarypatcher:1.3.4","classpath":["net.minecraftforge:hash-utils:0.2.3","net.minecraftforge:srgutils:0.6.6","net.sf.jopt-simple:jopt-simple:6.0-alpha-3","com.github.jponge:lzma-java:1.3","com.nothome:javaxdelta:2.0.1","trove:trove:1.0.2"],"args":["--clean","{MC_UNPACKED}"],"outputs":{"{PATCHED}":"{PATCHED_SHA}"}},
+  {"sides":["client"],"jar":"net.minecraftforge:binarypatcher:1.3.4","classpath":["net.minecraftforge:hash-utils:0.2.3","net.minecraftforge:srgutils:0.6.6","net.sf.jopt-simple:jopt-simple:6.0-alpha-3","com.github.jponge:lzma-java:1.3","com.nothome:javaxdelta:2.0.1","trove:trove:1.0.2"],"args":["--clean","{MINECRAFT_JAR}","--output","{PATCHED}","--apply","{BINPATCH}","--data","--unpatched","--store","--marker",".forge_patched_minecraft"],"outputs":{"{PATCHED}":"{PATCHED_SHA}"}}],"data":{"MC_UNPACKED":{"client":"[net.minecraft:client:26.4.1]","server":"[net.minecraft:server:26.4.1:unpacked]"},"MC_UNPACKED_SHA":{"client":"'c51ee711a01fe08367403248f57ab6be85b372ac'","server":"'02a06e10db9a4f714e4e1ea2d77b68fa41cbc615'"},"BINPATCH":{"client":"/data/client.lzma","server":"/data/server.lzma"},"PATCHED":{"client":"[net.minecraftforge:forge:26.4.1-68.0.4:client]","server":"[net.minecraftforge:forge:26.4.1-68.0.4:server]"},"PATCHED_SHA":{"client":"'f665d229b83c07c8dea0ea784d7de6c609c7ce2d'","server":"'e2f2eca3182d214edb05bff58de08c625a34481d'"}}}
+"#;
+
+/// 从真机那轮要用的 nf211-ip.json 里抄下来的 install_profile.json（安装器原样，只把与服务端有关的
+/// 参数尾巴剪短）。这条夹具锁的是官方写法，改动前先看它。
+const NEOFORGE_211_PROFILE: &str = r#"
+{"version":"neoforge-21.1.77","minecraft":"1.21.1","json":"/version.json",
+ "processors":[{"sides":["server"],"jar":"net.neoforged.installertools:installertools:2.1.2","classpath":["net.neoforged.installertools:installertools:2.1.2@jar","net.neoforged:srgutils:1.0.0@jar","net.md-5:SpecialSource:1.11.0@jar","net.sf.jopt-simple:jopt-simple:5.0.4@jar","com.google.code.gson:gson:2.8.9@jar","de.siegmar:fastcsv:2.0.0@jar","org.ow2.asm:asm-commons:9.3@jar","net.neoforged.installertools:cli-utils:2.1.2@jar","com.google.guava:guava:20.0@jar","com.opencsv:opencsv:4.4@jar","org.ow2.asm:asm-analysis:9.3@jar","org.ow2.asm:asm-tree:9.3@jar","org.ow2.asm:asm:9.3@jar","org.apache.commons:commons-text:1.3@jar","org.apache.commons:commons-lang3:3.8.1@jar","commons-beanutils:commons-beanutils:1.9.3@jar","org.apache.commons:commons-collections4:4.2@jar","commons-logging:commons-logging:1.2@jar","commons-collections:commons-collections:3.2.2@jar"],"args":["--task","EXTRACT_FILES"]},
+  {"sides":["server"],"jar":"net.neoforged.installertools:installertools:2.1.2","classpath":["net.neoforged.installertools:installertools:2.1.2@jar","net.neoforged:srgutils:1.0.0@jar","net.md-5:SpecialSource:1.11.0@jar","net.sf.jopt-simple:jopt-simple:5.0.4@jar","com.google.code.gson:gson:2.8.9@jar","de.siegmar:fastcsv:2.0.0@jar","org.ow2.asm:asm-commons:9.3@jar","net.neoforged.installertools:cli-utils:2.1.2@jar","com.google.guava:guava:20.0@jar","com.opencsv:opencsv:4.4@jar","org.ow2.asm:asm-analysis:9.3@jar","org.ow2.asm:asm-tree:9.3@jar","org.ow2.asm:asm:9.3@jar","org.apache.commons:commons-text:1.3@jar","org.apache.commons:commons-lang3:3.8.1@jar","commons-beanutils:commons-beanutils:1.9.3@jar","org.apache.commons:commons-collections4:4.2@jar","commons-logging:commons-logging:1.2@jar","commons-collections:commons-collections:3.2.2@jar"],"args":["--task","BUNDLER_EXTRACT"]},
+  {"sides":["server"],"jar":"net.neoforged.installertools:installertools:2.1.2","classpath":["net.neoforged.installertools:installertools:2.1.2@jar","net.neoforged:srgutils:1.0.0@jar","net.md-5:SpecialSource:1.11.0@jar","net.sf.jopt-simple:jopt-simple:5.0.4@jar","com.google.code.gson:gson:2.8.9@jar","de.siegmar:fastcsv:2.0.0@jar","org.ow2.asm:asm-commons:9.3@jar","net.neoforged.installertools:cli-utils:2.1.2@jar","com.google.guava:guava:20.0@jar","com.opencsv:opencsv:4.4@jar","org.ow2.asm:asm-analysis:9.3@jar","org.ow2.asm:asm-tree:9.3@jar","org.ow2.asm:asm:9.3@jar","org.apache.commons:commons-text:1.3@jar","org.apache.commons:commons-lang3:3.8.1@jar","commons-beanutils:commons-beanutils:1.9.3@jar","org.apache.commons:commons-collections4:4.2@jar","commons-logging:commons-logging:1.2@jar","commons-collections:commons-collections:3.2.2@jar"],"args":["--task","BUNDLER_EXTRACT"]},
+  {"jar":"net.neoforged.installertools:installertools:2.1.2","classpath":["net.neoforged.installertools:installertools:2.1.2@jar","net.neoforged:srgutils:1.0.0@jar","net.md-5:SpecialSource:1.11.0@jar","net.sf.jopt-simple:jopt-simple:5.0.4@jar","com.google.code.gson:gson:2.8.9@jar","de.siegmar:fastcsv:2.0.0@jar","org.ow2.asm:asm-commons:9.3@jar","net.neoforged.installertools:cli-utils:2.1.2@jar","com.google.guava:guava:20.0@jar","com.opencsv:opencsv:4.4@jar","org.ow2.asm:asm-analysis:9.3@jar","org.ow2.asm:asm-tree:9.3@jar","org.ow2.asm:asm:9.3@jar","org.apache.commons:commons-text:1.3@jar","org.apache.commons:commons-lang3:3.8.1@jar","commons-beanutils:commons-beanutils:1.9.3@jar","org.apache.commons:commons-collections4:4.2@jar","commons-logging:commons-logging:1.2@jar","commons-collections:commons-collections:3.2.2@jar"],"args":["--task","MCP_DATA"]},
+  {"jar":"net.neoforged.installertools:installertools:2.1.2","classpath":["net.neoforged.installertools:installertools:2.1.2@jar","net.neoforged:srgutils:1.0.0@jar","net.md-5:SpecialSource:1.11.0@jar","net.sf.jopt-simple:jopt-simple:5.0.4@jar","com.google.code.gson:gson:2.8.9@jar","de.siegmar:fastcsv:2.0.0@jar","org.ow2.asm:asm-commons:9.3@jar","net.neoforged.installertools:cli-utils:2.1.2@jar","com.google.guava:guava:20.0@jar","com.opencsv:opencsv:4.4@jar","org.ow2.asm:asm-analysis:9.3@jar","org.ow2.asm:asm-tree:9.3@jar","org.ow2.asm:asm:9.3@jar","org.apache.commons:commons-text:1.3@jar","org.apache.commons:commons-lang3:3.8.1@jar","commons-beanutils:commons-beanutils:1.9.3@jar","org.apache.commons:commons-collections4:4.2@jar","commons-logging:commons-logging:1.2@jar","commons-collections:commons-collections:3.2.2@jar"],"args":["--task","DOWNLOAD_MOJMAPS"]},
+  {"jar":"net.neoforged.installertools:installertools:2.1.2","classpath":["net.neoforged.installertools:installertools:2.1.2@jar","net.neoforged:srgutils:1.0.0@jar","net.md-5:SpecialSource:1.11.0@jar","net.sf.jopt-simple:jopt-simple:5.0.4@jar","com.google.code.gson:gson:2.8.9@jar","de.siegmar:fastcsv:2.0.0@jar","org.ow2.asm:asm-commons:9.3@jar","net.neoforged.installertools:cli-utils:2.1.2@jar","com.google.guava:guava:20.0@jar","com.opencsv:opencsv:4.4@jar","org.ow2.asm:asm-analysis:9.3@jar","org.ow2.asm:asm-tree:9.3@jar","org.ow2.asm:asm:9.3@jar","org.apache.commons:commons-text:1.3@jar","org.apache.commons:commons-lang3:3.8.1@jar","commons-beanutils:commons-beanutils:1.9.3@jar","org.apache.commons:commons-collections4:4.2@jar","commons-logging:commons-logging:1.2@jar","commons-collections:commons-collections:3.2.2@jar"],"args":["--task","MERGE_MAPPING"]},
+  {"sides":["client"],"jar":"net.neoforged.installertools:jarsplitter:2.1.2","classpath":["net.neoforged.installertools:jarsplitter:2.1.2@jar","net.sf.jopt-simple:jopt-simple:5.0.4@jar","net.neoforged:srgutils:1.0.0@jar","net.neoforged.installertools:cli-utils:2.1.2@jar"],"args":["--input","{MINECRAFT_JAR}","--slim","{MC_SLIM}","--extra","{MC_EXTRA}","--srg","{MERGED_MAPPINGS}"]},
+  {"sides":["server"],"jar":"net.neoforged.installertools:jarsplitter:2.1.2","classpath":["net.neoforged.installertools:jarsplitter:2.1.2@jar","net.sf.jopt-simple:jopt-simple:5.0.4@jar","net.neoforged:srgutils:1.0.0@jar","net.neoforged.installertools:cli-utils:2.1.2@jar"],"args":["--input","{MC_UNPACKED}"]},
+  {"jar":"net.neoforged:AutoRenamingTool:2.0.3:all","classpath":["net.neoforged:AutoRenamingTool:2.0.3:all@jar","net.sf.jopt-simple:jopt-simple:6.0-alpha-3@jar","org.ow2.asm:asm-commons:9.5@jar","org.ow2.asm:asm-tree:9.5@jar","org.ow2.asm:asm:9.5@jar","net.neoforged.javadoctor:gson-io:2.0.17@jar","net.neoforged:srgutils:1.0.0@jar","net.neoforged.installertools:cli-utils:2.1.4@jar","net.neoforged.javadoctor:spec:2.0.17@jar","com.google.code.gson:gson:2.10.1@jar"],"args":["--input","{MC_SLIM}"]},
+  {"jar":"net.neoforged.installertools:binarypatcher:2.1.2","classpath":["net.neoforged.installertools:binarypatcher:2.1.2@jar","net.neoforged:srgutils:1.0.0@jar","net.sf.jopt-simple:jopt-simple:5.0.4@jar","com.github.jponge:lzma-java:1.3@jar","com.nothome:javaxdelta:2.0.1@jar","net.neoforged.installertools:cli-utils:2.1.2@jar","trove:trove:1.0.2@jar"],"args":["--clean","{MC_SRG}"]}],"data":{"MC_SLIM":{"client":"[net.minecraft:client:1.21.1-20240808.144430:slim]","server":"[net.minecraft:server:1.21.1-20240808.144430:slim]"},"MC_UNPACKED":{"client":"[net.minecraft:client:1.21.1-20240808.144430:unpacked]","server":"[net.minecraft:server:1.21.1-20240808.144430:unpacked]"},"MERGED_MAPPINGS":{"client":"[net.neoforged:neoform:1.21.1-20240808.144430:mappings-merged@txt]","server":"[net.neoforged:neoform:1.21.1-20240808.144430:mappings-merged@txt]"},"BINPATCH":{"client":"/data/client.lzma","server":"/data/server.lzma"},"MCP_VERSION":{"client":"'1.21.1-20240808.144430'","server":"'1.21.1-20240808.144430'"},"MAPPINGS":{"client":"[net.neoforged:neoform:1.21.1-20240808.144430:mappings@txt]","server":"[net.neoforged:neoform:1.21.1-20240808.144430:mappings@txt]"},"MC_EXTRA":{"client":"[net.minecraft:client:1.21.1-20240808.144430:extra]","server":"[net.minecraft:server:1.21.1-20240808.144430:extra]"},"MOJMAPS":{"client":"[net.minecraft:client:1.21.1-20240808.144430:mappings@txt]","server":"[net.minecraft:server:1.21.1-20240808.144430:mappings@txt]"},"PATCHED":{"client":"[net.neoforged:neoforge:21.1.77:client]","server":"[net.neoforged:neoforge:21.1.77:server]"},"MC_SRG":{"client":"[net.minecraft:client:1.21.1-20240808.144430:srg]","server":"[net.minecraft:server:1.21.1-20240808.144430:srg]"}}}
+"#;
+
+
+    #[test]
+    fn installer_coord_paths_match_the_maven_layout() {
+        assert_eq!(
+            installer_coord_path("net.minecraftforge:binarypatcher:1.3.4").as_deref(),
+            Some("net/minecraftforge/binarypatcher/1.3.4/binarypatcher-1.3.4.jar")
+        );
+        // 没有点的老 groupId、带 classifier 的 @zip、@txt，少认一种就是去要一个 404。
+        assert_eq!(
+            installer_coord_path("trove:trove:1.0.2").as_deref(),
+            Some("trove/trove/1.0.2/trove-1.0.2.jar")
+        );
+        assert_eq!(
+            installer_coord_path("net.neoforged:neoform:1.21.1-20240808.144430@zip").as_deref(),
+            Some("net/neoforged/neoform/1.21.1-20240808.144430/neoform-1.21.1-20240808.144430.zip")
+        );
+        assert_eq!(
+            installer_coord_path("de.oceanlabs.mcp:mcp_config:1.18.2-20220404.173914:mappings@txt")
+                .as_deref(),
+            Some("de/oceanlabs/mcp/mcp_config/1.18.2-20220404.173914/mcp_config-1.18.2-20220404.173914-mappings.txt")
+        );
+        assert_eq!(installer_coord_path("net.minecraftforge:forge:26.4.1-68.0.4:client").as_deref(),
+            Some("net/minecraftforge/forge/26.4.1-68.0.4/forge-26.4.1-68.0.4-client.jar"));
+        assert_eq!(installer_coord_path("只写了个名字"), None);
+    }
+
+    #[test]
+    fn client_side_processors_drop_the_server_steps() {
+        // MC 26.4.1 的 Forge 68.0.4 五步里只有 binarypatcher 标着 client——这一步能在手机上跑完，
+        // 客户端安装就成立；四步 installertools 全是 server 侧的产物（run.sh、libraries 里的 unix_args）。
+        let profile: Value = serde_json::from_str(FORGE_2641_PROFILE).unwrap();
+        let client = processors_for_side(&profile, "client");
+        assert_eq!(client.len(), 1, "客户端侧应当只剩一步");
+        assert_eq!(client[0]["jar"].as_str(), Some("net.minecraftforge:binarypatcher:1.3.4"));
+        assert_eq!(
+            client[0]["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>(),
+            [
+                "--clean",
+                "{MINECRAFT_JAR}",
+                "--output",
+                "{PATCHED}",
+                "--apply",
+                "{BINPATCH}",
+                "--data",
+                "--unpatched",
+                "--store",
+                "--marker",
+                ".forge_patched_minecraft"
+            ]
+        );
+        assert_eq!(client[0]["outputs"]["{PATCHED}"].as_str(), Some("{PATCHED_SHA}"));
+
+        // NeoForge 反过来：六步与 sides 无关（缺一步就得不到重命名后的 jar），三步纯服务端的要滤掉。
+        let neo: Value = serde_json::from_str(NEOFORGE_211_PROFILE).unwrap();
+        let neo = processors_for_side(&neo, "client");
+        assert_eq!(neo.len(), 6);
+        assert_eq!(neo[5]["jar"].as_str(), Some("net.neoforged.installertools:binarypatcher:2.1.2"));
+    }
+
+    #[test]
+    fn patched_output_has_an_official_sha_to_check_against() {
+        // 安装器自带的 sha1 是唯一能证明「这颗 85 MB 的 jar 真是补丁打完了」的口径；
+        // 对不上就把安装判失败，别让启动去猜一个半截 jar。
+        let profile: Value = serde_json::from_str(FORGE_2641_PROFILE).unwrap();
+        let data = profile.get("data").unwrap();
+        assert_eq!(
+            installer_data_value(&data["PATCHED"], "client").as_deref(),
+            Some("[net.minecraftforge:forge:26.4.1-68.0.4:client]")
+        );
+        assert_eq!(
+            installer_data_value(&data["PATCHED_SHA"], "client").as_deref(),
+            Some("'f665d229b83c07c8dea0ea784d7de6c609c7ce2d'")
+        );
+        // 补丁文件只在安装器 jar 里，写法是绝对条目名而不是坐标。
+        assert_eq!(installer_data_value(&data["BINPATCH"], "client").as_deref(), Some("/data/client.lzma"));
+        assert_eq!(installer_data_value(&data["MC_UNPACKED"], "server").as_deref(),
+            Some("[net.minecraft:server:26.4.1:unpacked]"));
+        assert_eq!(installer_data_value(&serde_json::json!("裸字符串"), "client").as_deref(), Some("裸字符串"));
+        assert_eq!(installer_data_value(&serde_json::json!({"common": "两侧都用"}), "client").as_deref(), Some("两侧都用"));
+        assert_eq!(installer_data_value(&serde_json::json!(true), "client"), None);
+    }
+
+    #[test]
+    fn placeholder_substitution_fails_loudly_on_unknown_tokens() {
+        let mut map: BTreeMap<String, String> = BTreeMap::new();
+        map.insert("PATCHED".to_string(), "/lib/forge-client.jar".to_string());
+        map.insert("PATCHED_SHA".to_string(), "f665d229".to_string());
+        let out = substitute_tokens(
+            &["--output".to_string(), "{PATCHED}".to_string(), "{PATCHED_SHA}".to_string()],
+            &map,
+        )
+        .unwrap();
+        assert_eq!(out, ["--output", "/lib/forge-client.jar", "f665d229"]);
+        // 认不出的全大写占位符必须当场报错：留到 Java 里只剩一句 FileNotFoundException。
+        let err = substitute_tokens(&["{MC_SLIM}".to_string()], &map).unwrap_err();
+        assert!(err.contains("{MC_SLIM}"), "报错要说出是哪个占位符：{err}");
+        // 工具自己要用的写法（小写、带点）不该被当成漏替换。
+        assert_eq!(
+            substitute_tokens(&["run-{side}.sh".to_string(), "--store".to_string()], &map).unwrap(),
+            ["run-{side}.sh", "--store"]
+        );
+    }
+
+    #[test]
+    fn java_tier_comes_from_the_version_json_when_present() {
+        // MC 26.4.1 的原版 JSON 写的是 java-runtime-epsilon / majorVersion 25，
+        // 而 Forge 生成的那份干脆没有这个字段——照抄原版才不会装在另一档 Java 上。
+        assert_eq!(
+            json_java_major(&serde_json::json!({"javaVersion": {"majorVersion": 25, "component": "java-runtime-epsilon"}})),
+            Some(25)
+        );
+        assert_eq!(json_java_major(&serde_json::json!({})), None);
+        assert_eq!(json_java_major(&serde_json::json!({"javaVersion": "25"})), None);
+    }
+
+    #[test]
+    fn manifest_main_class_unwraps_folded_lines() {
+        // 清单里超过 72 字节的值会折行，续行以一个空格开头；不拼回去主类名就是残的。
+        assert_eq!(
+            main_class_from_manifest(
+                "Manifest-Version: 1.0\r\nMain-Class: net.minecraftforge.binarypatcher.Cons\r\n oleTool\r\n\r\n"
+            )
+            .as_deref(),
+            Some("net.minecraftforge.binarypatcher.ConsoleTool")
+        );
+        assert_eq!(main_class_from_manifest("Main-Class: x\r\n\r\n").as_deref(), Some("x"));
+        assert_eq!(main_class_from_manifest("Main-Class:\r\n"), None);
+        assert_eq!(main_class_from_manifest("Manifest-Version: 1.0\n"), None);
     }
 }

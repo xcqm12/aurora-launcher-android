@@ -121,6 +121,67 @@ pub(crate) fn attempt(
     boot_android(app, plan, classpath, out)
 }
 
+/// 无窗口地在本进程 JVM 里跑一个 Java `main`，只给「装加载器」这一步用。
+///
+/// 为什么需要它：官方 Forge / NeoForge 安装器要生成的那颗 patched jar（`*-client.jar`）
+/// 镜像上下载不到，只能由安装器 profile 里的 processor 现算。而手机里没有可执行的
+/// `java`，`Command::new(java)` 这条路天生走不通，所以把 processor 的 main 直接搬进
+/// 我们已经跑通的进程内 JVM——`boot_body` 本来就是「classpath + 主类 + 参数」的通用机器，
+/// 这里只是把它的调用方从游戏换成安装工具。
+///
+/// 不走 `boot_on_sdl`：这些工具只读写文件，不碰 EGL/窗口，占着 SDL 线程反而会把
+/// 界面卡住几十秒。也不调安装器自己的 `SimpleInstaller.main`——它在收尾时 `System.exit`
+/// （1.20.1 那颗 jar 反编译里有两处），进程内 JVM 一 exit 整个启动器就跟着没了。
+#[cfg(target_os = "android")]
+pub(crate) fn run_java_headless(
+    app: &tauri::AppHandle,
+    required_java: u32,
+    classpath: &[String],
+    main_class: &str,
+    args: &[String],
+    sys_props: &[(String, String)],
+) -> Result<String, String> {
+    let java_home = crate::android_runtime::installed_java_home(app, required_java)?;
+    let home = java_home.display().to_string();
+    // 刻意不压 -Xmx：一个进程只能有一个 JVM，谁先建起来谁的堆就一路用到底。
+    // 安装完在同一进程里点「启动」是常态，这里写成 1024m 会把游戏也圈进 1 GB。
+    let mut extra = vec!["-Djava.awt.headless=true".to_string()];
+    extra.extend(
+        sys_props
+            .iter()
+            .map(|(key, value)| format!("-D{key}={value}")),
+    );
+    let vm = crate::android_runtime::ensure_jvm(&java_home, &crate::android_runtime::default_opts(&home, &extra))?;
+    // Java 侧的属性在 `boot_body` 里逐条 setProperty；headless 这条已经在 VM 参数里了，
+    // 这里再发一次是给它兜底（`java.awt.headless` 是懒读的）。
+    let mut props: Vec<(String, String)> = sys_props.to_vec();
+    props.push(("java.awt.headless".to_string(), "true".to_string()));
+    println!(
+        "[aurora-boot] 安装工具启动：{main_class}（{} 个 jar，{} 个参数）",
+        classpath.len(),
+        args.len()
+    );
+    let text = boot_body(vm, classpath, main_class, args, &props);
+    println!("[aurora-boot] 安装工具回执：{text}");
+    // ⑥ 那一步「正常返回但挂着异常」也算失败：main 没抛不代表活儿干完了。
+    if text.contains('✗') || text.contains("挂着异常") {
+        return Err(text);
+    }
+    Ok(text)
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn run_java_headless(
+    _app: &tauri::AppHandle,
+    _required_java: u32,
+    _classpath: &[String],
+    _main_class: &str,
+    _args: &[String],
+    _sys_props: &[(String, String)],
+) -> Result<String, String> {
+    Err("桌面端有可执行的 java，不走进程内这条路".to_string())
+}
+
 #[cfg(target_os = "android")]
 fn boot_android(
     app: &tauri::AppHandle,
