@@ -39,7 +39,7 @@
 # `release-apk-abi.sh` 的 stem 名单拷进 jniLibs 的 `<abi>/libglfw.so`，再由
 # `launch::LWJGL_BUNDLED_LIBS` 里 `lwjgl-glfw` 那一条复制进实例 natives 目录——
 # 那是 `android_renderer::glfw_candidates` 探的第一站。**不进 gl4es 那个组件包**：gl4es 是
-# 1.39 MB 的翻译层，按组件包按需下载才划算；这颗才 ~400 KB，且缺它等于那一整代直接进不去。
+# 1.39 MB 的翻译层，按组件包按需下载才划算；这颗实测 arm64 111,784 B / armv7 75,760 B，且缺它等于那一整代直接进不去。
 #
 # 五道闸门，任一不过就 exit，不产出半成品：
 #   1. ELF 类 / e_machine / SONAME == libglfw.so；

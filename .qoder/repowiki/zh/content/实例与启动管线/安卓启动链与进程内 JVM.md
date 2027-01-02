@@ -3587,14 +3587,16 @@ Server: Integrated @ 6.6/50.0 ms
 | 加载器 | 26.4.1 有没有 | 安装要不要 Java | 版本 JSON 的 JVM 参数 | 安卓现状 |
 | --- | --- | --- | --- | --- |
 | Fabric（loader 0.20.1） | **有**，`meta.fabricmc.net/v2/versions/loader/26.4.1/0.20.1/profile/json` 回 200，`inheritsFrom=26.4.1`，mainClass `…knot.KnotClient` | **不要**：`install_fabric_profile` 直接落清单 + 7 个纯 Java 库，0 个 natives | 3 条，无 JPMS | 计划阶段已经带上；真机未验 |
-| Forge | 本机只有 ≤1.20.1 那代（1.12.2 / 1.16.5 / 1.20.1 实测） | **要**：官方安装器要跑 processors，APK 里 exec 不了 java | 1.16.5 是 13 条（`-cp ${classpath}` + `--add-exports`） | 装不上；且那代是 GLFW 那一代，先被 glfw 闸门拦住 |
+| Forge | 本机原本只有 ≤1.20.1 那代（1.12.2 / 1.16.5 / 1.20.1 实测）；26.4.1 / 68.0.4 是后来在这台手机上装成并出过画面的 | **要**：官方安装器要跑 processors，APK 里 exec 不了 java | 1.16.5 是 13 条（`-cp ${classpath}` + `--add-exports`） | 26.4.1 已跑通；1.16.5 / 1.20.1 那两代是 GLFW 那一代，先要窗口层 |
 | NeoForge | 同上（`maven.neoforged.net` 这台机现在连不上，HTTP 000） | 要 | 本机 `1.20.1-NeoForge_47.1.106.json` 实测 29 条：`-p` 后面七个 jar、`--add-modules ALL-MODULE-PATH`、两条 `--add-opens`、两条 `--add-exports`、`-DlegacyClassPath`、`-DignoreList`、`-DlibraryDirectory` | 同上 |
 | OptiFine | **最新只到 26.3**（BMCLAPI `optifine/versionList` 511 条里 26.x 只有 26.1.2 / 26.2 / 26.3） | 要：`AuroraOptiFineDriver` 反射调 `optifine.Installer.doInstall` | — | 装不上；26.3 落在已经跑通的 SDL 那一代，卡的是安装器不是 glfw，26.2 及以前才另外卡在 glfw 闸门 |
 
-所以顺序是：**Fabric 是唯一一个「现在就有版本可装、装完就差真机一验」的加载器**，
-Forge / NeoForge / OptiFine 差两道——一道是安装器要 exec Java（要么把 processors 用 Rust 重写，
-要么让用户把桌面端装好的 `versions` + `libraries` 同步过来），另一道是 26.2 及以前需要
-bionic 版 `libglfw.so` 和一个能发桌面 GL 入口点的档位（见上面那节闸门）。
+所以顺序是：**Fabric 是「现在就有版本可装、装完就差真机一验」的加载器**（26.4.1 那一轮已经出过画面），
+Forge / NeoForge / OptiFine 差两道——一道是安装器要 exec Java（这一道已经搬进进程内 JVM，
+剩下的问题是 NeoForge 与 OptiFine 还没在这台手机上跑过各自的安装器），另一道是 26.2 及以前需要
+bionic 版 `libglfw.so` 和一个能发桌面 GL 入口点的档位（见上面那节闸门）：桌面 GL 那一样由
+`scripts/gl4es-pack.sh` 自编的 `libGL.so.1` 顶上了（走运行时组件包按需下载），窗口层那一样
+2027-01-02 也编出来了，两样都只过了闸门，见下面那一节。
 `-javaagent` 那条路（Fabric 某些版本、authlib-injector 一类）在 `JNI_CreateJavaVM` 下挂不挂得上
 还没验过，所以计划里遇到它就明说，不假装能跑。
 
@@ -3692,9 +3694,12 @@ JVM 根本没起——`attempt` 在 `boot_android` 的十库预检里就返回�
    （至少共享 `objects/`）没做。
 2. 一颗资源对象 `error decoding response body` 三次重试后仍失败，闸门放行、由游戏自己报错；
    同类串也在加载器页顶部当横幅出现过，没查到是截流还是解码。
-3. **Forge / NeoForge 差的是安装器**，不是参数：官方安装器要跑 processors，APK 里 exec 不了 java；
-   1.20.1 那一代还另外卡在 glfw 闸门。**OptiFine 官方版本列表最新只到 26.3**，同样卡 glfw。
-   这三个的 JVM 参数折叠逻辑已经在同一条代码路径上等它们，但「装得上」这一步还没解决。
+3. **Forge / NeoForge 差的是安装器**，不是参数：官方安装器要跑 processors，APK 里 exec 不了 java——
+   这一道后来搬进进程内 JVM 跑通了（Forge 26.4.1 / 68.0.4 的画面回执见那一节）。**OptiFine 官方
+   版本列表最新只到 26.3**，而 26.3 落在已经跑通的 SDL 那一代上，卡它的是安装器不是 glfw；
+   26.2 及以前才另外卡窗口层，那两样在 2027-01-02 有了产物（只过编译门，见下面
+   「26.2 及以前那一代缺的两样」）。这三个的 JVM 参数折叠逻辑已经在同一条代码路径上等它们，
+   「装得上」这一步 Forge 过了、NeoForge 与 OptiFine 还没过。
 4. 十库预检无条件要 `libjnidispatch.so`，而 `prefetch_jna_native` 是按 classpath 里有没有 jna 决定取不取
    ——①修好之后 jna 会在 classpath 里（它就是那 67 个之一），这两条才自洽。真机上那行
    `JNA：classpath 里没有 net.java.dev.jna:jna，不需要 JNA 原生层` 就是①的直接症状。
@@ -3743,6 +3748,91 @@ Cleanroom 与 OptiFine 也各自换入口。**LiteLoader 与 LabyMed 不改入�
 (2 mods loaded)`）是另一件事，判据在那一条里；NeoForge 与 OptiFine 仍未在这台手机上出过画面。
 另一半遗留也没动：加载器产物 sha1 校验失败时仍然不写版本清单，用户只能重装一遍加载器
 （见「Forge 装完了却起原版」那一节的修复过程）。
+
+## 26.2 及以前那一代缺的两样：`libglfw.so` 与按版本的 LWJGL core
+
+上面「这一轮没算干净的几笔」里那句「OptiFine 同样卡 glfw」是错的（26.3 已经在 SDL 那一代上），
+GLFW 那一代缺的两样也各自有了产物。**但这一节写的两样都只过了编译门与产物闸门——真机一帧画面都没有**，
+所以口径仍然是「26.2 及以前进不去」，改的只是「缺的东西还没有」变成「缺的东西在包里等着验」。
+
+### 窗口层：`scripts/glfw-pack.sh` 产的 `libglfw.so`
+
+不能照 1.19.2 那一版引用的 48 个入口点手写垫片，判据是逐名量出来的。六份版本 JSON 里
+`org.lwjgl:lwjgl-glfw`（3.1.6 / 3.2.2 / 3.3.1 / 3.3.2 / 3.3.3 / 3.4.1）的 `glfw*` 引用并集是
+**160 个**，而 `org.lwjgl.glfw.GLFW` 这一个类的 `<clinit>` 要一次性解析 **117 个**函数指针字段
+（3.3.1 实测；3.4.1 是 125 个）——缺任何一个，症状都是类初始化抛异常，连栈都看不到。
+MC 1.16.5–1.21.11 还引用了 `GLFWNativeCocoa` 的两颗桩，所以那两颗也必须导出。
+
+产物形状（160 = 131 + 29 + 1）：
+
+| 来源 | 数量 | 内容 |
+| --- | --- | --- |
+| 上游 GLFW 3.5.1 直接给 | 131 | 窗口 / 上下文 / 输入 / 剪贴板 / 定时器主面 |
+| `scripts/glfw-shim/aurora_glfw_stubs.c`（自写） | 29 | 原生句柄获取器 21（`glfwGetWin32*` / `Cocoa*` / `X11*` / `GLX*` / `Wayland*` / `WGL` / `NSGL` + `glfwAttachWin32Window`：上游把它们放在 `#if defined(_GLFW_WIN32)` 一类的门里，我们那一版这些门全关，而 LWJGL 侧的 `GLFWNative*` 几个类是无条件绑定的，要的只是「名字解析得出来」，所以一律回空）、IME/preedit 7（只在 3.4.1 的绑定表里出现，上游 3.5.1 头文件里也没这几个名字，参数表取自那颗 jar 的字节码）+ `glfwFreeCallbacks` 1 |
+| `scripts/glfw-shim/aurora_glfw_sdl.c`（自写后端） | 1 | 平台后端入口，走 `platform.c` 里 `_GLFWplatform` 那张 71 槽的表注册成一条 NULL-ID 的 aurora 后端 |
+
+后端把窗口与上下文全交 SDL，所以这颗**不需要 libEGL 候选表、也不碰 X11**，代价是必须链
+`libSDL3.so`（APK 已随装那颗）。对上游源码只动三处：`platform.c` 注册那条后端、版本串追加
+` aurora-sdl` 指纹、CMake 源列表加那两颗 `.c`。五道闸门任一不过就不产出：
+
+1. ELF 类（ELF64/ELF32）与 `e_machine`（AArch64/ARM）对得上这档 ABI；
+2. `DT_NEEDED` 里没有 glibc soname、每项都在系统库白名单内，且必须有 `libSDL3.so`；
+3. 导出面 ⊇ `scripts/glfw-shim/glfw-exports.txt` 那 160 个名字（逐名，不是数总量）；
+4. 未定义符号逐个能在链的那颗 SDL3 + NDK sysroot 里找到定义；
+5. `.rodata` 里有 `aurora-sdl`，且没有 `glfwInitWin32` / `glfwInitCocoa` / `glfwInitWayland` 那些平台入口。
+
+arm64 111,784 B sha256 `f40b2aeb0cc5f2246d84c42d8169dc78b89f39159c917b4dc373c2cef448642b`；
+armv7 75,760 B sha256 `05b575fc687db190a711df4f1e26e3776e0d4fa0a2669edeacf976a44083b924`。
+**随 APK 装**（`release-apk-abi.sh` 的 stem 名单里加了 `libglfw`，再 strip 一道落 jniLibs 是 111,216 B），
+不走 gl4es 那个组件包通道：这颗才一百多 KiB，而缺它等于那一整代直接进不去。
+`LWJGL_BUNDLED_LIBS` 里 `("lwjgl-glfw", &["libglfw.so"])` 把它从 `nativeLibraryDir` 复制进实例
+natives 目录，而 `glfw_candidates` 前两位就是裸 soname，所以 `glfw_gate` 探的第一站本来就命中它。
+
+### core 那一代：按版本 JSON 现取的 `aurora-lwjglcore-<tag>-<abi>.zip`
+
+`liblwjgl.so` 这个名字在实例的 natives 目录里只能有一份，而 1.13.2 – 26.2 横跨
+3.1.6 / 3.2.x / 3.3.x / 3.4.1 四代 core 布局。判据同样是逐名量的——把每份 jar 的 native 方法
+按 JNI 命名规则（`.`→`_`、`_`→`_1`、`$`→`_00024`，单遍）拼成函数名去导出表点名，看**比 APK 里
+那份 3.4.3 对照多缺几颗**：
+
+| LWJGL tag | MC 版本 | 比 3.4.3 对照多缺 | 现在有没有 |
+| --- | --- | --- | --- |
+| 3.4.3 | 26.3 – 26.4.1 | —（就是对照本身） | APK 自带 |
+| 3.4.1 | 26.1 – 26.2 | core 4 | 组件包 arm64 363,980 B / armv7 319,381 B，逐名复核多缺 0 |
+| 3.3.3 | 1.20.5 – 1.21.5 | core 40–46 + stb 6 | 组件包 334,656 / 281,937 B，多缺只剩 Windows 那几颗 |
+| 3.3.2 | 1.20.3 – 1.20.4 | 同上 | 组件包 334,063 / 281,393 B，同上 |
+| 3.3.1 | 1.19 – 1.20.2 | 同上 | 组件包 326,960 / 273,688 B，同上 |
+| 3.2.1 / 3.2.2 | 1.15 – 1.18.2 | core 93 + opengl 1 + stb 6 | **还没编出来** |
+| 3.1.6 | 1.13.2 – 1.14.4 | opengl 1,162 | **还没编出来** |
+
+（这几档的 LWJGL 版本串是从 piston-meta 的版本 JSON 里逐条读出来的，不是记的：1.15.2 / 1.16.5 /
+1.17.1 那种老格式 JSON 会同时列 3.2.1 与 3.2.2，按 rules 取；26.2 里根本没有裸
+`org.lwjgl:lwjgl` 那一条，只有 `3.4.1:natives-linux` … `3.4.1:unsafe`。）
+
+所以启动器侧新增一条通道：`AndroidPlan.lwjgl_core_version` 认版本 JSON 里 `org.lwjgl:lwjgl` 那一段，
+`lwjgl_core_component_needed()` 判要不要取（对得上 APK 的 3.4.3 就一条请求都不发），
+`prefetch_android_lwjgl_core` → `prefetch_component` 按 `aurora-lwjglcore-<tag>-<abi>.zip` 取一份落
+natives 目录，`boot_android` 见到匹配 stamp 就不再让 APK 那三颗压它一头（顺序错了就是白下一遍）。
+版本键两种写法都归一（`lwjgl_core_component_stem`）：`3.4.3-mojang` / `3.4.1:natives-linux` /
+`3.4.1-natives-linux` / `3.3.1-snapshot-20230728` 都指同一个上游 tag——不归一就会出现「下载写的
+stamp」和「启动前查的 stamp」互不相认，26.2 那种只有 classifier 形态的 JSON 会被静默拒掉整包。
+取包顺序与 gl4es 一致：Gitee raw 在前、自家分发站兜底，两条都实测过 200 与逐颗 sha256 相符。
+
+3.3 那一代一开始编不过，根因值得单独记：`org_lwjgl_system_libffi_LibFFI.c` 要 `FFI_REGISTER` /
+`FFI_VFP` / `FFI_UNIX64` 等一批**本架构没有的 ffi_abi 名字**。LWJGL 的合并头
+（`main/c/libffi/$A/ffitarget.h`）在枚举尾部追加了一段 `// LWJGL`，把本架构没有的名字一律写成
+`NAME = -1`，好让同一份生成码在每个架构都能引用全套名字；上游按架构拆的头里根本没这些名字，
+于是 `use of undeclared identifier`。枚举成员不能用 `#ifndef` 测存在性，所以 `libffi-pack.sh`
+改成拿两风头的头各 grep 一遍现判：只在「LWJGL 标了 -1、本架构的头里又没出现」时补 `-D…=(-1)`，
+本架构真有的一个都不补（补了就是把真值盖成 -1）。同一批 `-D` 也必须进 libffi 自己的**自检探针**
+那条编译行——第一版只加在 core 的构建里，探针先一步死在 `FFI_GNUW64` 上，日志里连一行错误都没有。
+
+3.2.x 与 3.1.6 那两代卡的是两件外部依赖：那一代的回调机制是 **dyncall**（树里没 vendored，
+`org_lwjgl_system_dyncall_*.c` 找不到 `dyncall.h` / `dynload.h` / `dyncall_callback.h`），且
+`main/c/linux/LinuxLWJGL.h` 引 `X11/X.h`。`lwjgl-core-pack.sh` 现在会数目标文件个数，所以这种情况
+是当场失败，而不是链出一颗缺 800 个符号的库去真机上炸。这两代加上 LWJGL 2 那条（1.7.10 – 1.12.2，
+自写 `liblwjgl.so` 的交付面按类整取 577 颗、手写窗口/上下文/输入 108 颗）就是「最低兼容到 1.7.10」
+这条线上剩下的全部原生层缺口。
 
 ## 结论
 

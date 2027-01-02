@@ -25,7 +25,9 @@ use std::path::{Path, PathBuf};
 /// 版本 JSON 用哪个窗口层，决定这一档还能不能用、以及三张原生层表按哪一套走。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowBackend {
-    /// LWJGL 3 + `org.lwjgl:lwjgl-glfw`（1.13.2 – 26.2）：窗口层是 `libglfw.so`，本仓库没有。
+    /// LWJGL 3 + `org.lwjgl:lwjgl-glfw`（1.13.2 – 26.2）：窗口层是 APK 自带的 `libglfw.so`
+    /// （`scripts/glfw-pack.sh` 从上游 GLFW 3.5.1 为 bionic 现编，导出面按六份 jar 的并集 160 个
+    /// 逐名核对）——只过了编译门与五道产物闸门，**这一代在真机上还没有过一帧画面**。
     Glfw,
     /// LWJGL 3 + `org.lwjgl:lwjgl-sdl`（26.3+）：窗口层是 APK 自带的 `libSDL3.so`，已真机跑通。
     Sdl,

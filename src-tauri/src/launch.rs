@@ -2601,7 +2601,8 @@ pub(crate) fn plan_android(ctx: &LaunchContext) -> Result<AndroidPlan, String> {
 }
 
 /// 把计划里的 natives 解压出来。安卓上这一步多半空转（没有 android 包），
-/// 但这条落盘路径要先跑通——将来接自制的 libglfw.so 就靠它。
+/// 但这条落盘路径要先跑通。自制那几颗（`libglfw.so` 与三颗 core）不走这条路，
+/// 它们由 `LWJGL_BUNDLED_LIBS` 从 `nativeLibraryDir` 复制进 natives 目录。
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn unpack_android_natives(
     plan: &AndroidPlan,
