@@ -6057,6 +6057,21 @@ fn get_instance_log(state: tauri::State<'_, LaunchState>, instance_id: String) -
         .unwrap_or_default()
 }
 
+/// 实例记的加载器与将要启动的那份版本 JSON 对不对得上。
+///
+/// 只看入口类：Fabric 是 `net.fabricmc.loader.impl.launch.knot.KnotClient`、Forge/NeoForge 现代版是
+/// `cpw.mods.bootstraplauncher.BootstrapLauncher`（1.7.10 那代是 `net.minecraft.launchwrapper.Launch`）、
+/// Cleanroom/OptiFine 也都改掉入口，唯独原版留 `net.minecraft.client.main.Main`。LiteLoader 与 LabyMed
+/// 是**不**改入口、只挂 tweak 的，所以 `tweak_declared` 为真时不算冲突——否则会把这两条线误封在门外。
+fn profile_conflicts_with_loader(loader: &str, main_class: &str, tweak_declared: bool) -> bool {
+    let loader = loader.trim().to_ascii_lowercase();
+    let needs_profile = matches!(
+        loader.as_str(),
+        "fabric" | "legacyfabric" | "forge" | "neoforge" | "optifine" | "cleanroom"
+    );
+    needs_profile && !tweak_declared && main_class == "net.minecraft.client.main.Main"
+}
+
 /// Forge 安装器生成的 patched jar 不在版本 JSON 里，删掉后无法通过重新下载恢复；
 /// 启动前检查安装目录是否存在，缺失时给出可操作的提示而不是让它抛 Java 异常。
 fn ensure_forge_install_files(instance: &Instance, libraries_root: &Path) -> Result<(), String> {
@@ -6889,6 +6904,38 @@ async fn launch_instance_inner(
                 instance.name,
                 json.display()
             ));
+        }
+        // 卡片上的加载器名是 create_instance 记的，不是安装回执：导入 .mrpack 时
+        // `launch_version_id` 被显式置空（packs.rs:436），于是这里退回原版那份 JSON。
+        // 继续启动只会出一屏原版画面当「Forge 成功了」的证据，mods/ 里一颗模组都不会加载。
+        if let Ok(text) = std::fs::read_to_string(&json) {
+            let value = serde_json::from_str::<serde_json::Value>(&text).ok();
+            let main_class = value
+                .as_ref()
+                .and_then(|v| v.get("mainClass"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let tweak_declared = value
+                .as_ref()
+                .and_then(|v| v.get("tweakers"))
+                .and_then(|t| t.as_array())
+                .map(|list| !list.is_empty())
+                .unwrap_or(false)
+                || text.contains("tweakClass");
+            if profile_conflicts_with_loader(&instance.loader, &main_class, tweak_declared) {
+                return Err(format!(
+                    "实例「{}」记的是 {} 加载器，但要启动的版本 {version_id} 里 mainClass 还是原版入口 \
+                     （{}）——加载器从没真的装进这个实例，现在起的只是原版客户端，mods/ 里的模组一颗都不会加载。\
+                     请到「加载器」页为该实例安装 {}，装完把启动器从最近任务里划掉重开（一个进程只能起一个 JVM）；\
+                     整合包也可以导出 .mrpack 交给手机上的外部运行层。",
+                    instance.name,
+                    instance.loader,
+                    json.display(),
+                    instance.loader
+                ));
+            }
         }
     }
     ensure_forge_install_files(&instance, &libraries_root)?;
@@ -7857,6 +7904,48 @@ mod tests {
     #[test]
     fn safe_id_keeps_only_portable_characters() {
         assert_eq!(safe_id("My World!/../x"), "My-World-----x");
+    }
+
+    #[test]
+    fn vanilla_entry_with_loader_label_is_a_conflict() {
+        // 真机上踩过的那次：卡片写 Forge，JSON 里还是原版入口，于是出一屏原版当回执。
+        assert!(profile_conflicts_with_loader(
+            "forge",
+            "net.minecraft.client.main.Main",
+            false
+        ));
+        assert!(profile_conflicts_with_loader(
+            "Fabric",
+            "net.minecraft.client.main.Main",
+            false
+        ));
+        // 装好的加载器都改掉入口，这三种一律放行。
+        assert!(!profile_conflicts_with_loader(
+            "forge",
+            "cpw.mods.bootstraplauncher.BootstrapLauncher",
+            false
+        ));
+        assert!(!profile_conflicts_with_loader(
+            "forge",
+            "net.minecraft.launchwrapper.Launch",
+            false
+        ));
+        assert!(!profile_conflicts_with_loader(
+            "fabric",
+            "net.fabricmc.loader.impl.launch.knot.KnotClient",
+            false
+        ));
+        // 原版实例本来就用原版入口；LiteLoader 只挂 tweak、不改入口，不能被这条挡下。
+        assert!(!profile_conflicts_with_loader(
+            "vanilla",
+            "net.minecraft.client.main.Main",
+            false
+        ));
+        assert!(!profile_conflicts_with_loader(
+            "liteloader",
+            "net.minecraft.client.main.Main",
+            true
+        ));
     }
 
     #[test]

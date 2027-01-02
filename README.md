@@ -71,7 +71,7 @@ cargo check --offline --target aarch64-linux-android --lib
 cargo check --offline --target armv7-linux-androideabi --lib   # Windows 的 cargo check 默认根本不编译 cfg(target_os = "android")，32 位那遍才是门
 ```
 
-桌面端整仓 `cargo test --offline --lib` 是 **287 个用例，282 passed / 5 ignored**（2027-01-02 实跑，含 GLFW 闸门、加载器 JVM 参数与模块属性翻译、Java 8 运行层这三批各 3–5 个用例；比上一版少 1 条是删掉了 `launch.rs` 里那个连写两遍的 `#[test]`）。把语义放在 Rust、几何与绘制放在 Kotlin，正是为了让这套映射逻辑能被 `cargo test` 覆盖到——事件结构 128 字节、各字段偏移、可打印键码规则、`SDL_BUTTON_MASK(X) = 1u << (X - 1)` 这些断言都在桌面测试里钉着。这一轮它确实抓到过一个真错：HID 使用表里字母是**按字母序**排的（A=4…Z=29），所以 Q=20、R=21、T=23，而按键盘物理位置猜出来的 16/17/19 会静默把「聊天」键发到别的键上——编译过、不报错、真机上就是不对。
+桌面端整仓 `cargo test --offline --lib` 是 **288 个用例，283 passed / 5 ignored**（2027-01-02 实跑，含 GLFW 闸门、加载器 JVM 参数与模块属性翻译、Java 8 运行层、加载器标签与版本 JSON 一致性这四批各 3–5 个用例；比上一版少 1 条是删掉了 `launch.rs` 里那个连写两遍的 `#[test]`）。把语义放在 Rust、几何与绘制放在 Kotlin，正是为了让这套映射逻辑能被 `cargo test` 覆盖到——事件结构 128 字节、各字段偏移、可打印键码规则、`SDL_BUTTON_MASK(X) = 1u << (X - 1)` 这些断言都在桌面测试里钉着。这一轮它确实抓到过一个真错：HID 使用表里字母是**按字母序**排的（A=4…Z=29），所以 Q=20、R=21、T=23，而按键盘物理位置猜出来的 16/17/19 会静默把「聊天」键发到别的键上——编译过、不报错、真机上就是不对。
 
 真机这一侧只看两样东西：**日志原文**和**截图**。帧率一律以 F3 截图为准（`dumpsys gfxinfo` 量的是应用 UI 层，`T: 120 (mailbox) @120Hz` 是同步模式与刷新率，两个都不是帧率）。
 
@@ -150,7 +150,7 @@ MC 26.4 的 Vulkan 后端把 `currentExtent` 与 `currentTransform` 原样拿去
   [aurora-boot] 堆栈 6/22 cpw.mods.securejarhandler/cpw.mods.util.ZipUtils.<clinit>(ZipUtils.java:35)
   ```
   这三行是判据本身：模块进了 boot 层（61 个，名单里有 `jdk.zipfs`），platform / system / 我们的加载器三种都看得见它，只有那个模块层 `Loader` 看不见——所以缺的是**父链**，不是镜像，也不是注入通道。
-- **TCCL 上真机之后的回执**（`0.7.5.13-modprops`，同一台 25102RKBEC，`f1-forge/tccl1.log`；装机 APK 与本地 md5 逐字节相同，五个 `debug.aurora.*` 先逐个 `getprop` 回读确认全空，所以跑的是出厂档）：
+- **TCCL 上真机之后的回执**（`0.7.5.13-modprops`，同一台 25102RKBEC，`f1-forge/tccl1.log`（12 MB，当时是 adb 边导边写的抓取，设备侧没留副本，2027-01-02 本地清理时删掉了，补不回原文件）——下面这几行是当场逐字抄进本文的片段；四张截图仍在，本轮补上文件指纹：`tccl1.png` 1,746,783 B `c280adc996b984e7fe38737783cab589`、`tccl1-b.png` 1,334,815 B `0f90619e093a010fbb364403cbbe4de6`、`tccl1-in.png` 1,288,953 B `adf36eb8439116858b739be292f0cc0f`、`tccl1-gen.png` 1,211,563 B `687161b1c194a4c9be68a6d148a2f80e`、`tccl1-sp.png` 1,134,397 B `76a46107aae3f51c3d98c2f097c75957`（md5 取的是这五个文件此刻的字节，不是当轮 logcat 的指纹）；装机 APK 与本地 md5 逐字节相同，五个 `debug.aurora.*` 先逐个 `getprop` 回读确认全空，所以跑的是出厂档）：
   ```
   [aurora-boot] 模块参数改写 2 条：-Djdk.module.enable.native.access.0=ALL-UNNAMED | -Djdk.module.addexports.0=java.base/jdk.internal.misc=ALL-UNNAMED
   [aurora-boot] 模块注入：-Djdk.module.addmods.0=jdk.zipfs
@@ -300,7 +300,7 @@ cd src-tauri\gen\android
   | `src-tauri/src/android_sdl.rs` | 158 | `SDL_main` 的落点，游戏 boot 跑在 SDL 的 SDLThread 上 |
   | `SdlMinecraftActivity.kt` | 197 | 只填 SDL 的四个钩子（库顺序、入口函数名、Surface 由父类建、方向钉死）+ 16 个 JNI 声明与注入层挂载 |
 - **加载器安装跑在进程内 JVM 里**：`loaders.rs` 的 `install_with_inproc_java`——把 Forge / NeoForge 安装器的 processor 主类加载进已经起来的 JVM、逐步骤反射调用，跑完按 profile `outputs` 声明的 sha1 校验产物，全程不 exec Java。上游没有可抄的等价物：官方安装器要外部 `java -jar`，安卓那几家（FCL / Zalith / Amethyst）走的是内嵌外部运行层，本仓库既不搬它们的代码也不内嵌它们的产物（界线见[来源与许可](#来源与许可)）。配套的 **③.5 JPMS 普查** 与 **异常栈逐帧另起行打印** 也是为这一步现写的（在 `android_boot.rs`）。
-- **前端与后端**：`src-tauri/src/` 30 个文件 / **41,413 行**，桌面 `cargo test` 全绿才出包（282 passed / 5 ignored，其中包含安卓线的映射与启动链测试）。界面是 React 19 自写，无 UI 框架。
+- **前端与后端**：`src-tauri/src/` 30 个文件 / **41,889 行**，桌面 `cargo test` 全绿才出包（283 passed / 5 ignored，其中包含安卓线的映射与启动链测试）。界面是 React 19 自写，无 UI 框架。
 - **构建脚本**：`scripts/` 下的原生层打包与运行层索引脚本（`lwjgl-core-pack.sh` / `libffi-pack.sh` / `vma-pack.sh` / `flite-stub-pack.sh` / `vk-surface-pack.sh` / `android-natives-pack.sh` / `jre-pack.py`），每颗产出后自带符号与依赖自检。
 - **文档**：`docs/wiki/` 101 篇实现文档，其中安卓那条链单独一页（见[文档与 Wiki](#文档与-wiki)）。
 

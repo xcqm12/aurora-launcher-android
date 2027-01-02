@@ -50,7 +50,8 @@
 27. [test19 真机：第一帧上屏了](#test19-真机第一帧上屏了)
 28. [原生层组件包与十库预检](#原生层组件包与十库预检)
 29. [纯自研线与衍生产品不混用](#纯自研线与衍生产品不混用)
-30. [结论](#结论)
+30. [加载器标签与版本 JSON 不一致时当场拒绝](#加载器标签与版本-json-不一致时当场拒绝)
+31. [结论](#结论)
 
 ## 引言
 
@@ -3544,6 +3545,41 @@ JVM 根本没起——`attempt` 在 `boot_android` 的十库预检里就返回�
 `CheckedTextView` 要等渲染完才进树（有时得再 dump 一次）；`input text` 在 MIUI 自带输入法下
 **进不了 WebView 的输入框**，硬件键码能进，但字母会被转成拼音（打出来是「发bric64」），
 数字键码 `KEYCODE_1..9`（8..16）是按 ASCII 原样落的——所以实例名用数字。
+
+## 加载器标签与版本 JSON 不一致时当场拒绝
+
+实例卡片上的加载器名是 `create_instance` 记下的，**不是安装回执**。两处会让它和真实要启动的那份版本
+JSON 脱钩：
+
+- `src-tauri/src/lib.rs:6889-6892` 的回落：`launch_version_id` 为空时，启动用的 `version_id` 取
+  `minecraft_version`，于是拿到的是原版那份 JSON；
+- `src-tauri/src/packs.rs:436`：导入 `.mrpack` 之后把 `loader`/`loader_version` 写进去，同时把
+  `launch_version_id` 显式置成 `None`——而 `packs.rs` 全文没有一处往 `versions/` 写 profile
+  （`grep -n versions src-tauri/src/packs.rs` 空回执）。
+
+后果不是崩溃，是**假回执**：点进程内启动会出一屏原版画面，卡片还挂着「Forge」，看的人会把这屏当成
+「Forge 装好了」。2027-01-02 真机就误判过一次，所以安卓线现在在起 JVM 之前先读那份 JSON：
+
+```
+若 instance.loader ∈ {fabric, legacyfabric, forge, neoforge, optifine, cleanroom}
+且 mainClass == "net.minecraft.client.main.Main"
+且 JSON 里没有 tweakers / tweakClass
+→ 不启动，报错写明查过哪个文件、mainClass 是什么、该去哪一页装
+```
+
+`profile_conflicts_with_loader()`（`src-tauri/src/lib.rs:6066`）只看入口类，是因为这六种加载器装好之后都会
+改掉入口：Fabric 是 `net.fabricmc.loader.impl.launch.knot.KnotClient`，现代 Forge/NeoForge 是
+`cpw.mods.bootstraplauncher.BootstrapLauncher`（1.7.10 那代是 `net.minecraft.launchwrapper.Launch`），
+Cleanroom 与 OptiFine 也各自换入口。**LiteLoader 与 LabyMed 不改入口、只挂 tweak**，所以 `tweakers`
+非空或文本里出现 `tweakClass` 时一律放行——否则这两条线会被这条判定误封在门外。用例
+`vanilla_entry_with_loader_label_is_a_conflict` 把六种加载器、原版实例、以及 liteloader+tweak 这三类
+都钉住了。
+
+这条改动只解决「标签与文件不一致还不吭一声」。它**不**证明加载器安装能成：Forge 26.4.1 / 68.0.4 那轮的
+画面回执（计划行 `mainClass net.minecraftforge.bootstrap.ForgeBootstrap` + 主菜单 `Forge Beta 68.0.4
+(2 mods loaded)`）是另一件事，判据在那一条里；NeoForge 与 OptiFine 仍未在这台手机上出过画面。
+另一半遗留也没动：加载器产物 sha1 校验失败时仍然不写版本清单，用户只能重装一遍加载器
+（见「Forge 装完了却起原版」那一节的修复过程）。
 
 ## 结论
 
