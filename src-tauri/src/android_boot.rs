@@ -717,6 +717,12 @@ fn boot_body(
     };
     steps.push(format!("③类加载器 ✓ {} 个 jar", classpath.len()));
 
+    // ③.5 JPMS 普查。Forge / NeoForge 的 securejarhandler 在 `UnionFileSystem` 静态块里
+    // `Class.forName("jdk.nio.zipfs.ZipPath")`，真机抛 CNFE；而 `--add-modules=jdk.zipfs`
+    // 当场不致命（不存在的模块是启动期 fatal 的），说明「模块在不在镜像里」与
+    // 「这个加载器看不看得见」是两件事。这一段只量证据，不改变启动结果。
+    steps.push(jpms_census(&mut env, &loader));
+
     // ④ Class.forName(mainClass, false, loader)。initialize=false：先把「类在不在」和
     // 「静态块跑不跑得起来」分开，后者是下一步 main 里的事。
     let name = match env.new_string(main_class) {
@@ -910,6 +916,183 @@ fn build_loader<'a>(
     Ok(loader)
 }
 
+/// ③.5 JPMS 普查：**只读反射，不改启动结果**。要分清两件被混在一起说的事——
+/// 「`jdk.zipfs` 这个模块在不在 boot 层」和「我们的加载器看不看得见 `jdk.nio.zipfs.ZipPath`」。
+/// `--add-modules` 是启动器（`libjli`）解析的选项，`JNI_CreateJavaVM` 只吃 JVM 级选项，而我们这里
+/// `ignore_unrecognized = 1`，所以那两轮注入的 `--add-modules=jdk.zipfs` 很可能被静默丢掉过。
+/// 四种加载器逐个 `Class.forName` + boot 层名单，一次把这两种可能分开。
+#[cfg(target_os = "android")]
+fn jpms_census<'a>(env: &mut jni::JNIEnv<'a>, loader: &jni::objects::JObject<'a>) -> String {
+    use jni::objects::{JObject, JValue};
+
+    let boot = match env
+        .call_static_method(
+            "java/lang/module/ModuleLayer",
+            "boot",
+            "()Ljava/lang/module/ModuleLayer;",
+            &[],
+        )
+        .and_then(|value| value.l())
+    {
+        Ok(value) => value,
+        Err(_) => {
+            let _ = env.exception_clear();
+            return "③.5 JPMS ✗ 取不到 boot 层".to_string();
+        }
+    };
+    if boot.is_null() {
+        return "③.5 JPMS ✗ boot 层为 null".to_string();
+    }
+    let mut notes: Vec<String> = Vec::new();
+
+    // boot 层里模块的总数，以及名字含 "zip" 的那几个（`jdk.zipfs` 在不在，这一句就够）。
+    let mut zip_names: Vec<String> = Vec::new();
+    let total = match env
+        .call_method(&boot, "modules", "()Ljava/util/Set;", &[])
+        .and_then(|value| value.l())
+    {
+        Ok(set) if !set.is_null() => {
+            let size = env
+                .call_method(&set, "size", "()I", &[])
+                .and_then(|value| value.i())
+                .unwrap_or(-1);
+            let _ = env.exception_clear();
+            if let Ok(iter) = env
+                .call_method(&set, "iterator", "()Ljava/util/Iterator;", &[])
+                .and_then(|value| value.l())
+            {
+                for _ in 0..size.max(0) {
+                    let more = env
+                        .call_method(&iter, "hasNext", "()Z", &[])
+                        .and_then(|value| value.z())
+                        .unwrap_or(false);
+                    let _ = env.exception_clear();
+                    if !more {
+                        break;
+                    }
+                    let module = match env
+                        .call_method(&iter, "next", "()Ljava/lang/Object;", &[])
+                        .and_then(|value| value.l())
+                    {
+                        Ok(value) => value,
+                        Err(_) => {
+                            let _ = env.exception_clear();
+                            break;
+                        }
+                    };
+                    let name = env
+                        .call_method(&module, "getName", "()Ljava/lang/String;", &[])
+                        .and_then(|value| value.l())
+                        .ok()
+                        .map(|value| string_of(env, &value));
+                    let _ = env.exception_clear();
+                    if let Some(name) = name {
+                        if name.contains("zip") {
+                            zip_names.push(name);
+                        }
+                    }
+                }
+            }
+            size
+        }
+        _ => {
+            let _ = env.exception_clear();
+            -1
+        }
+    };
+    notes.push(format!("boot 层模块 {total} 个，含 zip 的 [{}]", zip_names.join(", ")));
+
+    // 同一个类名在四种加载器下的可见性：boot（parent 传 null）、platform、system、我们的 loader。
+    let class_name = match env.new_string("jdk.nio.zipfs.ZipPath") {
+        Ok(value) => value,
+        Err(_) => return "③.5 JPMS ✗ 类名转字符串失败".to_string(),
+    };
+    for (label, candidate) in visible_loaders(env, loader) {
+        let seen = env.call_static_method(
+            "java/lang/Class",
+            "forName",
+            "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;",
+            &[(&class_name).into(), JValue::Bool(0), (&candidate).into()],
+        );
+        let mut failed = matches!(&seen, Err(_));
+        if let Ok(value) = seen {
+            match value.l() {
+                Ok(obj) if !obj.is_null() => {}
+                _ => failed = true,
+            }
+        }
+        if failed {
+            let (chain, _) = take_throwable(env);
+            notes.push(format!(
+                "{label}✗{}",
+                if chain.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{}）", chain.chars().take(120).collect::<String>())
+                }
+            ));
+        } else {
+            notes.push(format!("{label}✓"));
+        }
+    }
+    let line = notes.join(" / ");
+    println!("[aurora-boot] JPMS 普查：{line}");
+    format!("③.5 JPMS {line}")
+}
+
+/// 普查要试的四种加载器。`getPlatformClassLoader` / `getSystemClassLoader` 取不到时用 null 占位，
+/// 描述符里的 ClassLoader 参数允许 null（= boot 加载器）。
+#[cfg(target_os = "android")]
+fn visible_loaders<'a>(
+    env: &mut jni::JNIEnv<'a>,
+    ours: &jni::objects::JObject<'a>,
+) -> Vec<(&'a str, jni::objects::JObject<'a>)> {
+    use jni::objects::JObject;
+
+    let mut out: Vec<(&str, JObject)> = Vec::new();
+    out.push(("boot ", JObject::null()));
+    out.push((
+        "platform ",
+        env.call_static_method(
+            "java/lang/ClassLoader",
+            "getPlatformClassLoader",
+            "()Ljava/lang/ClassLoader;",
+            &[],
+        )
+        .and_then(|value| value.l())
+        .unwrap_or_else(|_| {
+            let _ = env.exception_clear();
+            JObject::null()
+        }),
+    ));
+    out.push((
+        "system ",
+        env.call_static_method(
+            "java/lang/ClassLoader",
+            "getSystemClassLoader",
+            "()Ljava/lang/ClassLoader;",
+            &[],
+        )
+        .and_then(|value| value.l())
+        .unwrap_or_else(|_| {
+            let _ = env.exception_clear();
+            JObject::null()
+        }),
+    ));
+    // 同一个对象再拿一个句柄（不是新建局部引用），只是为了让四种加载器在同一个 Vec 里同构。
+    out.push(("我们的 ", unsafe { JObject::from_raw(ours.as_raw()) }));
+    out
+}
+
+/// JString → Rust String，取不到给空串（普查里它只用于比对与打印，不该让任何一步失败）。
+#[cfg(target_os = "android")]
+fn string_of(env: &mut jni::JNIEnv, value: &jni::objects::JObject) -> String {
+    let as_string: &jni::objects::JString = value.into();
+    env.get_string(as_string)
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
 #[cfg(target_os = "android")]
 fn find_main<'a>(
     env: &mut jni::JNIEnv<'a>,
@@ -951,7 +1134,7 @@ fn find_main<'a>(
     Ok(method)
 }
 
-/// 取走挂着的异常，返回「cause 链」和「最深那一环的栈帧前 5 条」。
+/// 取走挂着的异常，返回「cause 链」和「最深那一环的栈帧（逐帧另起行打印，回执里只留前三帧）」。
 /// 反射调用套的是 InvocationTargetException，它的 toString 只有类名，真错在 cause 上；
 /// LWJGL 的加载失败又要再多剥一层（ExceptionInInitializerError → UnsatisfiedLinkError）。
 #[cfg(target_os = "android")]
@@ -1004,7 +1187,11 @@ fn throwable_text(env: &mut jni::JNIEnv, throwable: &jni::objects::JObject) -> S
     text
 }
 
-/// 栈帧取最深那一环的前 5 条——`Caused by` 的头一帧才是该改代码的地方。
+/// 栈帧取最深那一环：**逐帧另起行打印**，回执里只留前三帧 + 总深度。
+/// 为什么不再把一长串帧塞进同一行：logcat 单行约 4 KB 就截，而真正该改代码的是
+/// `Caused by` 之后第 2～6 帧（静态块的那个调用方），它们排在「④主类 ✗ … → 堆栈 …」
+/// 这行的末尾，5 帧 + 截断的组合正好把最有用的那几条吃掉。2027-01-02 那轮
+/// `jdk.nio.zipfs.ZipPath` 的 CNFE 就是这么看不见调用方的。
 #[cfg(target_os = "android")]
 fn throwable_frames(env: &mut jni::JNIEnv, throwable: &jni::objects::JObject) -> String {
     use jni::objects::JObjectArray;
@@ -1025,15 +1212,22 @@ fn throwable_frames(env: &mut jni::JNIEnv, throwable: &jni::objects::JObject) ->
         }
     };
     let array: &JObjectArray = (&array).into();
-    let count = env.get_array_length(array).unwrap_or(0).min(5);
-    let mut out = Vec::new();
-    for index in 0..count {
+    let total = env.get_array_length(array).unwrap_or(0).max(0);
+    let limit = total.min(16);
+    let mut out: Vec<String> = Vec::with_capacity(limit as usize);
+    for index in 0..limit {
         if let Ok(element) = env.get_object_array_element(array, index) {
-            out.push(throwable_text(env, &element));
+            let text = throwable_text(env, &element);
+            println!("[aurora-boot] 堆栈 {}/{} {text}", index + 1, total);
+            out.push(text);
         }
     }
     let _ = env.exception_clear();
-    out.join(" · ")
+    if out.is_empty() {
+        return String::new();
+    }
+    let head: Vec<&str> = out.iter().take(3).map(String::as_str).collect();
+    format!("[共 {total} 帧] {}", head.join(" · "))
 }
 
 /// 随 APK 装的那两颗原生库（`liblwjgl.so` / `libSDL3.so`）从哪儿取。
