@@ -14,10 +14,11 @@
 3. [核心组件](#核心组件)
 4. [架构总览](#架构总览)
 5. [详细组件分析](#详细组件分析)
-6. [依赖关系分析](#依赖关系分析)
-7. [性能考量](#性能考量)
-8. [故障排查指南](#故障排查指南)
-9. [结论](#结论)
+6. [安卓线：安装器跑在进程内 JVM 里](#安卓线安装器跑在进程内-jvm-里)
+7. [依赖关系分析](#依赖关系分析)
+8. [性能考量](#性能考量)
+9. [故障排查指南](#故障排查指南)
+10. [结论](#结论)
 
 ## 简介
 
@@ -403,6 +404,73 @@ flowchart TD
 
 - [loaders.rs:700-780](../../src-tauri/src/loaders.rs#L700-L780)
 - [loaders.rs:1270-1307](../../src-tauri/src/loaders.rs#L1270-L1307)
+
+## 安卓线：安装器跑在进程内 JVM 里
+
+桌面这一侧是 `find_java(..., 8)` 起一个外部 `java -jar` 跑官方安装器。APK 里这条走不通：机器上没有可 exec 的系统 Java，而 `posix_spawn` 那一步（bionic 是 vfork 语义，父子共用同一张信号表）会把**父进程**的 `SIGSEGV` 处置打回 `SIG_DFL`——这笔账记在安卓仓 README 的「一开 JIT 就段错误」里。所以安卓线换成：**把安装器的 processor 主类加载进已经跑起来的进程内 JVM，逐步骤反射调用**，跑完按 profile 的 `outputs` 声明校验产物。
+
+| 事项 | 桌面 | 安卓 |
+| --- | --- | --- |
+| 谁跑安装器 | 外部 `java -jar`（见上文 `find_java(..., 8)`） | 进程内 JVM 反射调用 processor（[loaders.rs:833](../../src-tauri/src/loaders.rs#L833)） |
+| 「装完了」的判据 | 安装器退出码 + 版本 JSON 在不在 | 逐条 `outputs` 的 sha1 比对（[loaders.rs:989](../../src-tauri/src/loaders.rs#L989)），过了才写 `launch_version_id`（[loaders.rs:1620](../../src-tauri/src/loaders.rs#L1620)） |
+| 版本清单缺的库 | 安装器自己下 | `prefetch_missing_libraries`（[launch.rs:1481](../../src-tauri/src/launch.rs#L1481)）先补齐再启动 |
+
+```mermaid
+sequenceDiagram
+    participant UI as 界面（安装包 → Forge）
+    participant L as loaders::install
+    participant P as 进程内 JVM
+    participant FS as 实例目录
+    UI->>L: 安装到实例（版本 26.4.1 / 68.0.4）
+    L->>FS: 落安装器 jar + libraries（缺库先 prefetch）
+    L->>P: 反射调 processor 主类，逐步骤替换 token
+    P-->>L: 步骤返回 + 耗时（耗时只当参考）
+    L->>FS: 读产物算 sha1（file_sha1 流式）
+    alt sha1 == profile.outputs 期望值
+        L->>FS: 写入 versions/<id>-forge-<x>.json
+        L->>L: 写 launch_version_id → 启动计划切到 ForgeBootstrap
+    else 不等 / 读不出来
+        L-->>UI: 产物校验 ✗（logcat + 安装日志都留一行）
+        Note over L: 不写 launch_version_id —— 这条静默回落原版的路还没修
+    end
+```
+
+### 2027-01-02 修掉的一笔：期望哈希带上了 JSON 引号
+
+**症状**——真机上 Forge 68.0.4 给 26.4.1 打补丁那一步跑完了（1351 条补丁、产物 85,473,380 B），界面却只留一句 `产物校验 ✗`；再点进程内启动，起的还是原版。**根因**两笔：
+
+1. 期望哈希取的是 `sha_token.to_string()`，serde_json 的 `Value::to_string()` 输出**序列化结果**，`"{PATCHED_SHA}"` 于是带着首尾那对字面 `"` 进替换，比对的是 `"f665d229…"` 与 `f665d229…`——永远不等。修法：取字符串值本身（`as_str`），首尾单/双引号一起裁。
+2. 校验失败后 `launch_version_id` 不写，启动链**静默回落原版**，没有任何一处说「这次起的是原版不是 Forge」。这一条仍待补一句明确拒绝。
+
+顺带删掉一条被真机否掉的推断：原先写「耗时个位数秒说明工具没走完写盘」，而真机 4.4 s 就跑完了这 1351 条补丁、产物逐字节正确——耗时只当参考，判据只有哈希。
+
+**回执**（真机 logcat 原文，2027-01-02）：
+
+```
+产物校验 ✓ forge-26.4.1-68.0.4-client.jar sha1 f665d229b83c07c8dea0ea784d7de6c609c7ce2d
+写入版本清单：/data/user/0/com.aurora.launcher/instances/-----7876-1798820864/game/versions/26.4.1-forge-68.0.4/26.4.1-forge-68.0.4.json
+计划：mainClass net.minecraftforge.bootstrap.ForgeBootstrap · 要求 Java 25 · jar 107 条（缺 0）· natives 可解压 0 个（缺原生包 0）· 游戏参数 22 个 · 资源 已就绪 · natives 目录 /data/user/0/com.aurora.launcher/instances/-----7876-1798820864/game/natives/26.4.1-forge-68.0.4
+```
+
+### 还没过去的那道门（截至本轮，别和「安装器跑通了」混着说）
+
+装完之后**屏幕上没有画面**。⑥调用抛的是：
+
+```
+【Java 链】… → ③类加载器 ✓ 107 个 jar → ④主类 另有其人 ✓（我们的加载器：false） → ⑤main 方法 ✓ → ⑥调用 ✗
+java.lang.reflect.InvocationTargetException ← java.lang.reflect.InvocationTargetException
+  ← java.lang.ExceptionInInitializerError ← java.lang.RuntimeException:
+  java.lang.ClassNotFoundException: jdk.nio.zipfs.ZipPath
+```
+
+即 securejarhandler 的 `UnionFileSystem` 静态块要 JDK 的 zipfs 类。三种解释已经做过实验排掉：模块不在镜像里（`--add-modules=<不存在>` 是启动期 fatal 的，注入 `--add-modules=jdk.zipfs` 没 fatal）、注入通道没生效（同轮 `JVM 档位：[-Xlog:module=info] 来源=属性` 与 `java.vm.info` 都跟着变）、`-D` 属性没下发。当前假设是第四种：`--add-modules` 归 `libjli` 解析，`JNI_CreateJavaVM` 只吃 JVM 级选项，而这里 `ignore_unrecognized = 1`，所以那两轮注入很可能被静默丢掉。
+
+为这一步加了两件取证工具，都是只印证据、不改行为：
+
+- **③.5 JPMS 普查**（[android_boot.rs:925](../../src-tauri/src/android_boot.rs#L925)）：boot 层模块总数 + 名字含 `zip` 的模块 + `jdk.nio.zipfs.ZipPath` 在 boot / platform / system / 我们的 `URLClassLoader` 四种加载器下的可见性。「模块在不在」和「这个加载器看不看得见」是两件事，必须分开量。
+- **栈帧逐帧另起行**（[android_boot.rs:1196](../../src-tauri/src/android_boot.rs#L1196)）：原来只取前 5 帧又塞在同一行里，logcat 单行约 4 KB 截断，正好把 `Caused by` 之后第 2～6 帧——也就是该改代码的那几帧——吃掉。
+
+另有一笔独立的操作提示：一个进程只能有一个 JVM，**装完加载器不把启动器划掉重开就直接启动**，复用的是安装期间那个 VM，里面没有 `-Duser.dir`，表现为 `AccessDeniedException: /`（安卓应用进程的 CWD 是 `/`）。
 
 ## 依赖关系分析
 

@@ -121,12 +121,26 @@ MC 26.4 的 Vulkan 后端把 `currentExtent` 与 `currentTransform` 原样拿去
 
 目击者原本用「调用返回了没有」判断信号是否致命，于是给本来会被 HotSpot 自己修掉的轮询缺页补了一发 `_exit(139)`——round D 那 22 次「崩」其实是启动器自己杀的。改成看「交回原 handler 前后 pc 有没有被挪走」，并把可恢复信号与真段错误**分开计数**，另加 `debug.aurora.witness=0` 整档关掉。
 
+### Forge 装完了却起原版：校验门把自己算出的期望哈希判成不等
+
+- **症状**：真机上 Forge 68.0.4 给 26.4.1 打补丁那一步确实跑完了（binarypatcher 1351 条补丁、产物 85,473,380 B），装完再点进程内启动，启动计划那行却还是原版的 `net.minecraft.client.main.Main`。界面只留一句 `产物校验 ✗`，看不出「装没装上」。
+- **根因**：期望哈希取的是 `sha_token.to_string()`——serde_json 的 `Value::to_string()` 输出的是**序列化结果**，于是 `"{PATCHED_SHA}"` 这个 token 变成 16 个字符、替换完首尾各留一个字面 `"`。`f665d229…` 和 `"f665d229…"` 永远不等。第二笔更坏：校验失败之后 `launch_version_id` 不写，启动链**静默回落原版**，没有任何一处说「这次起的是原版不是 Forge」。
+- **修法**：取字符串值本身（`as_str`）再替换，首尾的单/双引号一起裁掉；顺带删掉「耗时个位数秒就是没跑完」那条推断——它已被这颗逐字节相同的 sha1 否掉，判据只剩哈希。另外把产物校验、写入版本清单两条结论打进 logcat，别只留在会消失的 toast 里。
+- **回执**（2027-01-02 真机 logcat 原文）：
+  ```
+  产物校验 ✓ forge-26.4.1-68.0.4-client.jar sha1 f665d229b83c07c8dea0ea784d7de6c609c7ce2d
+  写入版本清单：/data/user/0/com.aurora.launcher/instances/-----7876-1798820864/game/versions/26.4.1-forge-68.0.4/26.4.1-forge-68.0.4.json
+  计划：mainClass net.minecraftforge.bootstrap.ForgeBootstrap · 要求 Java 25 · jar 107 条（缺 0）· natives 可解压 0 个（缺原生包 0）· 游戏参数 22 个 · 资源 已就绪 · natives 目录 /data/user/0/com.aurora.launcher/instances/-----7876-1798820864/game/natives/26.4.1-forge-68.0.4
+  ```
+- **但这条还没到终点**：计划切到 Forge 之后**屏幕上没有画面**。死在 ⑥调用，链是 `InvocationTargetException ← ExceptionInInitializerError ← RuntimeException: ClassNotFoundException: jdk.nio.zipfs.ZipPath`——securejarhandler 的 `UnionFileSystem` 静态块要 JDK 的 zipfs 类。这一条单独记在[已知限制](#已知限制)，别和「安装器跑通了」混着说。
+
 ### 其余几条一次性修掉的
 
 - **进程内 JVM 的 `java.io.tmpdir` 指回实例目录**，JNA 的临时产物不再落在不可写的地方；`.mrpack` 交接改流式写、逐块收局部引用，启动结论要活过进程（`f70edc4` / `7829c8e`）。
 - **渲染自测谎报 0 个扩展**：GL 扩展要按 GLES3 索引枚举（`glGetStringi`），旧写法在 GLES 上下文上必然读到空（`768a3ae`）。
 - **32 位少扫了系统库目录**：armv7 也要带 `/system/lib` 与 `/vendor/lib`，且注释里不许写没核对过的 linker 说法（`31eae9f`）。
 - **盯两秒屏幕就变幻灯片**：`inactivityFpsLimit` 默认 `afk`，见上面那条低负载预设。
+- **安卓线与桌面线在外部服务侧分不开人**：`launcher_user_agent()` 原来固定输出 `AuroraLauncher/CARGO_PKG_VERSION`，四段小版本期间 `CARGO_PKG_VERSION` 停在大版本不动，登记说的是「版本号随发布更新」而实际发不出去，且两条线在 MCIM 镜像看来是同一个客户端。现在取 `build_version()`（CI 注入的 tag 全量版本，本地构建回落），安卓构建在斜杠后追加 `(Android; +安卓仓地址)`——斜杠前的名字仍是 `AuroraLauncher`，镜像按名字放行不受影响。口径已按代码实际写的补登记在 [mcim-rust-api issue #12](https://github.com/mcmod-info-mirror/mcim-rust-api/issues/12)：接镜像的只有 `/modrinth/v2/search`、`/curseforge/v1/mods/search` 与 `POST /translate/curseforge` 三个接口，项目详情、文件列表与 jar 本体都不经镜像。
 
 ## 踩到了什么坑
 
@@ -217,7 +231,7 @@ cd src-tauri\gen\android
 
 ## 自研内容
 
-下面这些**没有可抄的上游**，是本项目一行行写出来的（全部 MIT；行数按 2027-01-01 实点）：
+下面这些**没有可抄的上游**，是本项目一行行写出来的（全部 MIT；行数按 2027-01-02 实点）：
 
 - **触屏 → SDL 注入层** `src-tauri/src/android_input.rs` **1,870 行 / 17 个单元测试**：`SDL_Event` 的 128 字节联合体与七类事件的字段偏移、三条状态通道的同时喂入、绝对 + 相对双写、27 条动作目录与分组、34 个候选绑定、覆盖表 JSON 往返（只存与默认不同的条目）、坏条目丢弃而不是整份失效、摇杆向量到方向的死区折算、按住集合差分、拖动步长钳制与余数累积、`SDL_malloc` 文本所有权交接、窗口抓取状态按位打包给浮层，以及 16 个 JNI 入口。
 - **屏上按键层** `src-tauri/gen/android/app/src/main/java/com/aurora/launcher/AuroraInputOverlay.kt` **1,142 行**：单个自绘 `View` 盖在 `SDLSurface` 之上（不引第三方控件库），两种模式的按钮几何与缩放、多点触控分流（摇杆 / 转视角 / 拖光标 / 双指滚轮各认一个 pointerId）、`nativeWindowSize()` 实测值换算 View → 窗口像素、操作面板与选键对话框、聊天 / 指令输入框与常用指令预设、常驻诊断行，以及开界面自动换档 + 焦点守卫。
@@ -225,14 +239,15 @@ cd src-tauri\gen\android
   | 文件 | 行数 | 自研点 |
   | --- | --- | --- |
   | `src-tauri/src/android_runtime.rs` | 1,477 | 设备能力探针（SELinux / W^X / ABI / API level / dlopen 真实行为）、JRE 组件包下载与校验、dlopen 预检的不动点迭代 |
-  | `src-tauri/src/android_boot.rs` | 1,729 | `dlopen libjvm.so` + `JNI_CreateJavaVM`（含 `sys_props` 全量下发、LWJGL 属性层、Vulkan 垫片的装载与回退、内置 `launchMechanism=FORK`、低负载 `options.txt` 预设、JIT 档位） |
+  | `src-tauri/src/android_boot.rs` | 2,033 | `dlopen libjvm.so` + `JNI_CreateJavaVM`（含 `sys_props` 全量下发、LWJGL 属性层、Vulkan 垫片的装载与回退、内置 `launchMechanism=FORK`、低负载 `options.txt` 预设、JIT 档位） |
   | `src-tauri/src/android_crash_witness.rs` | 1,302 | 原生侧崩溃目击者：寄存器读取按架构分（aarch64 `mcontext_t` vs armv7 `sigcontext`），把崩溃点还原成「哪颗 `.so` + 文件偏移」并原样串接上一个 handler，另含 `aurora-sigwatch` 处置看守线程 |
   | `src-tauri/src/handoff.rs` | 786 | `.mrpack` 导出、`content://` 转发、`ACTION_VIEW` 交接给外部运行层 |
   | `src-tauri/src/android_renderer.rs` | 726 | 六个渲染档位的数据表与回退顺序（Mesa Zink / Turnip / llvmpipe / ANGLE / GL4ES） |
   | `src-tauri/src/android_gl.rs` | 693 | 「渲染自测」：Rust 自己握 EGL 上下文把颜色真正上屏几帧，用来把「这台机器有没有可用的 GL」和「游戏起不起得来」分成两件事量 |
   | `src-tauri/src/android_sdl.rs` | 158 | `SDL_main` 的落点，游戏 boot 跑在 SDL 的 SDLThread 上 |
   | `SdlMinecraftActivity.kt` | 197 | 只填 SDL 的四个钩子（库顺序、入口函数名、Surface 由父类建、方向钉死）+ 16 个 JNI 声明与注入层挂载 |
-- **前端与后端**：`src-tauri/src/` 30 个文件 / **39,253 行**，桌面 `cargo test` 全绿才出包（254 passed / 5 ignored，其中包含安卓线的映射与启动链测试）。界面是 React 19 自写，无 UI 框架。
+- **加载器安装跑在进程内 JVM 里**：`loaders.rs` 的 `install_with_inproc_java`——把 Forge / NeoForge 安装器的 processor 主类加载进已经起来的 JVM、逐步骤反射调用，跑完按 profile `outputs` 声明的 sha1 校验产物，全程不 exec Java。上游没有可抄的等价物：官方安装器要外部 `java -jar`，安卓那几家（FCL / Zalith / Amethyst）走的是内嵌外部运行层，本仓库既不搬它们的代码也不内嵌它们的产物（界线见[来源与许可](#来源与许可)）。配套的 **③.5 JPMS 普查** 与 **异常栈逐帧另起行打印** 也是为这一步现写的（在 `android_boot.rs`）。
+- **前端与后端**：`src-tauri/src/` 30 个文件 / **41,070 行**，桌面 `cargo test` 全绿才出包（254 passed / 5 ignored，其中包含安卓线的映射与启动链测试）。界面是 React 19 自写，无 UI 框架。
 - **构建脚本**：`scripts/` 下的原生层打包与运行层索引脚本（`lwjgl-core-pack.sh` / `libffi-pack.sh` / `vma-pack.sh` / `flite-stub-pack.sh` / `vk-surface-pack.sh` / `android-natives-pack.sh` / `jre-pack.py`），每颗产出后自带符号与依赖自检。
 - **文档**：`docs/wiki/` 101 篇实现文档，其中安卓那条链单独一页（见[文档与 Wiki](#文档与-wiki)）。
 
@@ -252,8 +267,10 @@ cd src-tauri\gen\android
 - 横屏是「钉死」而不是「跟随」：手机倒过来拿时画面不会跟过去——这与 swapchain 真的能重建之前能做到的上限一致。
 - Vulkan Surface 垫片里除了 transform 那部分之外还有 extent 重写，**已经用一轮三档 A/B 钉死必需的是哪一半**：同一个包（对照包 `111676b2…1fb4`，`.text` 与导出符号与出厂那份逐字节相同）用设备属性 `debug.aurora.vksurf` 现场切 `off` / `xform` / `full`。`off` 一个字段都不动 → 画面整层转 90° 再压扁，游戏层带着 `toDisplayTransform={ scale x=2.1733 y=0.4601 }`；`xform` 只钉 transform → 主菜单正了且这一行不再出现；`full` 再加 extent 交换 → 与 `xform` 首帧 RGB 均值差 0.1 以内。所以**必需的是 transform 那半，extent 交换不必要**，出厂默认就是 `MODE_XFORM`。没算干净的两笔也写在主文档里：`geom()` 的 grep 窗口太窄没截到 `geomBufferSize`，`vkCreateSwapchainKHR` 仍然没包。
 - **26.3 及以前那一代进不去，缺的是两样不是一样**：那版 JSON 用 `org.lwjgl:lwjgl-glfw`，Java 侧一定要 dlopen 到一颗 bionic 的 `libglfw.so`（本仓库至今没有——全树 `libglfw*` 实测零命中；MC 1.19.2 的字节码引用了 48 个 `glfw*` 入口点，LWJGL 3.3.1 的 `GLFW` 类还要一次性填 37 个函数指针字段），而它建上下文要的是**桌面 GL** 入口点——这颗 GPU 在 EGL 上请求桌面 GL 3.3 core 直接回 `EGL_BAD_ATTRIBUTE`，只有 glvnd+Mesa（zink / turnip / llvmpipe）或 gl4es 这类翻译层顶得住，ANGLE 与系统 GLES 都不行。卡的**不是** Java：索引里 `21.0.13.1` 双 ABI 早就在，`installed_java_home` 按 `major >= required` 挑最小那份。现在启动链会先探再报：探到 glfw 就下发 `org.lwjgl.glfw.libname`（值是真正 dlopen 成功那一个，不是候选表里第一个），缺哪样就把「查过哪几个位置 / 这一档只发 GLES」原样写进拒绝理由，不再让游戏抛一份看不懂的 `UnsatisfiedLinkError`。
-- **加载器实例（Fabric / Forge / NeoForge / OptiFine）在安卓上各差不同的东西，别混着说**。这轮补的是共同的那一块：`AndroidPlan.jvm_args` 把版本 JSON `arguments.jvm` 折成进程内 JVM 的 `JavaVMOption`（`-cp` 换成 `URLClassLoader` + `-Djava.class.path`——`fabric-loader-0.20.1.jar` 的 `Knot.class` 常量池里确实读这个属性；`-Xmx`/`-Xms` 挡掉不让版本 JSON 抬高堆上限；`-p`/`--add-opens` 这类带值旗标折成 `=` 一条；值里带空格的 `-DFabricMcEmu= net.minecraft...` 整串留着）。按实测：**Fabric 是唯一现在就有版本可装的**——`meta.fabricmc.net` 对 26.4.1 回 200，loader 0.20.1 stable，7 个纯 Java 库 0 个 natives，3 条 JVM 参数无 JPMS，而 `install_fabric_profile` 本来就不需要 Java；**Forge / NeoForge 差两道**（官方安装器要 exec Java 跑 processors，APK 里做不到；且本机那两份 JSON 是 1.16.5 / 1.20.1，属 GLFW 那一代）；**OptiFine 最新只到 26.3**（BMCLAPI `optifine/versionList` 511 条实测），同样卡在 glfw 闸门。`-javaagent` 在 `JNI_CreateJavaVM` 下挂不挂得上还没验过，遇到就在计划里明说。
+- **加载器实例（Fabric / Forge / NeoForge / OptiFine）在安卓上各差不同的东西，别混着说**。这轮补的是共同的那一块：`AndroidPlan.jvm_args` 把版本 JSON `arguments.jvm` 折成进程内 JVM 的 `JavaVMOption`（`-cp` 换成 `URLClassLoader` + `-Djava.class.path`——`fabric-loader-0.20.1.jar` 的 `Knot.class` 常量池里确实读这个属性；`-Xmx`/`-Xms` 挡掉不让版本 JSON 抬高堆上限；`-p`/`--add-opens` 这类带值旗标折成 `=` 一条；值里带空格的 `-DFabricMcEmu= net.minecraft...` 整串留着）。按实测：**Fabric 是唯一现在就有版本可装的**——`meta.fabricmc.net` 对 26.4.1 回 200，loader 0.20.1 stable，7 个纯 Java 库 0 个 natives，3 条 JVM 参数无 JPMS，而 `install_fabric_profile` 本来就不需要 Java；**Forge / NeoForge 那两道已经过了第一道**：安装器不再需要 exec Java——processor 直接跑在进程内 JVM 里，26.4.1 / 68.0.4 的产物 sha1 与宿主逐字节相同（`f665d229…`，见[修复了哪些问题](#修复了哪些问题)），版本清单和 `launch_version_id` 都写进去了，启动计划那行也真的换成 `net.minecraftforge.bootstrap.ForgeBootstrap`。**卡住的是第二道，在 JPMS 不在安装器**：securejarhandler 的 `UnionFileSystem` 静态块 `Class.forName("jdk.nio.zipfs.ZipPath")` 抛 CNFE，所以 Forge 实例今天的诚实话是**装得上、起不来、屏幕上没有画面**。另：本机那两份 Forge / NeoForge JSON 是 1.16.5 / 1.20.1，属 GLFW 那一代，卡的是原生层不是安装器；**OptiFine 最新只到 26.3**（BMCLAPI `optifine/versionList` 511 条实测），同样卡在 glfw 闸门。`-javaagent` 在 `JNI_CreateJavaVM` 下挂不挂得上还没验过，遇到就在计划里明说。
 - **test23 真机回执：Fabric 0.20.1 在这台手机上装成了、加载器的 16 条 JVM 参数也确实进了进程内 JVM，但没有画面**。装是走真 UI 装上的（`已安装 fabric 0.20.1，版本 fabric-loader-0.20.1-26.4.1`，全程不 exec Java）；起则在十库预检就判死——`包不完整：缺 libjnidispatch.so`，往回倒有两根因都在启动器这边：① 进程内启动整条链绕开了 `launch::prepare()`，而安卓装加载器只落清单 + profile 自己的 7 个库，原版的 67 个库（gson / oshi / azure-json…）一个都没下，真机回执是 `jar 8 条（缺 67）`；② 组件包那颗 4.5 MB 的 zip 只有一个活源，却被共用的 45 s 整体超时掐断（同一台手机 `curl` 拉它用 120 s / 37,951 B/s），而 `fetch_first` 只报最后一条错，真机看到的是拆仓后早已 404 的 Gitee 仓库副本。t24 补的就是这两条（`prefetch_missing_libraries` + 慢源专用 600 s 客户端 + 每个候选都报 + 只留活源）。顺带一条被真机否掉的注释：原版 26.4.1 自己就带 12 条 `arguments.jvm`，「原版实例是空的」不成立。另：同实例 5404 个资源对象共 485 MB 用 6 分 28 秒下完——慢的只有我们自己那台分发站，实例目录隔离导致每个实例重来一遍才是更大的那笔。
+- **t24 真机回执：Fabric 26.4.1 的主菜单第一次上屏，进世界仍未验**。同一台机、同一个实例，test23 那两根因补完之后：`Created window using SDL video driver: android`、`Using graphics backend Vulkan, using drivers: 1.4.295 Qualcomm Technologies Inc. Adreno …`、`运行时回执：java.vm.info=mixed mode`（JIT 是开着的），一轮里 20 发 signal 11 全被崩溃目击者记了账而游戏活着，最后那次退出是脚本 `force-stop`、不是崩。补库那两条回执原样：`补库：需要检查/下载 1 个文件` → `补库：补齐 1 个文件（下载源 official）`——67 颗是在「安装触发的系统自动重启那一遍」里下掉的（那一遍从 50/67 被打断），脚本重启的那一遍只补了剩下 1 颗；这恰好证明 prefetch 对半截状态是幂等自愈的。
+- **1.7.10 / 1.12.2 / 1.16.5 这些低版本还差运行层，不是差启动器**：Minecraft 1.17–1.20.4 要 Java 17、1.12.2 及更早要 Java 8，而安卓运行层索引 `aurora-android-jre-index.json` 里现在只有 **21 与 25**（`installed_java_home` 按 `major >= required` 挑最小那份，所以「只要索引里有 21」并不等于老版本能跑——1.7.10 在 Java 9+ 上会被 LaunchWrapper / `sun.misc` 反射那一套直接打断）。重打包脚本本身是按版本参数化的（`AURORA_JDK=openjdk-17`），Java 17 这一档只是把 Termux 的 deb 走一遍既有流程；**Java 8 的 bionic 构建得先找到能合法再分发的来源**，这一档目前既不在索引里也没有确认过的上游产物，所以低版本这条线要说成「未开始」，不能说成「差一点」。
 - 键帽右上角那颗角标的**显示效果**在真机游戏里还没单独复核过（自动切指针那条已经复核，见上面）——按本仓库的口径，没上屏验证过的东西一律写成「已实现」，不写成「已可用」。
 - 要真玩整合包，当前推荐路线仍是「`.mrpack` → 手机上的 FCL / Zalith / Amethyst」，启动器负责导出与交接。
 
