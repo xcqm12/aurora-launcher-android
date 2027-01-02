@@ -305,17 +305,20 @@ def fetch_search(key, page, seed):
         resp = urlopen(Request(url, headers=headers), timeout=15)
     except Exception:
         return "", seed
-    body = _t(resp.read())
-    new_seed = seed
     try:
-        cookies = resp.headers.get_all("Set-Cookie") or []
-    except Exception:
-        cookies = getattr(resp.headers, "headers", None) or []
-    for line in cookies:
-        line = _t(line)
-        if "MCMOD_SEED=" in line:
-            new_seed = line.split("MCMOD_SEED=")[1].split(";")[0].strip()
-    return body, new_seed
+        body = _t(resp.read())
+        new_seed = seed
+        try:
+            cookies = resp.headers.get_all("Set-Cookie") or []
+        except Exception:
+            cookies = getattr(resp.headers, "headers", None) or []
+        for line in cookies:
+            line = _t(line)
+            if "MCMOD_SEED=" in line:
+                new_seed = line.split("MCMOD_SEED=")[1].split(";")[0].strip()
+        return body, new_seed
+    finally:
+        resp.close()
 
 
 def strip_tags(text):

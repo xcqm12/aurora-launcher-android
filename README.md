@@ -169,28 +169,31 @@ MC 26.4 的 Vulkan 后端把 `currentExtent` 与 `currentTransform` 原样拿去
 - **盯两秒屏幕就变幻灯片**：`inactivityFpsLimit` 默认 `afk`，见上面那条低负载预设。
 - **安卓线与桌面线在外部服务侧分不开人**：`launcher_user_agent()` 原来固定输出 `AuroraLauncher/CARGO_PKG_VERSION`，四段小版本期间 `CARGO_PKG_VERSION` 停在大版本不动，登记说的是「版本号随发布更新」而实际发不出去，且两条线在 MCIM 镜像看来是同一个客户端。现在取 `build_version()`（CI 注入的 tag 全量版本，本地构建回落），安卓构建在斜杠后追加 `(Android; +安卓仓地址)`——斜杠前的名字仍是 `AuroraLauncher`，镜像按名字放行不受影响。口径已按代码实际写的补登记在 [mcim-rust-api issue #12](https://github.com/mcmod-info-mirror/mcim-rust-api/issues/12)：接镜像的只有 `/modrinth/v2/search`、`/curseforge/v1/mods/search` 与 `POST /translate/curseforge` 三个接口，项目详情、文件列表与 jar 本体都不经镜像。
 
-### 代码体检（Gitee CodeCheck）那 1843 条，按「改了」与「不该改」分开处理
+### 代码体检（Gitee CodeCheck）：1843 → 1741，再往下就是「该改的改完，不该改的写清楚」
 
-报告入口是安卓仓的 `codecheck/report?branch=main`（服务由华为云提供，2027-01-02 11:12 那次：代码问题数 1843、平均圈复杂度 3.76、重复率 26.2、有效代码行数 32,082；致命 1 / 严重 6 / 一般 504 / 提示 1332）。**参数设置里只有编译工具与 Maven/Gradle 命令，没有任何路径排除或规则集开关**——所以「把第三方目录从统计里剔掉」这个选项在这台服务上不存在，只能逐条判定。
+报告入口是安卓仓的 `codecheck/report?branch=main`，服务由华为云 CodeArts Check 提供。两轮口径都取自报告头部：2027-01-02 11:12 那次是 1843 条（致命 1 / 严重 6 / 一般 504 / 提示 1332，圈复杂度 3.76、重复率 26.2、有效代码 32,082 行），13:21 那次是 **1741 条（致命 1 / 严重 3 / 一般 448 / 提示 1289，圈复杂度 3.8、重复率 25.89、有效代码 32,467 行）**。`参数设置` 弹窗里能勾的只有 Java 编译工具、Maven 命令、Python 开关与 HTML 开关——**没有路径排除，也没有规则集入口**（CodeArts Check 自己那套「设置 > 检查模式 > 忽略的文件集合」在 Gitee 内嵌版没露出），所以只能逐条判定。
 
-**已经改掉的（都是真缺陷或零风险机械项）**：
+**这一轮改掉的**：
 
-- **Python 的 5 处死代码**：`build-mcmod-db.py` 里建了没用的 `lock_write`（顺带去掉了 `__import__("threading")` 这种写法）、`generate-promo-audio.py` 里没人读的 `t`、`generate-promo.py` 里整段算完就丢的 `poster_index` / `cursor` 循环、`cf-proxy.py` 里多余的 `import os` 和那次没人用的 `f.read()`。同一个文件里 `urllib.error.HTTPError` 是靠 `import urllib.request` 的副作用才能访问的，已补显式 `import urllib.error`——这条体检没报，但它本来就是个隐患。
-- **`jre-pack.py` 的「开了不关」**（严重级那条）：`tarfile.open(fileobj=…)` 没进 `with`，中途抛异常就一直占着临时 `BytesIO`；`index_for()` 那处也顺手改成一次读干净。
-- **Java 侧 28 个文件全部补了文件头**（MIT + 与仓库根 `LICENSE` 一致的说法），**67 处公开成员补了 javadoc**，**5 个未使用的 import 删掉**（`Direction` / `Item` / `Dist` 这几颗在三个 `XiaoqiEntity` 变体里都是历史遗留）。128 处「缺 javadoc」里有 55 处是 `@Override`——给重写方法写一句「重写了父类方法」纯属噪声，这批按约定不改。
-- **模组日志里的中文换成了英文**（10 处 `LOGGER.*`），日志是给人贴到 issue 里的，跨语言环境不该依赖终端编码。
-- **分发页内联脚本 634 处双引号转单引号、51 处单行 `if` 补花括号**，`<b>` → `<strong>` 共 68 处并同步改了 5 条 CSS 选择器（`.steps b` / `.note b` / `.viz .idle b` / `.drop b` / `.hint b`），`region-gate/src/index.js` 补版权头 + 21 处引号。**改完是在本机起了 HTTP 服务、用真浏览器逐条比对 computed style 验的**：`.steps strong` 改前后都是 `rgb(255,255,255) / 14.5px / 700`，`.drop strong` 仍是 `rgb(95,232,255) / 12.5px`，`#mini-player .mp-prog i` 一个字节没动，时钟在走、`获取歌单` 的 toast 照样弹出「先粘贴分享链接或口令文本」——中文字符串没被引号转换切坏。
-- **一处 Rust 侧的重复属性**：`launch.rs:3484` 连着写了两个 `#[test]`（`duplicate_macro_attributes` 警告），删掉一个——用例数因此从 283 变成 282。另一处是 `android_boot.rs` 的 JPMS 普查里那个只在安卓 target 才报的未使用 `JObject` import（函数签名用的是全限定名），也删了；改完三个闸门重跑：桌面 `277 passed / 0 failed / 5 ignored`，`aarch64-linux-android` 与 `armv7-linux-androideabi` 的 `cargo check --lib` 都 0 退出，剩下的 3 条 `never_used` 警告是桌面侧既有的，与这轮无关。
+- **上一轮的引号转换把 22 处正则 flags 并进了模式体**——`/&g/`、`/"g/`、`/\.lrc$i/`、`/music\.163\.comi/` 这种写法里 `g` / `i` 变成了要匹配的字符，于是 `esc()` 与分享链接归一化整体失效：曲目名、歌单名原样进 `innerHTML` 和 `title`，等于自己开一个 XSS 面，而页面看着一切正常（这就是它没被发现的原因）。22 处全部修回，可见名也一并过 `esc()`。判据不是「看着没报错」，是把网易云歌单链接粘进 `#pl-url` 之后 toast 从「不支持的链接类型」变成 `获取失败：网易云接口 HTTP 404`——本地静态服务没有 `/musicapi`，那个 404 恰好证明「解析 + 拼 URL」这条路真的走通了。
+- **分发站两页的脚本按现代写法过了一遍**：`music.html` 230 处 `var`→`let`、96 处函数表达式→箭头、70 处紧贴 `}` 的空分号、50 行无花括号 `if` / `else` 补上括号、44 处拼接→模板；`index.html` 对应 58 / 32 / 15 / 8 / 6。装饰性 `<i>` 全换成 `<span>` 并同步 CSS（`.tr .eq span`、`.bars span`、`#mini-player .mp-head .eq3 span`、`.mp-prog span`），连 `document.createElement('i')` 造的那 24 根频谱条一起改。真浏览器实测：`#mini > span` 24 根、整页 `<i>` 0 个、`mp-bar` 是 `SPAN`、时钟在走、滚动入场动画照常点亮。
+- **上一轮「`var` 是有意写 ES5 兼容下限」这条口径作废**：改的时候逐处核对，这两页从来没真按 ES5 写过——模板字面量、箭头函数、`let` 早就混在同一个脚本里，那个下限并没有被守住，留着只会让下一次改动再踩一遍（上面那条被吞掉的 flags 就是同一批改动留下的）。现在的下限写明 ES2015（Chromium 51 / Android 5 WebView 起）。
+- **严重级那条「开了不关」补齐**：`jre8-pack.py` 的 `tarfile.open` 进 `with`、`extractfile` 的句柄也关、算完 sha 那次回读改 `with`；`android-natives-pack.sh` 内嵌 Python 的 `open(deb, 'rb').read()` 同改；`mcmod-search-proxy.py` 的 `urlopen` 响应加 `finally: resp.close()`。三个文件过 `py_compile` 与 `bash -n`。
+- **伙伴模组 68 处公开成员补 javadoc，另修 5 处注释顺序**（`fd347d9`）：Forge 侧把 `@SubscribeEvent` 写在 `/** */` 与成员之间，文档注释根本没挂上——文档注释必须在注解之前。
+- **`export-wiki.py` 内嵌的 mermaid 引导脚本现代化**：改生成器一处，101 页产物的 `var` 一起清零；重导之后 `docs/wiki/` 逐字节不变（导出本来就是幂等的），线上 `wiki/` 与仓内副本同一份。
+- **仓库卫生**：`scripts/__pycache__/generate-promo.cpython-313.pyc` 是在 `__pycache__/` 进 `.gitignore` 之前就被提交进来的，从版本库摘出来（磁盘文件不动）。
 
 **明确不改的，逐条给理由**：
 
-- **`src-tauri/gen/android/**/org/libsdl/app/*.java`（约 923 条，含唯一的 1 条致命和 2 条严重）**：那是 libsdl.org 的原样上游源码，改一处就再也 diff 不动、升版时冲突全落在我们身上；而 CodeCheck 没有排除目录这个开关。所以这三条按「上游原样保留」记，不偷偷改，也不假装修过。
-- **`var` → `let/const`（237 条）、函数表达式 → 箭头函数（83 条）**：这两页要在各种安卓 WebView 里打开，写 ES5 是有意的兼容下限；而且没有 AST 工具（这台机上 `npm` 取不到包）时用正则做作用域改写，风险直接落在一个正在用的下载页上。
-- **`print` → `logging`（41 条）、`sys.exit`（脚本里的退出码）**：这些是一次性 CLI 工具，输出就是给人看的，日志框架反而是负担。
+- **`src-tauri/gen/android/**/org/libsdl/app/*.java`**：按报告分页逐条抽样（同一个文件会在多页重复出现，所以绝对值偏高、比例可用），报告里 55 个文件有 12 个是这批 SDL 上游源码，条目占抽样的一半（1,471 / 2,847），唯一的 1 条致命（`SDLActivity.java:1635` 拿可被外部锁的类做 `synchronized`）和 2 条严重（`SDLControllerManager.java:611` / `:646` 用 `==` / `equals` 判等）都在里面。那是 libsdl.org 的原样源码，改一处以后就再也 diff 不动、升版时冲突全落在我们身上，而 CodeCheck 没有排除目录这个开关。按「上游原样保留」记，不偷偷改，也不假装修过。
+- **`prefer-template` 剩 42 + 19 条**：清一色是拼 HTML 字符串（`'<span class="no">' + …`），塞进模板只是把 `+` 换成 `${}`，读起来更绕，所以不改。
+- **`Sonar` 那两条 `Capture group … should be non-capturing`（`music.html` 的 CDN 直链改写）**：`^(https?)://(host)(path)$` 三个组全都取用在返回的路径里，规则看不见 `${m[1]}` 才报的——按误判记。没用到的那两处（`.mp3|flac|…` 那两个扩展名组）已经改成 `(?:…)`。
+- **`duration_sec` / `track_name` / `new_format` / `artist_name` 这类下划线名**：`track_name`、`artist_name`、`new_format` 是 LRCLIB 与 QQ 音乐接口的查询参数名，改了就是换接口；`duration_sec` 是 IndexedDB 里已存曲目的键名，改名会让老用户收藏的时长与歌词匹配失效。只有 `audio_files` 那个纯局部变量改成了 `audioFiles`。
+- **`print` → `logging`（41 条）、`sys.exit`（脚本退出码）**：这些是一次性 CLI 工具，输出就是给人看的，日志框架反而是负担。
 - **`return null`（60 条）与宽 `catch (Exception)`（54 条）**：改成 `Optional` 会动到模组的公开签名；模组侧的宽 catch 是刻意的——伙伴掉线不该把游戏带崩。
 - **Python 的 15 条超长行**：绝大多数是 `export-wiki.py` 模板里压成一行的 CSS，为凑列宽把它们拆开只会让那段样式更难读。
 
-`参数设置` 弹窗里能勾的只有 Java 编译工具、Python 开关和 HTML 开关——关掉 HTML 开关能让这 965 条消失，但那是把体检关掉，不是把代码改好，所以没动。
+`参数设置` 里把 HTML 开关关掉，分发站那两页的条目会一起消失——但那是把体检关掉，不是把代码改好，所以没动。
 
 ## 踩到了什么坑
 

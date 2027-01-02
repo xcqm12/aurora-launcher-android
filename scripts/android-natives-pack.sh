@@ -93,7 +93,8 @@ RENAME = {
 DROP = {'libbrotlienc.so'}
 
 def members(deb):
-    raw = open(deb, 'rb').read()
+    with open(deb, 'rb') as fh:
+        raw = fh.read()
     assert raw[:8] == b'!<arch>\n', deb
     pos, data = 8, None
     while pos + 60 <= len(raw):

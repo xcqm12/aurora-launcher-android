@@ -162,13 +162,13 @@ MERMAID_SCRIPT = """
 <script>
 if (window.mermaid) {
   mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'strict' });
-  document.querySelectorAll('pre > code.language-mermaid').forEach(function (code) {
-    var div = document.createElement('div');
+  document.querySelectorAll('pre > code.language-mermaid').forEach((code) => {
+    const div = document.createElement('div');
     div.className = 'mermaid';
     div.textContent = code.textContent;
     code.parentElement.replaceWith(div);
   });
-  mermaid.run({ querySelector: '.mermaid' }).catch(function () {});
+  mermaid.run({ querySelector: '.mermaid' }).catch(() => {});
 }
 </script>
 """

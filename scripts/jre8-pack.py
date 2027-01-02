@@ -230,31 +230,32 @@ def release_fields(text):
 
 
 def pack(src, abi, os_arch, bits, out_zip):
-    tf = tarfile.open(src, mode="r:xz")
-    members = [m for m in tf.getmembers() if m.isfile() or m.issym()]
-    skipped = [m.name for m in members if m.name.startswith(DROP_PREFIX)]
-    keep = [m for m in members if not m.name.startswith(DROP_PREFIX)]
-    problems = []
-    deps = set()
-    release = None
-    syms = {}
-    contents = {}
-    for m in keep:
-        if m.issym():
-            syms[m.name] = m.linkname
-            continue
-        handle = tf.extractfile(m)
-        if handle is None:
-            continue
-        blob = handle.read()
-        rel = m.name[2:] if m.name.startswith("./") else m.name
-        contents[rel] = (blob, m.mode)
-        if rel == "release":
-            release = release_fields(blob.decode("utf-8", "replace"))
-        elif rel.endswith(".so"):
-            problems.extend(screen_so(rel, blob, bits, deps))
-        elif rel == "bin/java":
-            problems.extend(screen_interp(rel, blob, bits))
+    with tarfile.open(src, mode="r:xz") as tf:
+        members = [m for m in tf.getmembers() if m.isfile() or m.issym()]
+        skipped = [m.name for m in members if m.name.startswith(DROP_PREFIX)]
+        keep = [m for m in members if not m.name.startswith(DROP_PREFIX)]
+        problems = []
+        deps = set()
+        release = None
+        syms = {}
+        contents = {}
+        for m in keep:
+            if m.issym():
+                syms[m.name] = m.linkname
+                continue
+            handle = tf.extractfile(m)
+            if handle is None:
+                continue
+            with handle:
+                blob = handle.read()
+            rel = m.name[2:] if m.name.startswith("./") else m.name
+            contents[rel] = (blob, m.mode)
+            if rel == "release":
+                release = release_fields(blob.decode("utf-8", "replace"))
+            elif rel.endswith(".so"):
+                problems.extend(screen_so(rel, blob, bits, deps))
+            elif rel == "bin/java":
+                problems.extend(screen_interp(rel, blob, bits))
     if problems:
         raise SystemExit("原生库闸门没过：\n  " + "\n  ".join(problems))
     if not release:
@@ -299,7 +300,8 @@ def pack(src, abi, os_arch, bits, out_zip):
             info.compress_type = zipfile.ZIP_DEFLATED
             zf.writestr(info, blob)
             total += 1
-    raw = open(out_zip, "rb").read()
+    with open(out_zip, "rb") as fh:
+        raw = fh.read()
     digest256 = hashlib.sha256(raw).hexdigest()
     digest512 = hashlib.sha512(raw).hexdigest()
     return {
