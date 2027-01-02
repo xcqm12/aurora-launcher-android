@@ -39,6 +39,7 @@
   - **严重级那条「开了不关」**：`jre8-pack.py` 的 `tarfile.open` 与 `extractfile`、算 sha 的回读都进 `with`；`android-natives-pack.sh` 内嵌 Python 的 `open(deb).read()` 同改；`mcmod-search-proxy.py` 的 `urlopen` 响应加 `finally: resp.close()`。过 `py_compile` / `bash -n`。
   - **伙伴模组 68 处公开成员补 javadoc + 5 处顺序**（`fd347d9`）：`@SubscribeEvent` 夹在 `/** */` 与成员之间时文档注释根本没挂上，文档注释要在注解之前。
   - **`export-wiki.py` 的 mermaid 引导脚本现代化**：改生成器一处，101 页产物的 `var` 清零；重导后 `docs/wiki/` 逐字节不变。顺手把 `scripts/__pycache__/generate-promo.cpython-313.pyc`（在 ignore 规则之前提交的）从版本库摘出来。
+  - **顺手把分发站的音乐代理真的挂上了**：`aurora-musicapi.conf` 一直只在仓库里，线上 vhost 没有 include，宝塔 `extension` 目录是空的，所以站内 `/musicapi/*` 全程 nginx 404，在线导入/歌词/试听流都不可能出数据。现在改成在 443 server 块显式 include（注释掉那行即回滚），每条 location 补 `aurora_api` 限流；`lrclib.net` 与 `c6.y.qq.com` 有真 AAAA 而 45 无 v6 出口，字面 `proxy_pass` 一律 502，按变量式 `resolver ipv6=off` + `rewrite` 剥前缀钉回 A 记录。终局判据是真浏览器：粘 `https://music.163.com/#/playlist?id=3778678` 之后 toast `已获取「热歌榜」共 200 首`、渲染出 200 个曲目名。`/musicapi/qlm/` 仍 502，那是 154 上 `api.qlm.org.cn` 后端没在提供（从 45 与从本机两条路都是 502，回执带 WAF 的 `sl-session`），不在本站这一侧。
   - **仍按「上游原样」记的**：抽样里占一半条目的 `src-tauri/gen/android/**/org/libsdl/app/*.java`（12 个文件，含唯一那条致命和两条严重）是 libsdl.org 原样源码；`prefer-template` 剩 42+19 条全是拼 HTML 字符串；`music.html` 那两条「捕获组该改成非捕获」是误判（三个组都在用）；`duration_sec` / `track_name` / `new_format` 是接口参数名与 IndexedDB 已存键名，改了就是换接口或让老用户的收藏失效。
 
 # Aurora Launcher android-0.7.5.7（安卓线）
