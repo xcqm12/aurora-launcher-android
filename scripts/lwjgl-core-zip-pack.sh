@@ -24,11 +24,39 @@
 #   3.3.3  334,656 / 281,937 B，导出 1,792 / 2,228 / 215，多缺同样只有 Windows 那两颗。
 #          1.20.5–1.21.5 全在 3.3.3，1.20.3–1.20.4 在 3.3.2，1.19–1.20.2 在 3.3.1，26.1–26.2 在 3.4.1
 #          （这几档的 LWJGL 版本串是从 piston-meta 的版本 JSON 里逐条读出来的，不是记的）。
-#   3.2.2 / 3.1.6  **还没编出来**：那一代的回调机制是 dyncall（`org_lwjgl_system_dyncall_*.c` 要
-#          `dyncall.h`，树里没 vendored），且 `main/c/linux/LinuxLWJGL.h` 引 `X11/X.h`。
-#          `lwjgl-core-pack.sh` 现在会数目标文件，所以这种情况是当场失败而不是链出一颗缺 800 个符号的库。
-#          1.15–1.18.2 落在 3.2.1/3.2.2，1.13.2–1.14.4 落在 3.1.6，所以这两代是 1.7.10 那条线上
-#          在 LWJGL 3 侧唯一还没通的一段。
+#   3.2.2  arm64-v8a 339,233 B `18c96cd0…428486`，armeabi-v7a 282,671 B `cf582ff1…3a0a75`（2027-01-02）。
+#          strip 后三颗 arm64 为 467,104 / 328,896 / 346,504 B，v7a 为 387,276 / 290,732 / 316,300 B，
+#          两档 Java_* 导出都是 1,398 / 2,201 / 205。
+#          这一代三颗都对着**同 tag 的官方 jar**逐名比过（lwjgl-3.2.2-natives-linux.jar 里
+#          liblwjgl.so 550,936 B 导出 1,406 颗；lwjgl-opengl-3.2.2-natives-linux.jar 与
+#          lwjgl-stb-3.2.2-natives-linux.jar 里两颗分别 2,201 / 211 颗）：core 少 8 颗，
+#          全是 `Java_org_lwjgl_system_jawt_JAWTFunctions_nJAWT_*`——jawt 是把窗口嵌进 AWT 的
+#          桌面专有面，上游在 glibc 上把它并进 core，这条线上没有 AWT，本来就不可能出现；
+#          opengl 与 stb 逐名 **0 差**（211 而不是闸门里那个 205，因为 stb 还导出非 Java_ 名字）。
+#          这一代的三处坎（都已过，脚本里按 tag 现判）：
+#          ① 回调机制是 dyncall 而不是 libffi，`org_lwjgl_system_dyncall_*.c` 要 `dyncall.h` 一批头。
+#             **头是 vendored 的**（modules/lwjgl/core/src/main/c/dyncall/，授权文本在
+#             modules/lwjgl/core/dyncall_license.txt，BSD-2 风），缺的只有实现，由同目录
+#             dyncall-pack.sh 现编三颗 .a 静态接进 liblwjgl.so（61 颗入口逐名核过，两档都缺=[无]）。
+#          ② `main/c/linux/LinuxLWJGL.h` 引 `X11/X.h`：唯一引它的是 DynamicLinkLoader 那颗生成码，
+#             全文零个 Xlib 符号，所以放两颗空壳头（scripts/lwjgl-core-shim/x11/）。
+#          ③ 上游还要链 `wrap_memcpy.c`，那是 `.symver old_memcpy,memcpy@GLIBC_2.2.5` 的 glibc 专有招，
+#             bionic 没有符号版本表，收了会在运行期变成 "cannot locate symbol memcpy version GLIBC_2.2.5"，
+#             所以不收；另外生成码用 fprintf/stderr 却不引 stdio.h（glibc 的 jni.h 顺手带进来），
+#             bionic 的 jni.h 是干净的，于是加 `-include stdio.h` 而不是改上游源码。
+#          `lwjgl-core-pack.sh` 会数目标文件，所以这类问题是当场失败而不是链出一颗缺几百符号的库。
+#          1.15–1.18.2 落在 3.2.1/3.2.2，1.13.2–1.14.4 落在 3.1.6。
+#   3.1.6  **还没编出来，卡点与 3.2.2 不是同一个**（2027-01-02 实测）：
+#          ① 这一代 core 的源码树里没有 `src/generated/`，整个模块只有 5 颗 .c
+#             （common_tools / Callback / MemoryUtil / ThreadLocalUtil / linux/wrap_memcpy），
+#             `lwjgl-core-pack.sh` 的源文件名单于是只数到 4 颗；而官方 `lwjgl-3.1.6-natives-linux.jar`
+#             里那颗 liblwjgl.so 导出 1,220 颗 Java_*，其中 1,037 颗是 `org_lwjgl_system_JNI_*`。
+#             那一批是上游 build 时用 `src/main/kotlin/core/**/templates/*.kt` 现生成的，release 包里没有，
+#             所以要么把 3.1.6 那个年代的实现生成器跑起来，要么照官方导出表自己生成这颗 JNI 面。
+#          ② `common_tools.c` / `org_lwjgl_system_ThreadLocalUtil.c` 引 `<jvmti.h>`，NDK 30 的 sysroot
+#             里只有 jni.h、没有 jvmti.h（整棵 NDK find 零命中）。宿主 JDK 的 include 目录里有这颗头，
+#             补个 `-I` 就编得过；但运行期它要 `GetEnv(JVMTI_VERSION_1_2)` 拿接口指针，
+#             进程内 JVM 那边还没验过这条能不能回真。
 #
 # 三道闸门（任一不过就不产出，不给半成品）：
 #   1. ELF 类与 e_machine 对得上这档 ABI；
@@ -84,9 +112,15 @@ SYSTEM_LIBS='libc.so libm.so libdl.so liblog.so'
 # 每颗的下限是「这一代至少要有多少 Java_* 导出」的粗闸，不是逐名清单：逐名对账要 jar，
 # 归 `lwjgl-core-pack.sh` 之后的 face check 管（结论写在文件头）。数字取自 3.4.1 实测值往回退一档，
 # 目的是拦住「某个源文件名单没匹配上、整块没编」这类事，而不是卡版本升级。
-MIN_CORE=1500
+# core 的下限按代分：3.3 起 core 里多了 `org.lwjgl.system.libffi` 那批绑定，导出面明显更宽；
+# 3.2.x / 3.1.6 这一代官方 linux 成品实测 1,406 颗（lwjgl-3.2.2-natives-linux.jar，550,936 B），
+# 我们对同 tag 编出来 1,398 颗（差的是 8 颗 jawt，见文件头），所以这代退到 1,300。
 MIN_OPENGL=1800
 MIN_STB=150
+case "$TAG" in
+    3.1.*|3.2.*) MIN_CORE=1300 ;;
+    *)           MIN_CORE=1500 ;;
+esac
 
 for abi in arm64-v8a armeabi-v7a; do
     case "$abi" in

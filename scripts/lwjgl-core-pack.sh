@@ -17,15 +17,22 @@
 #   NDK=/path/to/ndk bash scripts/lwjgl-core-pack.sh [输出目录]
 # 需要的环境变量（没有就按 NDK 默认路径推）：
 #   NDK              NDK 根目录，需含 toolchains/llvm/prebuilt/<host>/bin/clang
-#   LwjglTag         上游 tag，默认 3.4.3
+#   LwjglTag         上游 tag，默认 3.4.3；3.3.x 与 3.4.x 走 libffi，3.2.2 / 3.1.6 这一代
+#                    走 dyncall（脚本按生成码里有没有 org_lwjgl_system_dyncall_*.c 现判，
+#                    再调同目录 dyncall-pack.sh 编三颗 .a 链进 core）
 #   LWJGL_PACK_WORK  源码树目录（默认 /tmp/lwjgl-pack-<tag>；宿主清理程序会清 /tmp，
 #                    长期用建议指到一个不会被清的目录）
 #   JOBS             并行编译数，默认 nproc
 set -euo pipefail
 
 LWJGL_TAG="${LwjglTag:-3.4.3}"
-OUT="${1:-$(pwd)/lwjgl-out}"
-WORK="${LWJGL_PACK_WORK:-/tmp/lwjgl-pack-$LWJGL_TAG}"
+# Git Bash 的 tar 会把 `C:/x` 里的 `C:` 当成远端主机名（"Cannot connect to C: resolve failed"），
+# 而宿主上习惯从 Windows 侧传路径过来，所以进门先归一成 POSIX 写法。
+topath() {
+    if command -v cygpath >/dev/null 2>&1; then cygpath -u "$1"; else printf '%s\n' "$1"; fi
+}
+OUT="$(topath "${1:-$(pwd)/lwjgl-out}")"
+WORK="$(topath "${LWJGL_PACK_WORK:-/tmp/lwjgl-pack-$LWJGL_TAG}")"
 ROOT="$WORK/lwjgl3-$LWJGL_TAG/modules/lwjgl"
 SRC="$ROOT/core/src"
 TARBALL="https://codeload.github.com/lwjgl/lwjgl3/tar.gz/refs/tags/$LWJGL_TAG"
@@ -65,6 +72,10 @@ fn_liblwjgl() {
     ls "$SRC"/main/c/*.c
     ls "$SRC"/generated/c/*.c
     ls "$SRC"/generated/c/linux/*.c | grep -vE "liburing|_UIO"
+    # 3.2.x 的树里还有一颗 main/c/linux/wrap_memcpy.c，上游把它链进 core 是为了绕开
+    # glibc 2.14 拆分 memcpy 的兼容问题——实现是 `__asm__(".symver old_memcpy,memcpy@GLIBC_2.2.5")`。
+    # bionic 没有符号版本表，照抄会在链接期造出一个 `memcpy@GLIBC_2.2.5` 的未定义引用，
+    # 运行时报 "cannot locate symbol ... version GLIBC_2.2.5"，所以这颗不收。
 }
 fn_liblwjgl_opengl() { ls "$ROOT"/opengl/src/generated/c/*.c | grep -v 'org_lwjgl_opengl_WGL.c'; }
 fn_liblwjgl_stb()    { ls "$ROOT"/stb/src/generated/c/*.c; }
@@ -82,6 +93,17 @@ if ls "$SRC"/generated/c/org_lwjgl_system_libffi_*.c >/dev/null 2>&1; then
     bash "$(dirname "${BASH_SOURCE[0]}")/libffi-pack.sh" "$FFI_OUT" "$SRC"
 else
     echo "LWJGL $LWJGL_TAG 的 core 不带 libffi 绑定，跳过 libffi-pack.sh"
+fi
+
+# 回调机制的另一半：3.2.x 及以前用 dyncall（3.3 起才是 libffi），生成码在
+# generated/c/org_lwjgl_system_dyncall_*.c，一共要 61 个 dc*/dcb*/dl* 入口。头是 vendored 的
+# （main/c/dyncall/），实现没有，所以同目录的 dyncall-pack.sh 现编三颗静态库链进来。
+# 这两代是互斥的：同一棵 core 树不会同时有 libffi 与 dyncall 绑定，判据也照这个来。
+DYC_OUT="${DYNCALL_OUT:-$OUT/dyncall}"
+HAS_DYNCALL=0
+if ls "$SRC"/generated/c/org_lwjgl_system_dyncall_*.c >/dev/null 2>&1; then
+    HAS_DYNCALL=1
+    LWJGL_CORE_SRC="$SRC" bash "$(dirname "${BASH_SOURCE[0]}")/dyncall-pack.sh" "$DYC_OUT"
 fi
 
 mkdir -p "$OUT"
@@ -141,9 +163,27 @@ for abi in arm64-v8a armeabi-v7a; do
         EXTRA_OBJ=()
         FFI_ABI_DEFS=()
     fi
+    DYC_INC=()
+    if [ "$HAS_DYNCALL" = 1 ]; then
+        # 三颗静态库排在 core 自己的目标文件之后并入链接行，顺序与上游
+        # config/linux/build.xml 的 <link>（libdyn*.a 再 -ldl）一致。
+        for a in libdyncall_s.a libdyncallback_s.a libdynload_s.a; do
+            [ -f "$DYC_OUT/$abi/$a" ] || { echo "缺 $DYC_OUT/$abi/$a（dyncall-pack.sh 没出这颗）"; exit 1; }
+            EXTRA_OBJ+=("$DYC_OUT/$abi/$a")
+        done
+        # main/c/dyncall 是 vendored 的 dyncall 头；x11 那颗空壳目录是为了顶掉
+        # LinuxLWJGL.h 里的 <X11/X.h> 与 <X11/Xlib.h>（生成码实际一个 Xlib 符号都不用）。
+        # -include stdio.h：这一代的 org_lwjgl_system_Callback.c / ThreadLocalUtil.c 直接用
+        # fprintf / stderr / snprintf 而不引 <stdio.h>，在 glibc 上靠 <jni.h> 顺手带进来的
+        # stdio.h 过（NIDL 时代 jni.h 里有 #include <stdio.h>），bionic 的 jni.h 是干净的，
+        # 于是 clang 报 "use of undeclared identifier 'stderr'"。强制先注入 stdio.h，
+        # 语义与上游在 glibc 上编译时一致，不去改上游源码。
+        DYC_INC=(-I "$SRC/main/c/dyncall" -I "$(dirname "${BASH_SOURCE[0]}")/lwjgl-core-shim/x11" -include stdio.h)
+    fi
     build liblwjgl \
         ${FFI_INC[@]+"${FFI_INC[@]}"} \
         ${FFI_ABI_DEFS[@]+"${FFI_ABI_DEFS[@]}"} \
+        ${DYC_INC[@]+"${DYC_INC[@]}"} \
         -I "$SRC/main/c/linux/liburing" -I "$SRC/main/c/linux/liburing/include" \
         -- -ldl -llog
     # libffi 的目标文件只喂给 core；opengl/stb 用不到回调机制，接进去只会白胖几十 KiB。

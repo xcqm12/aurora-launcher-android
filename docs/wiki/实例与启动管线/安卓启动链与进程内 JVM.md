@@ -3802,8 +3802,8 @@ natives 目录，而 `glfw_candidates` 前两位就是裸 soname，所以 `glfw_
 | 3.3.3 | 1.20.5 – 1.21.5 | core 40–46 + stb 6 | 组件包 334,656 / 281,937 B，多缺只剩 Windows 那几颗 |
 | 3.3.2 | 1.20.3 – 1.20.4 | 同上 | 组件包 334,063 / 281,393 B，同上 |
 | 3.3.1 | 1.19 – 1.20.2 | 同上 | 组件包 326,960 / 273,688 B，同上 |
-| 3.2.1 / 3.2.2 | 1.15 – 1.18.2 | core 93 + opengl 1 + stb 6 | **还没编出来** |
-| 3.1.6 | 1.13.2 – 1.14.4 | opengl 1,162 | **还没编出来** |
+| 3.2.1 / 3.2.2 | 1.15 – 1.18.2 | core 93 + opengl 1 + stb 6 | 已编出（2027-01-02）：组件包 339,233 / 282,671 B，导出 1,398 / 2,201 / 205；对同 tag 官方 jar 逐名比过，core 只差 8 颗 jawt、opengl 与 stb 0 差。**尚未进仓、未真机验** |
+| 3.1.6 | 1.13.2 – 1.14.4 | opengl 1,162 | **还没编出来**，卡点与 3.2.x 不是同一个（见下） |
 
 （这几档的 LWJGL 版本串是从 piston-meta 的版本 JSON 里逐条读出来的，不是记的：1.15.2 / 1.16.5 /
 1.17.1 那种老格式 JSON 会同时列 3.2.1 与 3.2.2，按 rules 取；26.2 里根本没有裸
@@ -3827,12 +3827,52 @@ stamp」和「启动前查的 stamp」互不相认，26.2 那种只有 classifie
 本架构真有的一个都不补（补了就是把真值盖成 -1）。同一批 `-D` 也必须进 libffi 自己的**自检探针**
 那条编译行——第一版只加在 core 的构建里，探针先一步死在 `FFI_GNUW64` 上，日志里连一行错误都没有。
 
-3.2.x 与 3.1.6 那两代卡的是两件外部依赖：那一代的回调机制是 **dyncall**（树里没 vendored，
-`org_lwjgl_system_dyncall_*.c` 找不到 `dyncall.h` / `dynload.h` / `dyncall_callback.h`），且
-`main/c/linux/LinuxLWJGL.h` 引 `X11/X.h`。`lwjgl-core-pack.sh` 现在会数目标文件个数，所以这种情况
-是当场失败，而不是链出一颗缺 800 个符号的库去真机上炸。这两代加上 LWJGL 2 那条（1.7.10 – 1.12.2，
-自写 `liblwjgl.so` 的交付面按类整取 577 颗、手写窗口/上下文/输入 108 颗）就是「最低兼容到 1.7.10」
-这条线上剩下的全部原生层缺口。
+3.2.x 这一代卡在两处，都已经过去（2027-01-02）：
+
+- 回调机制是 **dyncall** 而不是 libffi（`org_lwjgl_system_dyncall_*.c` 要 61 颗 `dc*` / `dcb*` /
+  `dl*` 入口）。**头是 vendored 的**——`modules/lwjgl/core/src/main/c/dyncall/` 里九颗 .h 齐全，
+  授权文本在 `modules/lwjgl/core/dyncall_license.txt`（BSD-2 风），先前记的「树里没 vendored」
+  是错的；缺的只有实现。实现取 LWJGL 自家 fork `LWJGL-CI/dyncall` 的 **master**（上游 rev 281），
+  **不要**取它按 ABI 开的 `master-android-arm64-v8a` / `master-android-armeabi-v7a`：那两条分支只是
+  给当年的 travis 加了一层配方（还带一份 NDK r13b 时代的 `android.toolchain.cmake`），源码停在
+  上游 rev 241，而 rev 241 的 dynload 里根本没有 `dlGetLibraryPath`——3.2.2 vendored 的
+  `dynload.h` 第 49 行就声明了它，照分支编会在链接期缺符号。三处源码改动都留在
+  `scripts/dyncall-pack.sh` 里并逐颗留 `.orig`：注释掉顶层 CMakeLists 的 `add_subdirectory(test)`
+  与 `add_subdirectory(doc/manual)`（test 里 dynload_plain 用 `exec_program` 跑
+  `ldd \`which ls\` | …` 猜 libc 路径，Windows 宿主上拿到带换行的报错文本灌进 `CMAKE_C_FLAGS`，
+  `build.ninja` 直接语法错；这两目录本来就挂着 `EXCLUDE_FROM_ALL`）；arm32 汇编里 `%r0`…`r15`
+  改成不带 `%` 的写法（老 binutils `as` 认 `%rN`，NDK 30 只有 clang 自带汇编器，它把 `%r3`
+  当宏参数引用，报 `unexpected token in operand`；x64 文件里的 `%r15` 是 x86-64 寄存器名，不动）；
+  工具链换成 NDK 自带的 `build/cmake/android.toolchain.cmake`。回调页分配走
+  `dyncall_alloc_wx_mmap.c`：先 mmap `PROT_READ|PROT_WRITE` 再 mprotect 成
+  `PROT_READ|PROT_EXEC`，不做一次性 RWX，这条在 bionic 的 W^X 下才立得住。
+- `main/c/linux/LinuxLWJGL.h` 无条件引 `X11/X.h` 与 `X11/Xlib.h`。整棵 core 里引它的只有
+  `generated/c/linux/org_lwjgl_system_linux_DynamicLinkLoader.c` 一颗，而它只用 dlfcn；
+  `Display` / `Window` / `Atom` / `VisualInfo` / `Bool` / `Status` 在 `generated/c` 里全文零命中。
+  所以放两颗空壳头（`scripts/lwjgl-core-shim/x11/X11/`）把这两行落地，不去依赖 Termux 的 libX11。
+
+另外两处是这一代特有的：上游还要链 `linux/wrap_memcpy.c`，实现是
+`__asm__(".symver old_memcpy,memcpy@GLIBC_2.2.5")`——bionic 没有符号版本表，收了会在运行期变成
+`cannot locate symbol "memcpy" version "GLIBC_2.2.5"`，所以不收；生成码（`org_lwjgl_system_Callback.c`
+/ `ThreadLocalUtil.c`）直接用 `fprintf` / `stderr` / `snprintf` 却不引 `<stdio.h>`，在 glibc 上靠
+`<jni.h>` 顺手带进来（NIDL 时代 jni.h 里有 `#include <stdio.h>`），bionic 的 jni.h 是干净的，
+于是加 `-include stdio.h` 而不是改上游源码。`lwjgl-core-pack.sh` 会数目标文件个数，所以这类问题是
+当场失败，而不是链出一颗缺几百个符号的库去真机上炸。
+
+3.1.6 卡的是**另一件**事，不是上面这两处：这一代 release 源码树里根本没有 `src/generated/`，
+整个 core 模块只有 5 颗 `.c`（`common_tools` / `Callback` / `MemoryUtil` / `ThreadLocalUtil` /
+`linux/wrap_memcpy`），而官方 `lwjgl-3.1.6-natives-linux.jar`（79,787 B）里那颗 `liblwjgl.so`
+导出 1,220 颗 `Java_*`，其中 1,037 颗是 `org_lwjgl_system_JNI_*`——那批入口是上游 build 时按
+`src/main/kotlin/core/**/templates/*.kt` 现生成的，包里没有。所以这一段要么把当年那套生成器
+（老 JDK + 老 Gradle）跑起来，要么照官方导出表自己生成这颗 JNI 面。再一条是 `common_tools.c`
+引 `<jvmti.h>`，NDK 30 的 sysroot 里只有 `jni.h`、整棵 NDK find 不到 `jvmti.h`（宿主 JDK 的
+`include/` 里有，补 `-I` 就编得过），但运行期它要 `GetEnv(JVMTI_VERSION_1_2)` 拿接口指针，
+进程内 JVM 那条同样没验过。
+
+这两档产物（3.2.2 的两包在 `C:\aurora-android\lwjgl-cores\zips\`）都**还没进仓、也没上分发站**：
+`android-0.7.5.8` 那轮按「先真机验再发」停着。剩下的原生层缺口于是是 3.1.6 那一段，加上 LWJGL 2
+那条（1.7.10 – 1.12.2，自写 `liblwjgl.so` 的交付面按类整取 577 颗、手写窗口/上下文/输入 108 颗）——
+这两块合起来就是「最低兼容到 1.7.10」这条线上还没通的部分。
 
 ## 结论
 
