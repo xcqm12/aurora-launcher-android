@@ -440,10 +440,20 @@ pub(crate) fn github_api_token() -> Option<String> {
         .or_else(|| option_env!("AURORA_GITHUB_TOKEN").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()))
 }
 
-/// 启动器 User-Agent（MCIM 镜像登记格式「名称/版本号」，名称固定、版本随
-/// 发布更新；2026-11-29 已在 mcim-rust-api issue #12 登记）。
+/// 启动器 User-Agent（MCIM 镜像登记格式「名称/版本号」，名称固定 `AuroraLauncher`、
+/// 版本号随发布更新；镜像侧按斜杠前的名字放行，括号里那段只是给人看的来源标注，
+/// 线程里 `NexaCL/2.0 (https://…)` 这类写法是既有先例）。
+/// 版本取 `build_version()`：CI 打 tag 时注入的四段全量版本，本地构建回落包版本。
+/// 安卓线在同一名字后面带上平台与安卓仓地址，这样镜像看到的是「Aurora Launcher 的
+/// 安卓端在请求」而不是一个来历不明的客户端；2027-01-02 已在 mcim-rust-api issue #12
+/// 按这条口径补充登记。
 pub(crate) fn launcher_user_agent() -> String {
-    format!("AuroraLauncher/{}", env!("CARGO_PKG_VERSION"))
+    let version = crate::update::build_version();
+    if cfg!(target_os = "android") {
+        format!("AuroraLauncher/{version} (Android; +https://github.com/xcqm12/aurora-launcher-android)")
+    } else {
+        format!("AuroraLauncher/{version}")
+    }
 }
 
 /// 给 GitHub API 请求挂认证头（有 token 才挂）。
