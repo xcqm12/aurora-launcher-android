@@ -138,7 +138,7 @@ h2.sec span{background:linear-gradient(90deg,var(--accent2),var(--accent));-webk
 .steps li::before{content:counter(step);position:absolute;left:18px;top:17px;width:32px;height:32px;border-radius:50%;
   background:linear-gradient(135deg,var(--accent2),var(--accent));color:#07101f;font-weight:800;
   display:flex;align-items:center;justify-content:center;font-size:15px;box-shadow:0 0 20px rgba(143,240,200,.28)}
-.steps b{font-size:14.5px;color:#fff}
+.steps strong{font-size:14.5px;color:#fff}
 .steps p{color:var(--muted);font-size:13.2px;line-height:1.8;margin-top:6px}
 .steps a{color:var(--accent2)}
 
@@ -173,7 +173,7 @@ details a{color:var(--accent2)}
 
 .note{background:linear-gradient(120deg,rgba(126,167,255,.09),rgba(143,240,200,.05));
   border:1px solid rgba(126,167,255,.25);border-radius:12px;padding:18px 20px;font-size:13.2px;color:#b9c5dd;line-height:1.9}
-.note b{color:#fff}
+.note strong{color:#fff}
 
 /* ===== 悬浮迷你播放器 ===== */
 #mini-player{position:fixed;right:26px;bottom:26px;z-index:56;width:308px;
@@ -526,30 +526,30 @@ nav a.link.cur::after{width:100%}
     </div>
     <ol class="steps reveal d2">
       <li>
-        <b>下载并安装</b>
+        <strong>下载并安装</strong>
         <p>选择下方「标准版」安装包（推荐）或便携版。所有产物均带 Authenticode 签名，可对照
         <a href="download/SHA256SUMS.txt">SHA256SUMS.txt</a> 复核完整性；便携版解压即用，不写注册表。</p>
       </li>
       <li>
-        <b>创建游戏实例</b>
+        <strong>创建游戏实例</strong>
         <p>首页「新建实例」→ 选择 Minecraft 版本与加载器（Forge / NeoForge / Fabric / Legacy Fabric / Cleanroom / OptiFine / LiteLoader）。
         创建时会自动下载并执行官方安装器，进度条实时显示；之后可在「实例管理 → 设置 → 加载器版本」下拉选择任意官方版本，随时更新或降级，失败也能原地重试。</p>
       </li>
       <li>
-        <b>登录账号</b>
-        <p>设置 → 账户：<b>微软正版</b>点「微软登录」，按提示在浏览器输入设备码即可（无需任何配置）；
-        <b>LittleSkin</b> 支持 OAuth 授权登录或账号密码；也可以直接添加<b>离线账户</b>。令牌以 DPAPI 加密保存在本机。</p>
+        <strong>登录账号</strong>
+        <p>设置 → 账户：<strong>微软正版</strong>点「微软登录」，按提示在浏览器输入设备码即可（无需任何配置）；
+        <strong>LittleSkin</strong> 支持 OAuth 授权登录或账号密码；也可以直接添加<strong>离线账户</strong>。令牌以 DPAPI 加密保存在本机。</p>
       </li>
       <li>
-        <b>安装资源</b>
+        <strong>安装资源</strong>
         <p>资源中心搜索模组 / 光影 / 材质 / 整合包，选择文件一键安装到当前实例；
         也可以在「实例管理」里直接拖入 <code>.jar</code>、<code>.zip</code>、<code>.litematic</code> 等文件导入。
         整合包与世界支持自动导入，实例可导出为 <code>.mrpack</code> 分享给朋友。</p>
       </li>
       <li>
-        <b>启动与联机</b>
+        <strong>启动与联机</strong>
         <p>点「启动游戏」自动匹配 Java、选择最优下载源。想和朋友玩：进世界后对局域网开放 →
-        实例页「联机」卡片<b>创建房间</b>（需以管理员身份运行启动器）→ 把房间码发给朋友 →
+        实例页「联机」卡片<strong>创建房间</strong>（需以管理员身份运行启动器）→ 把房间码发给朋友 →
         朋友「加入房间」后连接你的虚拟 IP。跨网联机请在设置里填写可用的 EasyTier 共享节点。</p>
       </li>
     </ol>
@@ -585,7 +585,7 @@ nav a.link.cur::after{width:100%}
       </details>
       <details>
         <summary>联机点「创建房间」失败或提示需要管理员权限</summary>
-        <p>EasyTier 需要创建 TUN 虚拟网卡，必须<b>以管理员身份运行</b>启动器。若提示端口占用，
+        <p>EasyTier 需要创建 TUN 虚拟网卡，必须<strong>以管理员身份运行</strong>启动器。若提示端口占用，
         说明另有 EasyTier 实例在运行，先在任务管理器结束 <code>easytier-core.exe</code>。</p>
       </details>
       <details>
@@ -611,7 +611,7 @@ nav a.link.cur::after{width:100%}
     <div class="reveal">
       <span class="eyebrow">DOWNLOAD</span>
       <h2 class="sec">下载 v0.7.5.6</h2>
-      <p class="sec-sub">Windows 10 / 11 x64。安装版适合长期使用，便携版解压即用；Linux x64 为早期预览版；Android 是独立的实验线，真机记录见<a href="#android">安卓线</a>那一节——<b>已验证的结论出自测试包，本页正式版 APK 的原生库还不齐</b>。v0.7.5.6 相对 v0.7.5.5 <b>只改了安卓图标</b>，桌面包是 CI 对同一份源码的重新构建，功能没有变化。</p>
+      <p class="sec-sub">Windows 10 / 11 x64。安装版适合长期使用，便携版解压即用；Linux x64 为早期预览版；Android 是独立的实验线，真机记录见<a href="#android">安卓线</a>那一节——<strong>已验证的结论出自测试包，本页正式版 APK 的原生库还不齐</strong>。v0.7.5.6 相对 v0.7.5.5 <strong>只改了安卓图标</strong>，桌面包是 CI 对同一份源码的重新构建，功能没有变化。</p>
     </div>
     <div class="dl-grid reveal d1">
       <div class="dl recommended">
@@ -639,10 +639,10 @@ nav a.link.cur::after{width:100%}
       <div class="dl">
         <span class="tag">Android · 实验线 · 正式版 APK 已把真机那条链整条打进包</span>
         <h4>APK（arm64-v8a / armeabi-v7a）</h4>
-        <small>0.7.5.6 那三个包每个 ABI 只带 <code>libaurora_launcher_lib.so</code> 一颗（实测 zip 清单），所以当时只能当界面、账号与下载链路的预览用。<b>0.7.5.7 是第一个把整条链打进正式版的包</b>：每个 ABI 各 <b>9 颗</b> —— <code>libaurora_launcher_lib.so</code> + 自研的 <code>liblwjgl.so</code> / <code>liblwjgl_opengl.so</code> / <code>liblwjgl_stb.so</code> / <code>liblwjgl_vma.so</code> + 按上游 SDL3 源码重编的 <code>libSDL3.so</code> + 自写的 Vulkan 垫片 <code>libaurora_vk_surface.so</code> + <code>libflite.so</code> 与 <code>libflite_cmu_us_kal16.so</code>（JNA 找 <code>flite</code> 那一发就是它引出来的，见下）。arm64 那只包与真机跑过 79 fps / 指针切换那一轮的产物<b>逐字节相同</b>（<code>cmp</code> 回 <code>BYTE-IDENTICAL</code>）；universal 里 9 颗有 8 颗与单架构包逐字节相同，只有 <code>libaurora_launcher_lib.so</code> 大 4,096 B（<code>.rodata</code> 一栏，导出符号逐名一致）；armv7 那只只过了静态闸门与 32 位真机导出表比对，没在现役这台纯 64 位机上跑过。</small>
-        <small>0.7.5.7 相对 0.7.5.6 <b>是真的动了引擎侧</b>：内置 <code>-Djdk.lang.Process.launchMechanism=FORK</code> 与 <code>aurora-sigwatch</code> 两道修（根因是 JNA 那次 <code>Runtime.exec</code> 经 <code>libandroid-spawn.so</code> 把父进程的 <code>SIGSEGV</code> 处置打回 <code>SIG_DFL</code>，判定轮四个计数 <code>0/0/0/0</code>）、出厂档换回分层编译（F3 实测 <b>79 fps / Server 5.1 ms</b>，<code>-Xint</code> 那轮是 7 fps / 100.9 ms）、开合成台或背包时浮层自动切鼠标指针并加焦点守卫、崩溃现场写进应用内部目录并在下次启动以 <code>[aurora-crash-prev]</code> 倒回 logcat。正式版签名 · minSdk 24 / targetSdk 37 · <code>versionCode=7005</code>，覆盖安装不掉存档。</small>
-        <small>两条路线并行：<b>① 导出 <code>.mrpack</code> 交给手机上的 FCL / Zalith / Amethyst</b>——要玩整合包、玩加载器，今天仍然走这条，触屏按键配 TouchController 模组；<b>② 在 App 进程内 <code>dlopen libjvm.so</code> + <code>JNI_CreateJavaVM</code> 直接起 JVM</b>——不装 Termux、不 root、不依赖任何第三方启动器，路线 ② 的原生层与真机状态见<a href="#android">下面那一节</a>。</small>
-        <small>32 位这条路是<b>量出来不通</b>的：Mojang 的 <code>liblwjgl.so</code> 读 ELF 头是 ELF64 / <code>e_machine=62</code>（x86-64），真机 <code>dlopen</code> 原样报 <code>is 64-bit instead of 32-bit</code>——链接器在 ELF 类别这一步就拒了，还没轮到符号（同一只探针 <code>dlopen /system/lib/libEGL.so</code> 与 <code>libc.so</code> 都是 <code>DLOPEN-OK</code>，所以不是探针坏了）；它的 <code>DT_NEEDED</code> 是 <code>libc.so.6</code> / <code>libdl.so.2</code> / <code>libpthread.so.0</code>，这三个 soname 在 bionic 上一个都不存在；MC 26.4.1 的 natives classifier 只有 <code>linux 11 / macos 12 / windows 11</code>，<b>android 条目为 0</b>；那台 32 位测试机只有 PowerVR Rogue GE8320 / OpenGL ES 3.2，没有任何桌面 GL 3.3。这是引擎级的原生库与 GL 转译缺口，不是启动器改改就能通的——我们的做法是<b>自己交叉编译 bionic 版 <code>liblwjgl</code> 与 <code>libSDL3</code></b>，而不是等上游出安卓产物。现役测试机是纯 64 位（<code>abilist32</code> 为空），所以 armv7 包按「已编译、已过静态闸门、未在这台机装过」对待。</small>
+        <small>0.7.5.6 那三个包每个 ABI 只带 <code>libaurora_launcher_lib.so</code> 一颗（实测 zip 清单），所以当时只能当界面、账号与下载链路的预览用。<strong>0.7.5.7 是第一个把整条链打进正式版的包</strong>：每个 ABI 各 <strong>9 颗</strong> —— <code>libaurora_launcher_lib.so</code> + 自研的 <code>liblwjgl.so</code> / <code>liblwjgl_opengl.so</code> / <code>liblwjgl_stb.so</code> / <code>liblwjgl_vma.so</code> + 按上游 SDL3 源码重编的 <code>libSDL3.so</code> + 自写的 Vulkan 垫片 <code>libaurora_vk_surface.so</code> + <code>libflite.so</code> 与 <code>libflite_cmu_us_kal16.so</code>（JNA 找 <code>flite</code> 那一发就是它引出来的，见下）。arm64 那只包与真机跑过 79 fps / 指针切换那一轮的产物<strong>逐字节相同</strong>（<code>cmp</code> 回 <code>BYTE-IDENTICAL</code>）；universal 里 9 颗有 8 颗与单架构包逐字节相同，只有 <code>libaurora_launcher_lib.so</code> 大 4,096 B（<code>.rodata</code> 一栏，导出符号逐名一致）；armv7 那只只过了静态闸门与 32 位真机导出表比对，没在现役这台纯 64 位机上跑过。</small>
+        <small>0.7.5.7 相对 0.7.5.6 <strong>是真的动了引擎侧</strong>：内置 <code>-Djdk.lang.Process.launchMechanism=FORK</code> 与 <code>aurora-sigwatch</code> 两道修（根因是 JNA 那次 <code>Runtime.exec</code> 经 <code>libandroid-spawn.so</code> 把父进程的 <code>SIGSEGV</code> 处置打回 <code>SIG_DFL</code>，判定轮四个计数 <code>0/0/0/0</code>）、出厂档换回分层编译（F3 实测 <strong>79 fps / Server 5.1 ms</strong>，<code>-Xint</code> 那轮是 7 fps / 100.9 ms）、开合成台或背包时浮层自动切鼠标指针并加焦点守卫、崩溃现场写进应用内部目录并在下次启动以 <code>[aurora-crash-prev]</code> 倒回 logcat。正式版签名 · minSdk 24 / targetSdk 37 · <code>versionCode=7005</code>，覆盖安装不掉存档。</small>
+        <small>两条路线并行：<strong>① 导出 <code>.mrpack</code> 交给手机上的 FCL / Zalith / Amethyst</strong>——要玩整合包、玩加载器，今天仍然走这条，触屏按键配 TouchController 模组；<strong>② 在 App 进程内 <code>dlopen libjvm.so</code> + <code>JNI_CreateJavaVM</code> 直接起 JVM</strong>——不装 Termux、不 root、不依赖任何第三方启动器，路线 ② 的原生层与真机状态见<a href="#android">下面那一节</a>。</small>
+        <small>32 位这条路是<strong>量出来不通</strong>的：Mojang 的 <code>liblwjgl.so</code> 读 ELF 头是 ELF64 / <code>e_machine=62</code>（x86-64），真机 <code>dlopen</code> 原样报 <code>is 64-bit instead of 32-bit</code>——链接器在 ELF 类别这一步就拒了，还没轮到符号（同一只探针 <code>dlopen /system/lib/libEGL.so</code> 与 <code>libc.so</code> 都是 <code>DLOPEN-OK</code>，所以不是探针坏了）；它的 <code>DT_NEEDED</code> 是 <code>libc.so.6</code> / <code>libdl.so.2</code> / <code>libpthread.so.0</code>，这三个 soname 在 bionic 上一个都不存在；MC 26.4.1 的 natives classifier 只有 <code>linux 11 / macos 12 / windows 11</code>，<strong>android 条目为 0</strong>；那台 32 位测试机只有 PowerVR Rogue GE8320 / OpenGL ES 3.2，没有任何桌面 GL 3.3。这是引擎级的原生库与 GL 转译缺口，不是启动器改改就能通的——我们的做法是<strong>自己交叉编译 bionic 版 <code>liblwjgl</code> 与 <code>libSDL3</code></strong>，而不是等上游出安卓产物。现役测试机是纯 64 位（<code>abilist32</code> 为空），所以 armv7 包按「已编译、已过静态闸门、未在这台机装过」对待。</small>
         <a class="btn btn-primary" href="download/Aurora-Launcher-0.7.5.7-universal-release.apk">下载 APK（双 ABI 28.65 MiB）</a>
         <a class="btn btn-ghost" href="download/Aurora-Launcher-0.7.5.7-arm64-release.apk">仅 arm64 19.15 MiB</a>
         <a class="btn btn-ghost" href="download/Aurora-Launcher-0.7.5.7-armv7-release.apk">仅 armv7 15.33 MiB</a>
@@ -651,7 +651,7 @@ nav a.link.cur::after{width:100%}
       </div>
     </div>
     <div class="note reveal d2">
-      <b>校验：</b>Windows 与 Android 产物均以 <code>CN=SevenZeroMeowTeam</code> 证书签名（APK 为 v2/v3 方案），全部产物 SHA256 见
+      <strong>校验：</strong>Windows 与 Android 产物均以 <code>CN=SevenZeroMeowTeam</code> 证书签名（APK 为 v2/v3 方案），全部产物 SHA256 见
       <a href="download/SHA256SUMS.txt">SHA256SUMS.txt</a>。
       PowerShell 复核：<code>Get-FileHash .\Aurora-Launcher-0.7.5.6-standard-x64-setup.exe -Algorithm SHA256</code>；
       Linux/macOS：<code>sha256sum -c SHA256SUMS.txt</code>。
@@ -663,11 +663,11 @@ nav a.link.cur::after{width:100%}
     <div class="reveal">
       <span class="eyebrow" style="color:#8ff0c8">ANDROID</span>
       <h2 class="sec">安卓线 · 手机进程内直接跑 26.4.1</h2>
-      <p class="sec-sub">这一条线已经拆成<b>独立仓库</b>：GitHub
+      <p class="sec-sub">这一条线已经拆成<strong>独立仓库</strong>：GitHub
       <a href="https://github.com/xcqm12/aurora-launcher-android" target="_blank" rel="noopener">xcqm12/aurora-launcher-android</a>
       · Gitee <a href="https://gitee.com/xcqmtd/aurora-launcher-android" target="_blank" rel="noopener">xcqmtd/aurora-launcher-android</a>，
-      只发 <code>android-*</code> 版本，不进桌面版的功能表。下面每张卡都标了状态：<b>真机量过的</b>把日志与截图数值写在原地，
-      <b>只写完代码的</b>写「已实现 · 未真机验证」——没上过屏的东西不当成能用。</p>
+      只发 <code>android-*</code> 版本，不进桌面版的功能表。下面每张卡都标了状态：<strong>真机量过的</strong>把日志与截图数值写在原地，
+      <strong>只写完代码的</strong>写「已实现 · 未真机验证」——没上过屏的东西不当成能用。</p>
     </div>
     <div class="dl-grid reveal d1">
       <div class="dl">
@@ -676,9 +676,9 @@ nav a.link.cur::after{width:100%}
         <small>机型 25102RKBEC / Android 17 / Adreno (TM) 840。真机日志原文：<code>Using graphics backend Vulkan,
         using drivers: 1.4.295 … Adreno Vulkan Driver</code> · <code>Using graphics device: Adreno (TM) 840
         (QUALCOMM)</code> · <code>Created window using SDL video driver: android</code>。
-        <b>证据是截图不是日志</b>：标题界面（全景 + <code>MINECRAFT JAVA EDITION</code> + 四颗按钮）→
-        点 <code>Continue</code> 后内容区 <b>85.153%</b> 的像素变了 → 主菜单连续两张差
-        <b>45.204% / 24.705%</b>，全景在连续重绘而不是定格一帧；左下 <code>Minecraft 26.4.1</code>、右下
+        <strong>证据是截图不是日志</strong>：标题界面（全景 + <code>MINECRAFT JAVA EDITION</code> + 四颗按钮）→
+        点 <code>Continue</code> 后内容区 <strong>85.153%</strong> 的像素变了 → 主菜单连续两张差
+        <strong>45.204% / 24.705%</strong>，全景在连续重绘而不是定格一帧；左下 <code>Minecraft 26.4.1</code>、右下
         <code>Copyright Mojang AB. Do not distribute!</code>；<code>AudioTrackImpl … maxAmplitude 3095</code>
         说明是真出声不是静音。</small>
       </div>
@@ -689,7 +689,7 @@ nav a.link.cur::after{width:100%}
         swapchain，而竖直面板在横屏 Activity 下报的是「横屏 extent + 90° 预旋转」；游戏走桌面代码路径、
         不做预旋转，于是合成器按那颗 transform 把整层转 90° 再非等比拉伸——画面就是歪的。
         自写的 <code>libaurora_vk_surface.so</code>（MIT，10,944 B，只挡 <code>vkGetInstanceProcAddr</code> /
-        <code>vkGetDeviceProcAddr</code> 两个入口与两条查询，链接期<b>不</b>依赖 <code>libvulkan.so</code>，
+        <code>vkGetDeviceProcAddr</code> 两个入口与两条查询，链接期<strong>不</strong>依赖 <code>libvulkan.so</code>，
         运行期才 <code>dlopen(RTLD_NOW|RTLD_LOCAL)</code> 真 loader）把 transform 归一后，那一层的几何从
         <code>geomBufferSize=[0 0 1200 2608]</code> 变成 <code>[0 0 2608 1200]</code>。</small>
       </div>
@@ -698,13 +698,13 @@ nav a.link.cur::after{width:100%}
         <h4>缺哪颗库就报哪颗，报的是 linker 原话</h4>
         <small>MC 26.4.1 的 <code>NativeLibrariesBootstrap.loadLibraries()</code> 里七个 loader 只有
         <code>tryLoadingVulkan()</code> 自带 <code>catch(Throwable)</code>，其余任一失败当场致命，而现场只留一句
-        <code>Failed to locate library: libopenal.so</code> 加一份 crash report。所以起 JVM <b>之前</b>先按九颗逐个
+        <code>Failed to locate library: libopenal.so</code> 加一份 crash report。所以起 JVM <strong>之前</strong>先按九颗逐个
         绝对路径 <code>dlopen</code>，缺文件或加载失败直接终止并把原话带回界面：「包不完整：libopenal.so
-        加载失败（dlopen failed: …）」。<b>踩过的真坑</b>：bionic 解析 <code>DT_NEEDED</code> 只看命名空间的
-        搜索路径与「已经装进内存的库」，<b>不会去看调用方那颗 .so 旁边的目录</b>——同目录躺着
+        加载失败（dlopen failed: …）」。<strong>踩过的真坑</strong>：bionic 解析 <code>DT_NEEDED</code> 只看命名空间的
+        搜索路径与「已经装进内存的库」，<strong>不会去看调用方那颗 .so 旁边的目录</strong>——同目录躺着
         1,423,696 B 的 <code>libc++_shared.so</code>、sha 也对，照样 not found。修法是不动点迭代：一轮把目录里
         所有 <code>.so</code> 各试一次 <code>dlopen(RTLD_NOW|RTLD_GLOBAL)</code>，装不进的留下轮，
-        且报错取<b>最后一轮</b>那条——第一轮那条往往只是「依赖还没进全局组」。</small>
+        且报错取<strong>最后一轮</strong>那条——第一轮那条往往只是「依赖还没进全局组」。</small>
       </div>
       <div class="dl">
         <span class="tag">按需下载 · 不进仓库</span>
@@ -712,10 +712,10 @@ nav a.link.cur::after{width:100%}
         <small>14 颗 bionic 原生层（openal-soft 1.25.2-3 / freetype 2.15.0 / shaderc 2026.5-1 / spirv-cross
         1.4.370.0 / glslang 16.7.0 / spirv-tools / libc++_shared / libpng / zlib / bzip2 / brotli）打进
         <code>aurora-natives-&lt;abi&gt;.zip</code>，arm64 未压缩 17,640,392 B。三条源依次回退（本站 →
-        GitHub raw 的安卓分支 → Gitee raw），解开后<b>逐颗</b>验 sha256 + size + <code>\x7fELF</code> 魔数才落盘，
+        GitHub raw 的安卓分支 → Gitee raw），解开后<strong>逐颗</strong>验 sha256 + size + <code>\x7fELF</code> 魔数才落盘，
         stamp 最后写且直接写 zip 里那份 manifest 原文，所以中途失败下次整包重来、不会留半个。
         打包闸门三道任一不过就不产出：出现 glibc soname、包内依赖不闭合、六个入口符号缺任一。
-        <b>第三方二进制不进仓库也不进 APK</b>，用户可随时替换或删除。Java 运行层同理，
+        <strong>第三方二进制不进仓库也不进 APK</strong>，用户可随时替换或删除。Java 运行层同理，
         从 <code>download/runtimes/android/</code> 取（约 53–62 MiB，索引里有 21 / 25 两份，
         按版本 JSON 要求的 Java 主版本挑；一个进程只能有一个 JVM，换版本要把启动器从最近任务划掉重开）。</small>
       </div>
@@ -723,32 +723,32 @@ nav a.link.cur::after{width:100%}
         <span class="tag" style="color:#7ce0a8;border-color:rgba(124,224,168,.45)">已实现 · 真机已玩到</span>
         <h4>屏上按键 + 可自定义的键鼠映射</h4>
         <small>26.4 的 <code>SDLEventHandler.pollEvents()</code> 只有键 / 文本 / 鼠标 / 拖放四族分支，
-        <b>没有触屏分支</b>（分发表是 <code>javap -c</code> 逐条数出来的），所以这块屏上只能把手指折算成 SDL 的
+        <strong>没有触屏分支</strong>（分发表是 <code>javap -c</code> 逐条数出来的），所以这块屏上只能把手指折算成 SDL 的
         鼠标与键盘事件。三条状态通道必须同时喂：事件队列、<code>SDL_GetKeyboardState()</code> 那张 bool 数组
-        （<code>SDL_PushEvent</code> <b>不</b>更新它）、以及 <code>SDL_SetModState()</code>（鼠标按钮的修饰态取自
+        （<code>SDL_PushEvent</code> <strong>不</strong>更新它）、以及 <code>SDL_SetModState()</code>（鼠标按钮的修饰态取自
         全局而不在事件体里）。目录 27 条动作 / 5 个分组、候选绑定 3 个鼠标按钮 + 31 个键，改绑即时生效、
         存档只留与默认不同的条目；移动事件同时写绝对坐标与增量，因为指针被 grab 时游戏读 dx/dy、
         没 grab 时读 <code>x - xpos</code>。屏上那层是单个自绘 View（不引第三方控件库），两种模式、
         多点分流、聊天与指令输入框、常用指令预设。15 个单元测试与两档交叉编译已过，
-        这一层已经<b>真机玩到了</b>：默认分层编译那一档从主菜单进世界、<code>加载地形中</code> 之后是第一人称画面，
+        这一层已经<strong>真机玩到了</strong>：默认分层编译那一档从主菜单进世界、<code>加载地形中</code> 之后是第一人称画面，
         <code>破坏</code> 按下去有反应，<code>背包</code> 打开的是生存物品栏，整轮 <code>exited due to signal 11</code> 为 0。
-        同一次排查暴露了一个只有真机才会暴露的问题：屏上点「背包」没反应，<b>不是注入坏了</b>——设备上存着一份把
+        同一次排查暴露了一个只有真机才会暴露的问题：屏上点「背包」没反应，<strong>不是注入坏了</strong>——设备上存着一份把
         背包 映射到 <code>T</code> 的旧覆盖，而 <code>T</code> 已经是「聊天」，<code>restoreKeymap()</code> 会照单恢复持久化值，
         默认键 <code>E</code> 就被盖掉了（清掉之后日志是 <code>映射 背包 → E</code>，状态行从
-        <code>改过的键=1</code> 回到 <code>改过的键=0</code>）。所以现在键帽会把<b>这颗实际发的键</b>印在右上角
+        <code>改过的键=1</code> 回到 <code>改过的键=0</code>）。所以现在键帽会把<strong>这颗实际发的键</strong>印在右上角
         （<code>背包 E</code>、<code>丢弃 Q</code>、<code>调试屏 F3</code>…），动作目录读不到时只显示中文名、不瞎猜一个键，
-        这条口径由一个单元测试钉住。<b>角标这一条改动本身还没在真机游戏里看过</b>，仍按「已实现」计。
-        <b>开合成台 / 背包时浮层会自动切到指针模式</b>：摇杆档里一次点击是「拖镜头」，菜单根本点不动，
+        这条口径由一个单元测试钉住。<strong>角标这一条改动本身还没在真机游戏里看过</strong>，仍按「已实现」计。
+        <strong>开合成台 / 背包时浮层会自动切到指针模式</strong>：摇杆档里一次点击是「拖镜头」，菜单根本点不动，
         所以「界面开了没有」得有判据——不读 MC，读 SDL 的窗口状态：<code>MouseHandler.grabMouse</code>
         开界面时会放开鼠标，<code>nativeWindowGrab()</code> 把「拿到窗口 / 两个查询符号在不在 / 当前是否抓着」
-        打成位交给浮层。这台设备上真起作用的是 <b>relative mode 那一位</b>，只看
+        打成位交给浮层。这台设备上真起作用的是 <strong>relative mode 那一位</strong>，只看
         <code>SDL_GetWindowMouseGrab</code> 永远判不出开界面，所以两者取或。起步还有一条校准：
-        <b>没在这台设备上见过「抓着」之前先落指针档</b>，否则浮层停在摇杆档连菜单都点不动（第一版就是这么失败的）。
+        <strong>没在这台设备上见过「抓着」之前先落指针档</strong>，否则浮层停在摇杆档连菜单都点不动（第一版就是这么失败的）。
         真机回执：<code>还没见过这台设备抓鼠标，先切指针模式让菜单点得动（位=0x7）</code> →
         <code>第一次看到窗口抓鼠标（位=0x17），界面自动切指针开始生效</code> → 四对
         <code>界面开（抓鼠标位=0x7）</code> / <code>界面关（抓鼠标位=0x17）</code>，截图里合成台九格对应角标
         「指针」、ESC 之后回到「操作」；角标手动点一下会脱离自动跟随，
-        免得玩家刚按下「操作」又被界面事件抢回去。这一档还补了<b>焦点守卫</b>：上一版把「放开鼠标」直接当成「玩家开了界面」，一发系统通知就误切档（<code>15:21:37.701 FocusPlugin onNotificationPosted</code> 之后 <b>1 ms</b> 打出 <code>界面开（抓鼠标位=0x7）</code>，摇杆白闪一秒）；现在窗口没焦点时这个信号不作数，复测一轮 210 条通知事件，与 <code>界面开</code> 最近的两条相差 <b>0.894 / 0.423 秒</b>，没再贴脸出现。</small>
+        免得玩家刚按下「操作」又被界面事件抢回去。这一档还补了<strong>焦点守卫</strong>：上一版把「放开鼠标」直接当成「玩家开了界面」，一发系统通知就误切档（<code>15:21:37.701 FocusPlugin onNotificationPosted</code> 之后 <strong>1 ms</strong> 打出 <code>界面开（抓鼠标位=0x7）</code>，摇杆白闪一秒）；现在窗口没焦点时这个信号不作数，复测一轮 210 条通知事件，与 <code>界面开</code> 最近的两条相差 <strong>0.894 / 0.423 秒</strong>，没再贴脸出现。</small>
       </div>
 
       <div class="dl">
@@ -759,32 +759,32 @@ nav a.link.cur::after{width:100%}
         <code>min(framerateLimit, 30)</code>、600 秒压到 10（<code>getFramerateLimit</code> 的 tableswitch 是
         <code>javap -c</code> 逐条读出来的），手机上「盯着屏幕看两秒就变幻灯片」就是这一条。启动器第一次启动时
         按游戏自己的写格式（<code>键:值</code>，读侧 <code>Splitter.on(':').limit(2)</code>）补 20 项手机友好的值，
-        <b>只补玩家没设过的键</b>，且覆盖只发生一次；第一次动这份文件前先存
+        <strong>只补玩家没设过的键</strong>，且覆盖只发生一次；第一次动这份文件前先存
         <code>options.txt.aurora-bak</code>，<code>setprop debug.aurora.lowload restore</code> 随时放回原样
         （<code>0</code> 关、<code>force</code> 强制重来，用来做对照）。合并与备份是纯函数，5 个桌面用例覆盖。
-        <b>量出来的结论是：这份预设已经不是瓶颈。</b>预设把 <code>renderDistance</code> 与
+        <strong>量出来的结论是：这份预设已经不是瓶颈。</strong>预设把 <code>renderDistance</code> 与
         <code>simulationDistance</code> 压到 2、<code>graphicsPreset=fast</code>、云 / AO / 实体阴影 / 雾 /
         透明度 / 树叶全关、mipmap 0、各向异性 0、<code>biomeBlendRadius 0</code>、粒子 min、vsync off，
         解释执行那一档的 F3 原样读数仍是 <code>7 fps</code>、<code>Server: Integrated @ 100.9/50.0 ms</code>、
         <code>Performance Impactors: JIT: Off</code>——画质见底之后剩下的量级差只在 JIT，所以下一节那发崩溃
-        才是真上限；而它已经定位并修好了。<b>分层编译跑起来之后同一屏是 <code>64 fps</code> 与
-        <code>Server: Integrated @ 6.6/50.0 ms</code></b>。</small>
+        才是真上限；而它已经定位并修好了。<strong>分层编译跑起来之后同一屏是 <code>64 fps</code> 与
+        <code>Server: Integrated @ 6.6/50.0 ms</code></strong>。</small>
       </div>
 
       <div class="dl">
         <span class="tag" style="color:#7ce0a8;border-color:rgba(124,224,168,.45)">已定位 · 默认就是分层编译</span>
         <h4>那发「一开 JIT 就死」的段错误：<code>posix_spawn</code> 把父进程的信号处置打回了默认</h4>
         <small>0.7.5.5 之前属性为空时一个 JIT 参数都不塞，跑的是 HotSpot 默认的分层编译，真机结果是
-        <b>活不过建窗口</b>：能走到 <code>Created window using SDL video driver: android</code> 与
+        <strong>活不过建窗口</strong>：能走到 <code>Created window using SDL video driver: android</code> 与
         <code>Reloading ResourceManager</code>，随后 <code>Zygote: Process N exited due to signal 11</code>，
         一屏画面都没有。每轮只改一个变量连做三轮（默认分层 / <code>-XX:TieredStopAtLevel=1</code>，回执确认
         <code>mixed mode</code>，22 次同样段错误 / <code>-XX:-UseCompressedOops</code>）都死在同一类地方，
         当时把 <code>-Xint</code> 提成出厂档——慢，但它是那会儿唯一验证过真能出帧的档位。
-        <b>根因后来在同一份日志里翻到了</b>，就在致死那一发前面几十行：JNA 探 <code>flite</code> 那次
+        <strong>根因后来在同一份日志里翻到了</strong>，就在致死那一发前面几十行：JNA 探 <code>flite</code> 那次
         <code>Runtime.exec</code> → <code>Java_java_lang_ProcessImpl_forkAndExec</code> →
         <code>libandroid-spawn.so</code> → <code>sigaction</code> → <code>Setting SIGSEGV to SIG_DFL</code>。
-        安卓的 <code>posix_spawn</code> 是 <b>vfork 语义</b>，<code>exec</code> 之前父子共用同一张信号表，
-        所以那次改写改的是<b>父进程</b>的处置；之后一发本来 HotSpot 会自己挪 pc 修掉的轮询缺页就没人接了，
+        安卓的 <code>posix_spawn</code> 是 <strong>vfork 语义</strong>，<code>exec</code> 之前父子共用同一张信号表，
+        所以那次改写改的是<strong>父进程</strong>的处置；之后一发本来 HotSpot 会自己挪 pc 修掉的轮询缺页就没人接了，
         libsigchain 只能打 <code>reverting to SIG_DFL handler for signal 11</code>，进程死在 signal 11。
         <code>-Xint</code> 不发这类缺页，所以只有它活得下来——「一开 JIT 就死」六轮都是这一件事。
         两道修：内置注入 <code>-Djdk.lang.Process.launchMechanism=FORK</code>（真 fork 出来的子进程碰不到
@@ -793,14 +793,14 @@ nav a.link.cur::after{width:100%}
         默认分层 5 次改写 / 6 次 <code>reverting</code> / 5 次 signal 11 退场；仍走 posix_spawn 但看守开着的那轮
         改写后 13 ms 装回、后续进世界成功；内置 FORK 之后是 0 / 0 / 0 / 0，<code>libandroid-spawn.so</code>
         在这份包里一次都没被加载。出厂档就此换回分层编译（<code>ANDROID_JIT_DEFAULT</code> 现在是空串 =
-        什么都不注入），设备上<b>一个属性都没设</b>的常规启动回执 <code>java.vm.info=mixed mode</code>，
+        什么都不注入），设备上<strong>一个属性都没设</strong>的常规启动回执 <code>java.vm.info=mixed mode</code>，
         F3 读到 <code>64 fps</code> / <code>Server: Integrated @ 6.6/50.0 ms</code>（同机四轮
         <code>65 / 59 / 64 / 60 fps</code>；再把 Vulkan surface 垫片每帧两行的日志去掉——渲染线程上
         约 128 行/秒、占整份 logcat 的 18%——同一屏读到 <code>79 fps</code> /
         <code>Server: Integrated @ 5.1/50.0 ms</code>）；解释执行仍能用 <code>setprop debug.aurora.jvmopts -Xint</code>
         拿回来做对照。崩溃现场仍由自研的 <code>android_crash_witness.rs</code> 取（<code>sigaltstack</code> +
         按架构分手的 <code>ucontext</code> 读寄存器，只观察、不改结局），A/B 开关
-        <code>debug.aurora.witness=0</code> 留着。<b>量帧率别用 <code>dumpsys gfxinfo</code></b>：它统计的是
+        <code>debug.aurora.witness=0</code> 留着。<strong>量帧率别用 <code>dumpsys gfxinfo</code></strong>：它统计的是
         应用 UI 层（对应层是 <code>VRI-com.aurora.launcher/…MainActivity</code>），不是游戏层；F3 那行
         <code>T: 120 (mailbox) @120Hz</code> 是同步模式与刷新率，也不是帧率。</small>
       </div>
@@ -810,18 +810,18 @@ nav a.link.cur::after{width:100%}
         <small>自研线（MIT）只用三类东西：从 SDL 官方源码自己交叉编译的 <code>libSDL3.so</code>（zlib，
         两档各带满 67 个 <code>Java_org_libsdl_app_*</code> 胶水符号，改动逐条记档）、SDL 官方
         <code>android-project</code> 里那份原始 Java 胶水（署名即可）、以及按需下载的 bionic 上游包。
-        FCL / Zalith（GPL-3.0）与 Amethyst / Pojav（LGPL-3.0）的代码<b>一行都不复制、也不内嵌运行层</b>；
+        FCL / Zalith（GPL-3.0）与 Amethyst / Pojav（LGPL-3.0）的代码<strong>一行都不复制、也不内嵌运行层</strong>；
         同类做法只吸收「可核对的事实」，AGPL 项目的补丁内容连看都不看。
         安卓线代码只待在自己的仓库（桌面仓的分支列表里已经没有它），不占用桌面版的 <code>v*</code> tag。</small>
       </div>
     </div>
     <div class="note reveal d2">
-      <b>装机前后各一道闸：</b>装之前跑 <code>pull-devlibs.sh</code> +
+      <strong>装机前后各一道闸：</strong>装之前跑 <code>pull-devlibs.sh</code> +
       <code>check-native-deps.sh &lt;apk&gt; &lt;abi&gt;</code> + <code>gate-0758.sh &lt;apk&gt;</code>
       三道（导出面、静态依赖、胶水符号数、垫片不许链 <code>libvulkan.so</code>），装之后按真机日志逐条对，
       对不上就当没通过。完整过程、每一轮的原文日志与踩坑记录都在
       <a href="wiki/">Wiki 的「安卓启动链与进程内 JVM」</a>那一页。<br>
-      <b>代码仓库（2027-01-01 从桌面仓的分支拆成独立仓）：</b>
+      <strong>代码仓库（2027-01-01 从桌面仓的分支拆成独立仓）：</strong>
       <a href="https://github.com/xcqm12/aurora-launcher-android" target="_blank" rel="noopener">GitHub</a> ·
       <a href="https://gitee.com/xcqmtd/aurora-launcher-android" target="_blank" rel="noopener">Gitee 镜像</a> ·
       <a href="https://github.com/xcqm12/aurora-launcher-android/blob/main/README.md" target="_blank" rel="noopener">README（来源与许可 / 自研内容 / 修复了哪些问题 / 踩到了什么坑）</a> ·
@@ -853,7 +853,7 @@ nav a.link.cur::after{width:100%}
       </div>
     </div>
     <div class="note reveal d2">
-      <b>关于集成：</b>Aurora 正在支持 Horizon 客户端——创建 Horizon 实例后，Aurora 自动完成客户端下载、MC 26.3 资源准备
+      <strong>关于集成：</strong>Aurora 正在支持 Horizon 客户端——创建 Horizon 实例后，Aurora 自动完成客户端下载、MC 26.3 资源准备
       （horizon-prepare）与原生启动，微软正版登录沿用 Aurora 账户体系；开发进度见
       <a href="https://github.com/xcqm12/aurora-launcher/tree/feature/horizon" target="_blank" rel="noopener">feature/horizon 分支</a>。
       Horizon 为独立第三方开源项目（MIT），与 Mojang/Microsoft 无关，也不含 Minecraft 的任何代码、材质或声音；
@@ -886,7 +886,7 @@ nav a.link.cur::after{width:100%}
       </div>
     </div>
     <div class="note reveal d2">
-      <b>随时切换：</b>顶部导航「⚗ 实验场」与本卡互通主站/实验页。
+      <strong>随时切换：</strong>顶部导航「⚗ 实验场」与本卡互通主站/实验页。
       实验产物不做稳定性承诺；日常使用请回到本页 <a href="#download">下载正式版</a>。
     </div>
   </section>
@@ -963,166 +963,184 @@ nav a.link.cur::after{width:100%}
 
 <script>
 (function () {
-  "use strict";
-  var reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  'use strict';
+  var reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   /* ---------- 顶部滚动进度 ---------- */
-  var bar = document.getElementById("progress");
-  var bgLayer = document.getElementById("aurora-bg");
+  var bar = document.getElementById('progress');
+  var bgLayer = document.getElementById('aurora-bg');
   function onScroll() {
     var h = document.documentElement.scrollHeight - window.innerHeight;
     var p = h > 0 ? (window.scrollY / h) * 100 : 0;
-    bar.style.width = p.toFixed(2) + "%";
-    if (bgLayer) bgLayer.style.transform = "translate3d(0," + (window.scrollY * 0.07).toFixed(1) + "px,0)";
+    bar.style.width = p.toFixed(2) + '%';
+    if (bgLayer) bgLayer.style.transform = 'translate3d(0,' + (window.scrollY * 0.07).toFixed(1) + 'px,0)';
   }
-  window.addEventListener("scroll", onScroll, { passive: true });
+  window.addEventListener('scroll', onScroll, { passive: true });
   onScroll();
 
   /* ---------- 迷你播放器（与音乐舱共享曲库） ---------- */
-  var mp = document.getElementById("mini-player");
-  var mpPlay = document.getElementById("mp-play");
-  var mpBar = document.getElementById("mp-bar");
-  var mpTime = document.getElementById("mp-time");
-  var mpTitle = document.getElementById("mp-title");
+  var mp = document.getElementById('mini-player');
+  var mpPlay = document.getElementById('mp-play');
+  var mpBar = document.getElementById('mp-bar');
+  var mpTime = document.getElementById('mp-time');
+  var mpTitle = document.getElementById('mp-title');
   if (mp) {
     var mAudio = new Audio();
-    mAudio.preload = "metadata";
+    mAudio.preload = 'metadata';
     mAudio.volume = 0.75;
-    var mTracks = [], mCur = -1, mUrl = "";
+    var mTracks = [], mCur = -1, mUrl = '';
 
     function fmtT(sec) {
-      if (!isFinite(sec)) sec = 0;
+      if (!isFinite(sec)) {
+        sec = 0;
+      }
       var m = Math.floor(sec / 60), x = Math.floor(sec % 60);
-      return m + ":" + (x < 10 ? "0" : "") + x;
+      return m + ':' + (x < 10 ? '0' : '') + x;
     }
     function mpUI() {
-      mpPlay.textContent = mAudio.paused ? "▶" : "⏸";
-      mp.classList.toggle("paused", mAudio.paused);
+      mpPlay.textContent = mAudio.paused ? '▶' : '⏸';
+      mp.classList.toggle('paused', mAudio.paused);
     }
     function mpPlayIndex(i) {
-      if (i < 0 || i >= mTracks.length) return;
+      if (i < 0 || i >= mTracks.length) {
+        return;
+      }
       mCur = i;
       var tr = mTracks[i];
       mpTitle.textContent = tr.name;
-      if (mUrl) URL.revokeObjectURL(mUrl);
+      if (mUrl) {
+        URL.revokeObjectURL(mUrl);
+      }
       mUrl = URL.createObjectURL(tr.blob);
       mAudio.src = mUrl;
       var go = function () {
-        mAudio.removeEventListener("canplay", go);
+        mAudio.removeEventListener('canplay', go);
         mAudio.play().then(mpUI).catch(function () {
-          mpPlay.textContent = "▶";
-          toast("已就绪：" + tr.name + "（迷你播放器）");
+          mpPlay.textContent = '▶';
+          toast('已就绪：' + tr.name + '（迷你播放器）');
         });
       };
-      mAudio.addEventListener("canplay", go, { once: true });
+      mAudio.addEventListener('canplay', go, { once: true });
       mAudio.load();
       mpUI();
     }
     function mpToggle() {
-      if (mCur < 0) { if (mTracks.length) mpPlayIndex(0); else toast("先在音乐舱导入音乐"); return; }
+      if (mCur < 0) { if (mTracks.length) mpPlayIndex(0); else toast('先在音乐舱导入音乐'); return; }
       if (mAudio.paused) mAudio.play().then(mpUI).catch(function () {}); else { mAudio.pause(); mpUI(); }
     }
-    mpPlay.addEventListener("click", mpToggle);
-    document.getElementById("mp-prev").addEventListener("click", function () { if (mTracks.length) mpPlayIndex((mCur - 1 + mTracks.length) % mTracks.length); });
-    document.getElementById("mp-next").addEventListener("click", function () { if (mTracks.length) mpPlayIndex((mCur + 1) % mTracks.length); });
-    document.getElementById("mp-close").addEventListener("click", function () {
-      mp.classList.add("hidden");
+    mpPlay.addEventListener('click', mpToggle);
+    document.getElementById('mp-prev').addEventListener('click', function () { if (mTracks.length) mpPlayIndex((mCur - 1 + mTracks.length) % mTracks.length); });
+    document.getElementById('mp-next').addEventListener('click', function () { if (mTracks.length) mpPlayIndex((mCur + 1) % mTracks.length); });
+    document.getElementById('mp-close').addEventListener('click', function () {
+      mp.classList.add('hidden');
       mAudio.pause();
-      localStorage.setItem("aurora-mp-closed", "1");
+      localStorage.setItem('aurora-mp-closed', '1');
     });
-    document.getElementById("mp-prog").addEventListener("click", function (e) {
-      if (!isFinite(mAudio.duration)) return;
+    document.getElementById('mp-prog').addEventListener('click', function (e) {
+      if (!isFinite(mAudio.duration)) {
+        return;
+      }
       var r = e.currentTarget.getBoundingClientRect();
       mAudio.currentTime = ((e.clientX - r.left) / r.width) * mAudio.duration;
     });
-    mAudio.addEventListener("timeupdate", function () {
-      if (!isFinite(mAudio.duration)) return;
-      mpBar.style.width = ((mAudio.currentTime / mAudio.duration) * 100).toFixed(1) + "%";
-      mpTime.textContent = fmtT(mAudio.currentTime) + " / " + fmtT(mAudio.duration);
+    mAudio.addEventListener('timeupdate', function () {
+      if (!isFinite(mAudio.duration)) {
+        return;
+      }
+      mpBar.style.width = ((mAudio.currentTime / mAudio.duration) * 100).toFixed(1) + '%';
+      mpTime.textContent = fmtT(mAudio.currentTime) + ' / ' + fmtT(mAudio.duration);
     });
-    mAudio.addEventListener("ended", function () {
-      if (mTracks.length) mpPlayIndex((mCur + 1) % mTracks.length);
+    mAudio.addEventListener('ended', function () {
+      if (mTracks.length) {
+        mpPlayIndex((mCur + 1) % mTracks.length);
+      }
     });
 
     /* 与音乐舱（music.html）同源共享 IndexedDB 曲库 */
-    var rq = indexedDB.open("aurora-sound-deck", 1);
+    var rq = indexedDB.open('aurora-sound-deck', 1);
     rq.onsuccess = function () {
-      var store = rq.result.transaction("tracks", "readonly").objectStore("tracks").getAll();
+      var store = rq.result.transaction('tracks', 'readonly').objectStore('tracks').getAll();
       store.onsuccess = function () {
         mTracks = (store.result || []).sort(function (a, b) { return a.name > b.name ? 1 : -1; });
-        if (!mTracks.length || localStorage.getItem("aurora-mp-closed") === "1") return;
-        mpTitle.textContent = mTracks.length + " 首曲目待播 · 点击 ▶";
-        setTimeout(function () { mp.classList.add("show"), mp.classList.remove("hidden"); }, 900);
+        if (!mTracks.length || localStorage.getItem('aurora-mp-closed') === '1') return;
+        mpTitle.textContent = mTracks.length + ' 首曲目待播 · 点击 ▶';
+        setTimeout(function () { mp.classList.add('show'), mp.classList.remove('hidden'); }, 900);
         /* show 类未定义样式时直接用 hidden 反向控制 */
-        mp.classList.remove("hidden");
+        mp.classList.remove('hidden');
       };
     };
   }
 
   /* ---------- 音乐舱悬浮按钮：滚过 hero 后出现 ---------- */
-  var fab = document.getElementById("music-fab");
+  var fab = document.getElementById('music-fab');
   if (fab) {
     var fabTick = false;
     var fabUpdate = function () {
-      fab.classList.toggle("show", window.scrollY > 320);
+      fab.classList.toggle('show', window.scrollY > 320);
       fabTick = false;
     };
-    window.addEventListener("scroll", function () {
+    window.addEventListener('scroll', function () {
       if (!fabTick) { fabTick = true; requestAnimationFrame(fabUpdate); }
     }, { passive: true });
     fabUpdate();
   }
 
   /* ---------- 入场动画 ---------- */
-  var items = document.querySelectorAll(".reveal");
-  if ("IntersectionObserver" in window && !reduce) {
+  var items = document.querySelectorAll('.reveal');
+  if ('IntersectionObserver' in window && !reduce) {
     var io = new IntersectionObserver(function (entries) {
       entries.forEach(function (e) {
         if (e.isIntersecting) {
-          e.target.classList.add("in");
+          e.target.classList.add('in');
           io.unobserve(e.target);
         }
       });
-    }, { threshold: 0.12, rootMargin: "0px 0px -40px 0px" });
+    }, { threshold: 0.12, rootMargin: '0px 0px -40px 0px' });
     items.forEach(function (el) { io.observe(el); });
   } else {
-    items.forEach(function (el) { el.classList.add("in"); });
+    items.forEach(function (el) { el.classList.add('in'); });
   }
 
   /* ---------- 导航 scrollspy ---------- */
-  var navLinks = document.querySelectorAll("nav a.link");
-  if ("IntersectionObserver" in window && navLinks.length) {
+  var navLinks = document.querySelectorAll('nav a.link');
+  if ('IntersectionObserver' in window && navLinks.length) {
     var spy = new IntersectionObserver(function (entries) {
       entries.forEach(function (en) {
-        if (!en.isIntersecting) return;
+        if (!en.isIntersecting) {
+          return;
+        }
         navLinks.forEach(function (l) {
-          l.classList.toggle("cur", l.getAttribute("href") === "#" + en.target.id);
+          l.classList.toggle('cur', l.getAttribute('href') === '#' + en.target.id);
         });
       });
-    }, { rootMargin: "-36% 0px -54% 0px" });
-    ["intro", "features", "tutorial", "faq", "download", "docs"].forEach(function (id) {
+    }, { rootMargin: '-36% 0px -54% 0px' });
+    ['intro', 'features', 'tutorial', 'faq', 'download', 'docs'].forEach(function (id) {
       var el = document.getElementById(id);
-      if (el) spy.observe(el);
+      if (el) {
+        spy.observe(el);
+      }
     });
   }
 
   /* ---------- 数字滚动 ---------- */
   function animateNumber(el) {
-    var target = parseFloat(el.getAttribute("data-count"));
-    var dec = parseInt(el.getAttribute("data-dec") || "0", 10);
+    var target = parseFloat(el.getAttribute('data-count'));
+    var dec = parseInt(el.getAttribute('data-dec') || '0', 10);
     if (isNaN(target) || reduce) { el.textContent = target.toFixed(dec); return; }
     var start = performance.now(), dur = 900;
     function tick(now) {
       var t = Math.min(1, (now - start) / dur);
       var eased = 1 - Math.pow(1 - t, 3);
       el.textContent = (target * eased).toFixed(dec);
-      if (t < 1) requestAnimationFrame(tick);
+      if (t < 1) {
+        requestAnimationFrame(tick);
+      }
       else el.textContent = target.toFixed(dec);
     }
     requestAnimationFrame(tick);
   }
-  var counters = document.querySelectorAll("[data-count]");
-  if ("IntersectionObserver" in window) {
+  var counters = document.querySelectorAll('[data-count]');
+  if ('IntersectionObserver' in window) {
     var co = new IntersectionObserver(function (entries) {
       entries.forEach(function (e) {
         if (e.isIntersecting) { animateNumber(e.target); co.unobserve(e.target); }
@@ -1132,47 +1150,51 @@ nav a.link.cur::after{width:100%}
   }
 
   /* ---------- 卡片 3D tilt + 跟随光斑 ---------- */
-  var tiltOn = window.matchMedia("(pointer:fine)").matches && !reduce;
-  document.querySelectorAll(".card").forEach(function (card) {
-    card.addEventListener("pointermove", function (e) {
+  var tiltOn = window.matchMedia('(pointer:fine)').matches && !reduce;
+  document.querySelectorAll('.card').forEach(function (card) {
+    card.addEventListener('pointermove', function (e) {
       var r = card.getBoundingClientRect();
       var px = e.clientX - r.left, py = e.clientY - r.top;
-      card.style.setProperty("--mx", px + "px");
-      card.style.setProperty("--my", py + "px");
-      if (!tiltOn) return;
+      card.style.setProperty('--mx', px + 'px');
+      card.style.setProperty('--my', py + 'px');
+      if (!tiltOn) {
+        return;
+      }
       var rx = ((py / r.height) - 0.5) * -7;
       var ry = ((px / r.width) - 0.5) * 7;
-      card.classList.add("tilting");
-      card.style.transform = "perspective(900px) rotateX(" + rx.toFixed(2) +
-        "deg) rotateY(" + ry.toFixed(2) + "deg) translateY(-4px)";
+      card.classList.add('tilting');
+      card.style.transform = 'perspective(900px) rotateX(' + rx.toFixed(2) +
+        'deg) rotateY(' + ry.toFixed(2) + 'deg) translateY(-4px)';
     });
-    card.addEventListener("pointerleave", function () {
-      card.classList.remove("tilting");
-      card.style.transform = "";
+    card.addEventListener('pointerleave', function () {
+      card.classList.remove('tilting');
+      card.style.transform = '';
     });
   });
 
   /* ---------- 鼠标跟随辉光 ---------- */
-  var glow = document.getElementById("glow");
-  if (glow && !reduce && window.matchMedia("(pointer:fine)").matches) {
+  var glow = document.getElementById('glow');
+  if (glow && !reduce && window.matchMedia('(pointer:fine)').matches) {
     var gx = window.innerWidth / 2, gy = window.innerHeight * 0.3;
     var tx2 = gx, ty2 = gy;
-    window.addEventListener("pointermove", function (e) {
+    window.addEventListener('pointermove', function (e) {
       tx2 = e.clientX; ty2 = e.clientY;
     }, { passive: true });
     (function glowLoop() {
       gx += (tx2 - gx) * 0.08;
       gy += (ty2 - gy) * 0.08;
-      glow.style.setProperty("--gx", gx.toFixed(1) + "px");
-      glow.style.setProperty("--gy", gy.toFixed(1) + "px");
+      glow.style.setProperty('--gx', gx.toFixed(1) + 'px');
+      glow.style.setProperty('--gy', gy.toFixed(1) + 'px');
       requestAnimationFrame(glowLoop);
     })();
   }
 
   /* ---------- 星尘画布 ---------- */
-  var canvas = document.getElementById("stars");
-  if (!canvas || reduce) return;
-  var ctx = canvas.getContext("2d");
+  var canvas = document.getElementById('stars');
+  if (!canvas || reduce) {
+    return;
+  }
+  var ctx = canvas.getContext('2d');
   var dpr = Math.min(window.devicePixelRatio || 1, 2);
   var stars = [];
   var w = 0, h = 0, raf = 0, running = true;
@@ -1181,8 +1203,8 @@ nav a.link.cur::after{width:100%}
     w = window.innerWidth; h = window.innerHeight;
     canvas.width = Math.floor(w * dpr);
     canvas.height = Math.floor(h * dpr);
-    canvas.style.width = w + "px";
-    canvas.style.height = h + "px";
+    canvas.style.width = w + 'px';
+    canvas.style.height = h + 'px';
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     var count = Math.min(90, Math.max(36, Math.round((w * h) / 24000)));
     stars = [];
@@ -1201,7 +1223,9 @@ nav a.link.cur::after{width:100%}
 
   var meteors = [];
   function spawnMeteor() {
-    if (!running) return;
+    if (!running) {
+      return;
+    }
     meteors.push({
       x: w * (0.08 + Math.random() * 0.84), y: -24,
       vx: (Math.random() < 0.5 ? -1 : 1) * (Math.random() * 1.5 + 0.8),
@@ -1212,7 +1236,9 @@ nav a.link.cur::after{width:100%}
   }
 
   function frame(t) {
-    if (!running) return;
+    if (!running) {
+      return;
+    }
     ctx.clearRect(0, 0, w, h);
     var i, j, s;
     for (i = 0; i < stars.length; i++) {
@@ -1230,7 +1256,7 @@ nav a.link.cur::after{width:100%}
         var d2 = dx * dx + dy * dy;
         if (d2 < maxD2) {
           var al = (1 - Math.sqrt(d2) / maxD) * 0.14;
-          ctx.strokeStyle = "rgba(126,167,255," + al.toFixed(3) + ")";
+          ctx.strokeStyle = 'rgba(126,167,255,' + al.toFixed(3) + ')';
           ctx.beginPath();
           ctx.moveTo(stars[i].x, stars[i].y);
           ctx.lineTo(stars[j].x, stars[j].y);
@@ -1244,7 +1270,7 @@ nav a.link.cur::after{width:100%}
       var tw = 0.62 + 0.38 * Math.sin(t / 1400 + s.phase);
       ctx.beginPath();
       ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
-      ctx.fillStyle = "rgba(180,224,255," + (s.a * tw).toFixed(3) + ")";
+      ctx.fillStyle = 'rgba(180,224,255,' + (s.a * tw).toFixed(3) + ')';
       ctx.fill();
     }
     /* 流星 */
@@ -1254,8 +1280,8 @@ nav a.link.cur::after{width:100%}
       if (m.life <= 0 || m.y > h + 30) { meteors.splice(i, 1); continue; }
       var tail = 14;
       var grad = ctx.createLinearGradient(m.x, m.y, m.x - m.vx * tail, m.y - m.vy * tail);
-      grad.addColorStop(0, "rgba(205,236,255," + (0.85 * m.life).toFixed(3) + ")");
-      grad.addColorStop(1, "rgba(205,236,255,0)");
+      grad.addColorStop(0, 'rgba(205,236,255,' + (0.85 * m.life).toFixed(3) + ')');
+      grad.addColorStop(1, 'rgba(205,236,255,0)');
       ctx.strokeStyle = grad;
       ctx.lineWidth = 1.6;
       ctx.beginPath();
@@ -1264,7 +1290,7 @@ nav a.link.cur::after{width:100%}
       ctx.stroke();
       ctx.beginPath();
       ctx.arc(m.x, m.y, 1.7, 0, Math.PI * 2);
-      ctx.fillStyle = "rgba(232,246,255," + (0.9 * m.life).toFixed(3) + ")";
+      ctx.fillStyle = 'rgba(232,246,255,' + (0.9 * m.life).toFixed(3) + ')';
       ctx.fill();
     }
     raf = requestAnimationFrame(frame);
@@ -1273,8 +1299,8 @@ nav a.link.cur::after{width:100%}
   resize();
   raf = requestAnimationFrame(frame);
   setTimeout(spawnMeteor, 1600);
-  window.addEventListener("resize", resize, { passive: true });
-  document.addEventListener("visibilitychange", function () {
+  window.addEventListener('resize', resize, { passive: true });
+  document.addEventListener('visibilitychange', function () {
     if (document.hidden) { running = false; cancelAnimationFrame(raf); }
     else if (!running) { running = true; raf = requestAnimationFrame(frame); }
   });
