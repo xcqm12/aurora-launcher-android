@@ -48,6 +48,7 @@ public class XiaoqiMeshLayer extends GeoRenderLayer<XiaoqiEntity> {
         super(renderer);
     }
 
+    /** 把 GeckoLib 的骨骼换成随包网格数据；网格缺失或骨骼隐藏时跳过，不影响其余骨骼。 */
     @Override
     public void renderForBone(PoseStack poseStack, XiaoqiEntity animatable, GeoBone bone, RenderType renderType,
             MultiBufferSource bufferSource, VertexConsumer buffer, float partialTick,

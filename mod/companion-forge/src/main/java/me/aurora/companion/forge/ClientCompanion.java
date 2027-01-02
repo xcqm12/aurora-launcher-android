@@ -81,6 +81,7 @@ public final class ClientCompanion {
         }
 
         MinecraftForge.EVENT_BUS.register(new Object() {
+            /** 拦截 #ai 前缀的私聊转给伙伴，其余聊天只作为观察素材记录。 */
             @SubscribeEvent(priority = EventPriority.HIGHEST)
             public void onClientChat(ClientChatEvent event) {
                 String message = event.getMessage();
@@ -96,6 +97,7 @@ public final class ClientCompanion {
                 record("聊天", message);
             }
 
+            /** 把系统消息截断后记进观察缓冲，供下一轮对话当上下文。 */
             @SubscribeEvent
             public void onChatReceived(ClientChatReceivedEvent event) {
                 if (inWorld) {
@@ -107,6 +109,7 @@ public final class ClientCompanion {
                 }
             }
 
+            /** 进世界后向启动器打招呼，拿到问候语再回显到聊天栏。 */
             @SubscribeEvent
             public void onLoggingIn(ClientPlayerNetworkEvent.LoggingIn event) {
                 inWorld = true;
@@ -122,6 +125,7 @@ public final class ClientCompanion {
                 });
             }
 
+            /** 退出世界时清掉幽灵实体与观察缓冲，别把旧状态带进下一局。 */
             @SubscribeEvent
             public void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
                 inWorld = false;
@@ -135,6 +139,7 @@ public final class ClientCompanion {
                 }
             }
 
+            /** 只在 phase=END 时推进观察与上报节拍，避免一拍跑两遍。 */
             @SubscribeEvent
             public void onClientTick(TickEvent.ClientTickEvent event) {
                 if (event.phase != TickEvent.Phase.END) {

@@ -21,6 +21,7 @@ import net.minecraftforge.network.simple.SimpleChannel;
  */
 public final class CompanionNetwork {
     private static final String PROTOCOL = "1";
+    /** 客户端到服务端的动作通道，协议版本对不上就直接拒连。 */
     public static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
             new ResourceLocation(AuroraCompanionMod.MOD_ID, "actions"),
             () -> PROTOCOL,
@@ -59,6 +60,7 @@ public final class CompanionNetwork {
                 paramsJson == null ? "" : paramsJson));
     }
 
+    /** 一次动作指令的载荷：动作名、目标、数量与结构化参数 JSON。 */
     public static final class ActionMessage {
         final String action;
         final String target;

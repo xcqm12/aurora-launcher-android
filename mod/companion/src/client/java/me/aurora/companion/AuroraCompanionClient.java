@@ -68,6 +68,7 @@ public class AuroraCompanionClient implements ClientModInitializer {
     private static Vec3 ghostWanderTarget;
     private static int ghostWanderCooldown = 0;
 
+    /** 客户端入口：注册渲染器，并读启动器注入的 -Daurora.ai.port/token；没注入就整体静默。 */
     @Override
     public void onInitializeClient() {
         EntityRendererRegistry.register(AuroraCompanionMod.XIAOQI, XiaoqiGeoRenderer::new);

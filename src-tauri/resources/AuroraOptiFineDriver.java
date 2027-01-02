@@ -9,6 +9,7 @@ import java.lang.reflect.Method;
 /** Calls optifine.Installer.doInstall(File) for a chosen game directory.
  *  The installer's own main() hard-codes the default .minecraft folder. */
 public class AuroraOptiFineDriver {
+    /** 按传入的游戏目录调 optifine.Installer.doInstall，绕开官方安装器写死默认 .minecraft 的行为。 */
     public static void main(String[] args) throws Exception {
         if (args.length < 1) {
             System.err.println("usage: AuroraOptiFineDriver <minecraft dir>");

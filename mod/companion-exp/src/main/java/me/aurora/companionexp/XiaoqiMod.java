@@ -22,7 +22,9 @@ import org.slf4j.LoggerFactory;
  * 服务端永远看不到它，所以任何服务器都能用。
  */
 public class XiaoqiMod implements ModInitializer {
+    /** 模组 id，注册表前缀与资源路径都以它为准。 */
     public static final String MOD_ID = "mcne";
+    /** 模组自己的 logger，日志以 id 打头，方便在启动器日志里过滤。 */
     public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
     /** 实体注册用的 id。 */
     public static final ResourceLocation XIAOQI_ID = ResourceLocation.fromNamespaceAndPath(MOD_ID, "xiaoqi");
@@ -36,6 +38,7 @@ public class XiaoqiMod implements ModInitializer {
                     .clientTrackingRange(10)
                     .build(ResourceKey.create(Registries.ENTITY_TYPE, XIAOQI_ID)));
 
+    /** 通用入口：注册实体类型与属性，渲染器留给客户端入口挂。 */
     @Override
     public void onInitialize() {
         FabricDefaultAttributeRegistry.register(XIAOQI, XiaoqiEntity.createAttributes());

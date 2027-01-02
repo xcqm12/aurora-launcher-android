@@ -22,21 +22,25 @@ public class XiaoqiGeoModel extends GeoModel<XiaoqiEntity> {
     private static final ResourceLocation ANIMATION =
             ResourceLocation.fromNamespaceAndPath(AuroraCompanionMod.MOD_ID, "animations/silver_bell.animation.json");
 
+    /** 指向随包的 silver_bell 骨骼模型。 */
     @Override
     public ResourceLocation getModelResource(XiaoqiEntity animatable) {
         return MODEL;
     }
 
+    /** 指向 silver_bell 的实体贴图。 */
     @Override
     public ResourceLocation getTextureResource(XiaoqiEntity animatable) {
         return TEXTURE;
     }
 
+    /** 指向 silver_bell 的动画表。 */
     @Override
     public ResourceLocation getAnimationResource(XiaoqiEntity animatable) {
         return ANIMATION;
     }
 
+    /** 用 entityCutoutNoCull：伙伴常站在玩家背后，被视锥裁掉就看不见了。 */
     @Override
     public RenderType getRenderType(XiaoqiEntity animatable, ResourceLocation texture) {
         return RenderType.entityCutoutNoCull(texture);

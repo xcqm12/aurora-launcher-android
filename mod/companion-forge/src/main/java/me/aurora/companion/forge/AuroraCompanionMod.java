@@ -23,6 +23,7 @@ import net.minecraftforge.registries.RegistryObject;
  */
 @Mod(AuroraCompanionMod.MOD_ID)
 public class AuroraCompanionMod {
+    /** 模组 id，注册表前缀与资源路径都以它为准。 */
     public static final String MOD_ID = "aurora_companion";
 
     /** 实体延迟注册器；必须在模组事件总线上注册过，构造器里做的就是这件事。 */

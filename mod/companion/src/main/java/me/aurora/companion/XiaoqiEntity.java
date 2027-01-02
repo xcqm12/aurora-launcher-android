@@ -235,16 +235,19 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         builder.define(DATA_RUNNING, false);
     }
 
+    /** 名牌写死成内置显示名，命名牌改不动它——伙伴的名字要和外观一致。 */
     @Override
     public Component getCustomName() {
         return DISPLAY_NAME;
     }
 
+    /** 恒为真，配合 getCustomName 让头顶名牌始终有内容。 */
     @Override
     public boolean hasCustomName() {
         return true;
     }
 
+    /** 名牌常驻显示，不随距离淡出。 */
     @Override
     public boolean isCustomNameVisible() {
         return true;
@@ -310,26 +313,31 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         return ownerUUID != null && entity != null && ownerUUID.equals(entity.getUUID());
     }
 
+    /** 永不因玩家走远而被清理，伙伴要跨维度活下来。 */
     @Override
     public boolean removeWhenFarAway(double distanceToClosestPlayer) {
         return false;
     }
 
+    /** 不接受推动：玩家挤不动它，它也不挤别人。 */
     @Override
     public boolean isPushable() {
         return false;
     }
 
+    /** 不参与实体碰撞，免得挡在玩家前面卡走位。 */
     @Override
     public boolean canBeCollidedWith() {
         return false;
     }
 
+    /** 故意留空——所有行为都由 customServerAiStep 的状态机驱动，不挂原版 AI 目标。 */
     @Override
     protected void registerGoals() {
         // 所有行为都由 customServerAiStep 里的状态机驱动；不注册原版 AI 目标。
     }
 
+    /** 幽灵态直接跳过原版 AI 步进，位置交给客户端自己推进。 */
     @Override
     public void aiStep() {
         if (ghost) {
@@ -338,11 +346,13 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         super.aiStep();
     }
 
+    /** 标准 tick；动画与状态机都不在这里推进。 */
     @Override
     public void tick() {
         super.tick();
     }
 
+    /** GeckoLib 取的动画时钟：幽灵态用客户端累计值，正常态用实体 tickCount。 */
     @Override
     public double getTick(Object entity) {
         return ghost ? animTicks : tickCount;
@@ -360,6 +370,7 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         ContainerHelper.saveAllItems(tag, carried, level().registryAccess());
     }
 
+    /** 读回认领者、模式与随身栏；字段缺失就按默认值走，不抛异常。 */
     @Override
     public void readAdditionalSaveData(CompoundTag tag) {
         super.readAdditionalSaveData(tag);
@@ -2371,6 +2382,7 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         return geoCache;
     }
 
+    /** 注册 movement 与 work 两个动画控制器，表演动作期间由 work 盖掉行走动画。 */
     @Override
     public void registerControllers(AnimatableManager.ControllerRegistrar controllers) {
         controllers.add(new AnimationController<>(this, "movement", 4, XiaoqiEntity::movementAnimation));

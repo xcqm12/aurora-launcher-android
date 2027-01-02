@@ -15,8 +15,8 @@ public final class ClientSetup {
     private ClientSetup() {
     }
 
-    @SubscribeEvent
     /** 注册小七的 GeckoLib 渲染器；单独一个类文件是因为嵌套类会被注解扫描漏掉。 */
+    @SubscribeEvent
     public static void onRegisterRenderers(EntityRenderersEvent.RegisterRenderers event) {
         event.registerEntityRenderer(AuroraCompanionMod.XIAOQI.get(), XiaoqiGeoRenderer::new);
     }
