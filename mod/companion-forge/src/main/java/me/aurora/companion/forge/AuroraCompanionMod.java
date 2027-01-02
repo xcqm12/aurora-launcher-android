@@ -1,8 +1,11 @@
+/*
+ * Aurora Launcher 的 Forge 侧 AI 伙伴模组（模组 id aurora_companion）：客户端与服务端两端，伙伴跟随玩家并回传动作结果。
+ * 版权 2026 Aurora Launcher contributors，遵循仓库根目录 LICENSE 的 MIT 协议。
+ */
 package me.aurora.companion.forge;
 
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.MobCategory;
-import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.event.entity.EntityAttributeCreationEvent;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext;
@@ -22,15 +25,18 @@ import net.minecraftforge.registries.RegistryObject;
 public class AuroraCompanionMod {
     public static final String MOD_ID = "aurora_companion";
 
+    /** 实体延迟注册器；必须在模组事件总线上注册过，构造器里做的就是这件事。 */
     public static final DeferredRegister<EntityType<?>> ENTITY_TYPES =
             DeferredRegister.create(ForgeRegistries.ENTITY_TYPES, MOD_ID);
 
+    /** 小七的实体类型：0.6 x 1.85 的碰撞盒、`MISC` 类别、客户端追踪半径 10 区块。 */
     public static final RegistryObject<EntityType<XiaoqiEntity>> XIAOQI = ENTITY_TYPES.register("xiaoqi",
             () -> EntityType.Builder.<XiaoqiEntity>of(XiaoqiEntity::new, MobCategory.MISC)
                     .sized(0.6F, 1.85F)
                     .clientTrackingRange(10)
                     .build(MOD_ID + ":xiaoqi"));
 
+    /** 模组入口构造：注册实体、挂属性事件、注册网络通道，客户端再拉起本地伙伴桥。 */
     public AuroraCompanionMod() {
         ENTITY_TYPES.register(FMLJavaModLoadingContext.get().getModEventBus());
         FMLJavaModLoadingContext.get().getModEventBus().addListener(AuroraCompanionMod::onAttributes);

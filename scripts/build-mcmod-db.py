@@ -90,7 +90,6 @@ def main() -> None:
         todo.append(page)
 
     print(f"待抓取 {len(todo)} 页（其余命中缓存）")
-    lock_write = __import__("threading").Lock()
 
     def work(page: int):
         html = fetch(page)

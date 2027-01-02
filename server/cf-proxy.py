@@ -6,9 +6,9 @@
 磁盘无明文；key 也不出现在 nginx conf（nginx 无法转义 key 中的 $）。
 """
 import json
-import os
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -19,8 +19,6 @@ LISTEN = ("127.0.0.1", 8898)
 
 
 def load_key():
-    with open(ENC_FILE, "rb") as f:
-        blob = f.read()
     key = subprocess.run(
         ["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "100000", "-d",
          "-in", ENC_FILE, "-pass", "file:" + PASS_FILE],
@@ -58,8 +56,8 @@ class Handler(BaseHTTPRequestHandler):
             resp = urllib.request.urlopen(req, timeout=30)
         except urllib.error.HTTPError as err:
             resp = err
-        except Exception as exc:  # noqa: BLE001
-            payload = json.dumps({"error": str(exc)}).encode("utf-8")
+        except Exception as fail:  # noqa: BLE001
+            payload = json.dumps({"error": str(fail)}).encode("utf-8")
             self.send_response(502)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))

@@ -1,3 +1,7 @@
+/*
+ * Aurora Launcher 的 Fabric 侧 AI 伙伴模组（模组 id aurora-companion）：伙伴随玩家进入世界，经启动器本地 HTTP 接口与大模型对话。
+ * 版权 2026 Aurora Launcher contributors，遵循仓库根目录 LICENSE 的 MIT 协议。
+ */
 package me.aurora.companion;
 
 import java.util.ArrayList;
@@ -11,7 +15,6 @@ import com.google.gson.JsonObject;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.core.Direction;
 import net.minecraft.core.NonNullList;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
@@ -77,23 +80,29 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         PICKUP("拾取"),
         FIGHT("战斗");
 
+        /** 中文显示名，只用于界面与 `/result` 回显；不要按字面顺序重排枚举——`byOrdinal` 吃的是序号。 */
         public final String label;
 
         Mode(String label) {
             this.label = label;
         }
 
+        /** 按序号还原模式，越界一律回落 `FOLLOW`：老存档里可能写着这版没见过的序号。 */
         public static Mode byOrdinal(int ordinal) {
             Mode[] values = values();
             return ordinal >= 0 && ordinal < values.length ? values[ordinal] : FOLLOW;
         }
     }
 
-    /** 动作通道：0 = 无，1 = 挖矿，2 = 敲打（砍/锤），3 = 浇水，4 = 攻击。 */
+    /** 空动作：动画层回到待机，`workTicks` 也在这里归零。 */
     public static final int WORK_NONE = 0;
+    /** 挖掘动作，挥臂对准正在破的方块。 */
     public static final int WORK_MINE = 1;
+    /** 敲打动作（砍 / 锤），用于不破坏方块但要有声音的动作。 */
     public static final int WORK_HAMMER = 2;
+    /** 浇水动作，对着耕地或作物表演一拍。 */
     public static final int WORK_WATER = 3;
+    /** 攻击动作，只在真的锁定目标时亮起。 */
     public static final int WORK_ATTACK = 4;
 
     private static final Component DISPLAY_NAME = Component.literal("§d小七");
@@ -190,6 +199,7 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
     private double stuckX;
     private double stuckZ;
 
+    /** 构造即定死「静音、无敌、不消失、名牌常驻」；这几项若留给外部设置，客户端会先同步到错的初态。 */
     public XiaoqiEntity(EntityType<? extends XiaoqiEntity> type, Level level) {
         super(type, level);
         setSilent(true);
@@ -199,6 +209,7 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         setCustomNameVisible(true);
     }
 
+    /** 属性基线只有血量 / 速度 / 跟随距离三项，不注册攻击伤害——它是伙伴，不是战斗单位。 */
     public static AttributeSupplier.Builder createAttributes() {
         return MobAttributes.create();
     }
@@ -239,22 +250,27 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         return true;
     }
 
+    /** 当前行为模式，读的是同步数据通道，客户端渲染与命令回显看到的是同一个值。 */
     public Mode mode() {
         return Mode.byOrdinal(getEntityData().get(DATA_MODE));
     }
 
+    /** 把模式写进同步数据通道；导航与 AI 目标由下一拍自己收敛，这里不硬打断。 */
     public void setMode(Mode mode) {
         getEntityData().set(DATA_MODE, mode.ordinal());
     }
 
+    /** 当前表演动作（`WORK_*` 之一），只驱动动画，不代表真的在打谁。 */
     public int getWork() {
         return getEntityData().get(DATA_WORK);
     }
 
+    /** 同步出去的「在走」标志，供动画层选走/待机。 */
     public boolean isMoving() {
         return getEntityData().get(DATA_MOVING);
     }
 
+    /** 同步出去的「在跑」标志，优先级高于 `isMoving`。 */
     public boolean isRunning() {
         return getEntityData().get(DATA_RUNNING);
     }
@@ -271,6 +287,7 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         workTicks = Math.max(workTicks, Math.max(1, ticks));
     }
 
+    /** 把动作清零并复位动画时钟；`setWork(WORK_NONE, _)` 走的也是这里。 */
     public void clearWork() {
         workTicks = 0;
         if (getEntityData().get(DATA_WORK) != WORK_NONE) {
@@ -278,14 +295,17 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         }
     }
 
+    /** 认领者的 UUID，`null` 表示还没人认领。 */
     public UUID getOwnerUUID() {
         return ownerUUID;
     }
 
+    /** 绑定认领者；跟随、指令与掉落归属都以它为准。 */
     public void setOwnerUUID(UUID ownerUUID) {
         this.ownerUUID = ownerUUID;
     }
 
+    /** 按 UUID 比对归属；任一侧为空都判 `false`，不抛异常。 */
     public boolean isOwnedBy(Entity entity) {
         return ownerUUID != null && entity != null && ownerUUID.equals(entity.getUUID());
     }
@@ -364,14 +384,17 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         setPersistenceRequired();
     }
 
+    /** 是否幽灵态；为真时位置由客户端每 tick 自己推进，服务端不参与。 */
     public boolean isGhost() {
         return ghost;
     }
 
+    /** 幽灵态的悬停锚点，绕着它飘。 */
     public void setAnchor(Vec3 anchor) {
         this.anchor = anchor;
     }
 
+    /** 为真时头锁定玩家，否则跟随移动方向。 */
     public void setLookingAtPlayer(boolean lookingAtPlayer) {
         this.lookingAtPlayer = lookingAtPlayer;
     }

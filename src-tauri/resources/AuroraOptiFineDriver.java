@@ -1,3 +1,7 @@
+/*
+ * Aurora Launcher 随包分发的 Java 源（编译期不参与构建，运行时按需注入）。
+ * 版权 2026 Aurora Launcher contributors，遵循仓库根目录 LICENSE 的 MIT 协议。
+ */
 import java.io.File;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;

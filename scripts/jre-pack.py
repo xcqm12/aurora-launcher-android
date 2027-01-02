@@ -57,7 +57,9 @@ def index_for(arch):
         urllib.request.urlretrieve(
             f"{BASE}dists/stable/main/binary-{arch}/Packages.gz", path
         )
-    text = gzip.decompress(open(path, "rb").read()).decode("utf-8", "replace")
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    text = gzip.decompress(raw).decode("utf-8", "replace")
     out = {}
     for block in text.split("\n\n"):
         fields = dict(
@@ -249,40 +251,41 @@ def collect(arch, out_name):
         deb = os.path.join(WORK, "dl", arch, os.path.basename(rel))
         log(f"[{arch}] {pkg}")
         fetch(BASE + rel, deb, fields["SHA256"])
-        tf = tarfile.open(fileobj=data_tar(deb))
-        for member in tf.getmembers():
-            path = member.name
-            if DROP_PARTS.search(path):
-                continue
-            if member.issym():
-                # deb 里的 soname 别名（libz.so.1 -> libz.so.1.4）是 lnk 条目。zip 解出来
-                # 不指望软链接还在，所以先记下，等所有真实文件收完再复制成同目录的同名成员。
-                alias = os.path.basename(path)
-                if not (alias.endswith(".so") or ".so." in alias):
+        # tarfile 句柄要跟着 deb 一起关：解包中途抛异常时不关会一直占着临时 BytesIO。
+        with tarfile.open(fileobj=data_tar(deb)) as tf:
+            for member in tf.getmembers():
+                path = member.name
+                if DROP_PARTS.search(path):
+                    continue
+                if member.issym():
+                    # deb 里的 soname 别名（libz.so.1 -> libz.so.1.4）是 lnk 条目。zip 解出来
+                    # 不指望软链接还在，所以先记下，等所有真实文件收完再复制成同目录的同名成员。
+                    alias = os.path.basename(path)
+                    if not (alias.endswith(".so") or ".so." in alias):
+                        continue
+                    if bucket == "java":
+                        match = re.search(r"/usr/lib/jvm/[^/]+/(.*)$", path)
+                    else:
+                        match = re.search(r"/usr/lib/(.*\.so.*)$", path)
+                    if match:
+                        links[os.path.basename(match.group(1))] = os.path.basename(
+                            member.linkname
+                        )
+                    continue
+                if not member.isfile():
                     continue
                 if bucket == "java":
                     match = re.search(r"/usr/lib/jvm/[^/]+/(.*)$", path)
+                    if not match:
+                        continue
+                    target = f"java/{match.group(1)}"
                 else:
                     match = re.search(r"/usr/lib/(.*\.so.*)$", path)
-                if match:
-                    links[os.path.basename(match.group(1))] = os.path.basename(
-                        member.linkname
-                    )
-                continue
-            if not member.isfile():
-                continue
-            if bucket == "java":
-                match = re.search(r"/usr/lib/jvm/[^/]+/(.*)$", path)
-                if not match:
-                    continue
-                target = f"java/{match.group(1)}"
-            else:
-                match = re.search(r"/usr/lib/(.*\.so.*)$", path)
-                if not match:
-                    continue
-                target = f"libs/{match.group(1)}"
-            handle = tf.extractfile(member)
-            members[target] = handle.read()
+                    if not match:
+                        continue
+                    target = f"libs/{match.group(1)}"
+                handle = tf.extractfile(member)
+                members[target] = handle.read()
     # 软链接目标（soname）在 tar 里是 lnk，上面只收了 regular file，
     # Termux 的库文件名本身带完整 soname，这里不需要额外补链。
     by_base = {}
@@ -307,7 +310,10 @@ def collect(arch, out_name):
     if dangling:
         log(f"[{arch}] !! 别名找不到实体，可能 dlopen 失败：{dangling}")
     out_path = os.path.join(OUT, out_name)
-    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    # `compresslevel` 是 3.7 才有的形参，45 上只有 3.6.8，直接传会让打包跑到最后一步才炸。
+    # 3.6 走默认级别（6），字节层面和 9 不一样，所以跨机核对要用成员 CRC 清单而不是 zip 哈希。
+    zip_kwargs = {"compresslevel": 9} if sys.version_info >= (3, 7) else {}
+    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED, **zip_kwargs) as zf:
         for name in sorted(members):
             info = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
             info.external_attr = 0o755 << 16

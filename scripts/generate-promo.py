@@ -7,6 +7,7 @@ Usage: python scripts/generate-promo.py [output.mp4] [--fps 30]
 """
 from __future__ import annotations
 
+import json
 import math
 import subprocess
 import sys
@@ -549,7 +550,7 @@ def main() -> None:
     output = Path(sys.argv[1] if len(sys.argv) > 1 else "aurora-promo.mp4")
     timeline_file = Path(__file__).with_name("promo-timeline.json")
     if timeline_file.exists():
-        overrides = __import__("json").loads(timeline_file.read_text(encoding="utf-8"))
+        overrides = json.loads(timeline_file.read_text(encoding="utf-8"))
         for item in SLIDES:
             if item["name"] in overrides:
                 item["duration"] = float(overrides[item["name"]])
@@ -608,10 +609,6 @@ def main() -> None:
         raise SystemExit(f"ffmpeg exited with {process.returncode}")
     print(f"written {output}")
 
-    poster_index = 0
-    cursor = 0
-    for index, item in enumerate(SLIDES):
-        cursor += int(item["duration"] * FPS)
     render_frame(total_frames - int(3.6 * FPS), total_frames).convert("RGB").save(
         output.with_suffix(".jpg"), quality=88
     )

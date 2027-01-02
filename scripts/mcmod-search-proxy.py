@@ -234,10 +234,10 @@ def load_seed():
         with open(SEED_FILE, "rb") as f:
             data = json.loads(_t(f.read()))
         out = []
-        for e in data.get("entries", []):
-            if len(e) >= 2:
-                kind = e[2] if len(e) > 2 else u"mod"
-                out.append((_t(e[0]), _t(e[1]), _t(kind)))
+        for entry in data.get("entries", []):
+            if len(entry) >= 2:
+                kind = entry[2] if len(entry) > 2 else u"mod"
+                out.append((_t(entry[0]), _t(entry[1]), _t(kind)))
         return out
     except Exception:
         return []

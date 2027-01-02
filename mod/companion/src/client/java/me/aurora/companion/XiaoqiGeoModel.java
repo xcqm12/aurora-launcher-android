@@ -1,3 +1,7 @@
+/*
+ * Aurora Launcher 的 Fabric 侧 AI 伙伴模组（模组 id aurora-companion）：伙伴随玩家进入世界，经启动器本地 HTTP 接口与大模型对话。
+ * 版权 2026 Aurora Launcher contributors，遵循仓库根目录 LICENSE 的 MIT 协议。
+ */
 package me.aurora.companion;
 
 import net.minecraft.client.renderer.RenderType;

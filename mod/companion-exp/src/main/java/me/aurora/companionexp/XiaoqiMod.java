@@ -1,3 +1,7 @@
+/*
+ * Aurora Launcher 的实验性 Fabric AI 伙伴模组（模组 id xiaoqi-companion）：独立实体、跟随与动作指令，属实验项目。
+ * 版权 2026 Aurora Launcher contributors，遵循仓库根目录 LICENSE 的 MIT 协议。
+ */
 package me.aurora.companionexp;
 
 import net.fabricmc.api.ModInitializer;
@@ -20,8 +24,10 @@ import org.slf4j.LoggerFactory;
 public class XiaoqiMod implements ModInitializer {
     public static final String MOD_ID = "mcne";
     public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
+    /** 实体注册用的 id。 */
     public static final ResourceLocation XIAOQI_ID = ResourceLocation.fromNamespaceAndPath(MOD_ID, "xiaoqi");
 
+    /** 注册出来的实体类型，Fabric 侧没有延迟注册器所以直接进注册表。 */
     public static final EntityType<XiaoqiEntity> XIAOQI = Registry.register(
             BuiltInRegistries.ENTITY_TYPE,
             XIAOQI_ID,

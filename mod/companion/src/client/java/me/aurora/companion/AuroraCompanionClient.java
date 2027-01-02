@@ -1,3 +1,7 @@
+/*
+ * Aurora Launcher 的 Fabric 侧 AI 伙伴模组（模组 id aurora-companion）：伙伴随玩家进入世界，经启动器本地 HTTP 接口与大模型对话。
+ * 版权 2026 Aurora Launcher contributors，遵循仓库根目录 LICENSE 的 MIT 协议。
+ */
 package me.aurora.companion;
 
 import com.google.gson.Gson;
@@ -73,7 +77,7 @@ public class AuroraCompanionClient implements ClientModInitializer {
         playerName = System.getProperty("aurora.ai.player", "Player");
         active = !port.isEmpty() && !token.isEmpty();
         if (!active) {
-            LOGGER.info("Aurora AI 未由启动器注入（-Daurora.ai.port/token 缺失），伙伴保持沉默");
+            LOGGER.info("Aurora AI endpoint not injected by the launcher (-Daurora.ai.port/token missing); the companion stays silent");
             return;
         }
 

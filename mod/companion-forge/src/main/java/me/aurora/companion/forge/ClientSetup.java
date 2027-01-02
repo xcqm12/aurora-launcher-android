@@ -1,3 +1,7 @@
+/*
+ * Aurora Launcher 的 Forge 侧 AI 伙伴模组（模组 id aurora_companion）：客户端与服务端两端，伙伴跟随玩家并回传动作结果。
+ * 版权 2026 Aurora Launcher contributors，遵循仓库根目录 LICENSE 的 MIT 协议。
+ */
 package me.aurora.companion.forge;
 
 import net.minecraftforge.api.distmarker.Dist;
@@ -12,6 +16,7 @@ public final class ClientSetup {
     }
 
     @SubscribeEvent
+    /** 注册小七的 GeckoLib 渲染器；单独一个类文件是因为嵌套类会被注解扫描漏掉。 */
     public static void onRegisterRenderers(EntityRenderersEvent.RegisterRenderers event) {
         event.registerEntityRenderer(AuroraCompanionMod.XIAOQI.get(), XiaoqiGeoRenderer::new);
     }

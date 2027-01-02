@@ -1,3 +1,7 @@
+/*
+ * Aurora Launcher 的 Forge 侧 AI 伙伴模组（模组 id aurora_companion）：客户端与服务端两端，伙伴跟随玩家并回传动作结果。
+ * 版权 2026 Aurora Launcher contributors，遵循仓库根目录 LICENSE 的 MIT 协议。
+ */
 package me.aurora.companion.forge;
 
 import com.google.gson.JsonElement;
@@ -28,6 +32,7 @@ public final class CompanionNetwork {
     private CompanionNetwork() {
     }
 
+    /** 注册动作通道（0 号消息，客户端到服务端）；重复调用直接返回，Forge 会多打一次入口。 */
     public static void register() {
         if (registered) {
             return;

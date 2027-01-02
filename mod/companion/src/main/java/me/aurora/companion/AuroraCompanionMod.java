@@ -1,3 +1,7 @@
+/*
+ * Aurora Launcher 的 Fabric 侧 AI 伙伴模组（模组 id aurora-companion）：伙伴随玩家进入世界，经启动器本地 HTTP 接口与大模型对话。
+ * 版权 2026 Aurora Launcher contributors，遵循仓库根目录 LICENSE 的 MIT 协议。
+ */
 package me.aurora.companion;
 
 import net.fabricmc.api.ModInitializer;
@@ -19,8 +23,10 @@ import org.slf4j.LoggerFactory;
 public class AuroraCompanionMod implements ModInitializer {
     public static final String MOD_ID = "aurora-companion";
     public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
+    /** 实体注册用的 id。 */
     public static final ResourceLocation XIAOQI_ID = ResourceLocation.fromNamespaceAndPath(MOD_ID, "xiaoqi");
 
+    /** 注册出来的实体类型，Fabric 侧没有延迟注册器所以直接进注册表。 */
     public static final EntityType<XiaoqiEntity> XIAOQI = Registry.register(
             BuiltInRegistries.ENTITY_TYPE,
             XIAOQI_ID,

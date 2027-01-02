@@ -1,3 +1,7 @@
+/*
+ * Aurora Launcher 的 Fabric 侧 AI 伙伴模组（模组 id aurora-companion）：伙伴随玩家进入世界，经启动器本地 HTTP 接口与大模型对话。
+ * 版权 2026 Aurora Launcher contributors，遵循仓库根目录 LICENSE 的 MIT 协议。
+ */
 package me.aurora.companion;
 
 import java.util.ArrayList;
@@ -48,6 +52,7 @@ public final class CompanionResults {
         latestState = state == null ? "" : state;
     }
 
+    /** 服务端 AI 线程发布的小七现状字符串（模式 + 随身栏）；还没发布过时为空串。 */
     public static String state() {
         return latestState;
     }

@@ -1,3 +1,7 @@
+/*
+ * Aurora Launcher 的 Forge 侧 AI 伙伴模组（模组 id aurora_companion）：客户端与服务端两端，伙伴跟随玩家并回传动作结果。
+ * 版权 2026 Aurora Launcher contributors，遵循仓库根目录 LICENSE 的 MIT 协议。
+ */
 package me.aurora.companion.forge;
 
 import net.minecraft.client.renderer.entity.EntityRendererProvider;

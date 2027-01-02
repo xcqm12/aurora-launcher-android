@@ -1,3 +1,7 @@
+/*
+ * Aurora Launcher 的 Forge 侧 AI 伙伴模组（模组 id aurora_companion）：客户端与服务端两端，伙伴跟随玩家并回传动作结果。
+ * 版权 2026 Aurora Launcher contributors，遵循仓库根目录 LICENSE 的 MIT 协议。
+ */
 package me.aurora.companion.forge;
 
 import java.io.InputStreamReader;
@@ -39,6 +43,7 @@ public class XiaoqiMeshLayer extends GeoRenderLayer<XiaoqiEntity> {
     };
     private static MeshData cache;
 
+    /** 挂进 GeckoLib 渲染管线的网格层；模型数据缺失时只降级告警，不让实体渲染不出来。 */
     public XiaoqiMeshLayer(GeoRenderer<XiaoqiEntity> renderer) {
         super(renderer);
     }
@@ -89,14 +94,14 @@ public class XiaoqiMeshLayer extends GeoRenderLayer<XiaoqiEntity> {
         }
         Optional<Resource> resource = Minecraft.getInstance().getResourceManager().getResource(MESH_DATA);
         if (resource.isEmpty()) {
-            ClientCompanion.LOGGER.warn("小七网格数据缺失：{}", MESH_DATA);
+            ClientCompanion.LOGGER.warn("Xiaoqi mesh data missing: {}", MESH_DATA);
             cache = MeshData.EMPTY;
             return cache;
         }
         try (Reader reader = new InputStreamReader(resource.get().open(), StandardCharsets.UTF_8)) {
             cache = new Gson().fromJson(reader, MeshData.class);
         } catch (Exception e) {
-            ClientCompanion.LOGGER.warn("小七网格数据读取失败：{}", MESH_DATA, e);
+            ClientCompanion.LOGGER.warn("Xiaoqi mesh data failed to read: {}", MESH_DATA, e);
             cache = MeshData.EMPTY;
         }
         if (cache == null) {

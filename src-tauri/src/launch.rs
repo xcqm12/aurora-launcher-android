@@ -3482,7 +3482,6 @@ mod tests {
     /// `-javaagent` 同样折成一条；旗标落在末尾、后面没有值时要把旗标本体留着，
     /// 不能因为「找值没找到」就把它吞掉——那样连报错都看不出少了哪一项。
     #[test]
-    #[test]
     fn android_jvm_args_drops_both_heap_forms() {
         // `-Xmx1G` 自己已经完整，再按「带值的开关」吞一发就会把后面的 `-XX:+Foo` 当成
         // 一条裸 JVM 参数递进去；JNI_CreateJavaVM 认不出来就是整个进程起不来（手机上是黑屏）。

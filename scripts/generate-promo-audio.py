@@ -97,9 +97,10 @@ def synth_narrations(slides) -> dict[str, float]:
 
 
 def imageio_ffmpeg() -> str:
-    import imageio_ffmpeg
+    # 模块名和这个函数同名，直接 import 会在函数作用域里重新绑定外层名字。
+    import imageio_ffmpeg as _ffmpeg
 
-    return imageio_ffmpeg.get_ffmpeg_exe()
+    return _ffmpeg.get_ffmpeg_exe()
 
 
 def decode_to_float(path: Path) -> tuple[np.ndarray, int]:
@@ -149,7 +150,6 @@ def resample_to(audio: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
 
 def make_bgm(seconds: float, rate: int) -> np.ndarray:
     total = int(seconds * rate)
-    t = np.arange(total) / rate
     # slow ambient pad: Am -> F -> C -> G, one chord every 4 seconds
     chords = [
         [110.0, 164.81, 220.0],
