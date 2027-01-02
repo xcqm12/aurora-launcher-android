@@ -951,8 +951,8 @@ async fn install_with_inproc_java(ctx: InProcInstall<'_>) -> Result<LoaderInstal
         })
         .await
         .map_err(|e| format!("安装步骤线程失败：{e}"))??;
-        // 耗时是「真跑完了」和「提前返回了」最省事的区分手段：26.4.1 这颗 1351 条补丁，
-        // 宿主 JDK 27 要几十秒，手机上只个位数秒就说明工具没走完写盘那一段。
+        // 耗时只当参考，判据是下面那条 sha1：26.4.1 的 1351 条补丁在真机上 4.4 s 就跑完，
+        // 产物 85 MB 且 sha1 与宿主逐字节相同，所以「个位数秒」不等于「没走完」。
         println!(
             "[aurora-boot] 安装步骤 {}/{} 返回，用了 {:.1}s",
             index + 1,
@@ -967,10 +967,13 @@ async fn install_with_inproc_java(ctx: InProcInstall<'_>) -> Result<LoaderInstal
                 let path = substitute_tokens(&[path_token.clone()], &map)?
                     .pop()
                     .unwrap_or_default();
-                let expected = substitute_tokens(&[sha_token.to_string()], &map)?
+                // `to_string()` 会把 JSON 的引号一起带出来（`"{PATCHED_SHA}"` 变成 16 个字符），
+                // 替换完token 后首尾那对字面 `"` 留在串上，sha1 就永远对不上——26.4.1 那颗
+                // 已经字节正确（f665d229…）却被判失败的产物就是这么来的。取字符串值本身。
+                let expected = substitute_tokens(&[sha_token.as_str().unwrap_or_default().to_string()], &map)?
                     .pop()
                     .unwrap_or_default()
-                    .trim_matches('\'')
+                    .trim_matches(|c: char| c == '\'' || c == '"')
                     .to_lowercase();
                 if expected.is_empty() {
                     continue;
