@@ -128,11 +128,22 @@ for abi in arm64-v8a armeabi-v7a; do
         [ -n "$(ls -A "$FFI_OUT/ffi-obj-$abi" 2>/dev/null)" ] || { echo "缺 $FFI_OUT/ffi-obj-$abi（libffi-pack.sh 没出目标文件）"; exit 1; }
         EXTRA_OBJ=("$FFI_OUT"/ffi-obj-"$abi"/*.o)
         FFI_INC=(-I "$FFI_OUT/ffi-cfg-$abi")
+        # 上游按架构拆的头里没有的那批 ffi_abi 名字（LWJGL 的合并头把它们写成 -1），
+        # 由 libffi-pack.sh 现判现落成一行一个的 -D 参数；缺这个文件就当没有缺口。
+        ABID="$FFI_OUT/ffi-cfg-$abi/abi-defs.txt"
+        if [ -s "$ABID" ]; then
+            mapfile -t FFI_ABI_DEFS < "$ABID"
+            echo "$abi 补 $(wc -l < "$ABID") 个 ffi_abi 占位常量：$(tr '\n' ' ' < "$ABID")"
+        else
+            FFI_ABI_DEFS=()
+        fi
     else
         EXTRA_OBJ=()
+        FFI_ABI_DEFS=()
     fi
     build liblwjgl \
         ${FFI_INC[@]+"${FFI_INC[@]}"} \
+        ${FFI_ABI_DEFS[@]+"${FFI_ABI_DEFS[@]}"} \
         -I "$SRC/main/c/linux/liburing" -I "$SRC/main/c/linux/liburing/include" \
         -- -ldl -llog
     # libffi 的目标文件只喂给 core；opengl/stb 用不到回调机制，接进去只会白胖几十 KiB。

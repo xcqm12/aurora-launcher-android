@@ -13,12 +13,22 @@
 #   3.4.1  arm64-v8a 363,980 B `41b2d2f6…23dad9`，armeabi-v7a 319,381 B `dc33c2ce…81b383`；
 #          三颗 strip 后 arm64 为 439,952 / 334,960 / 390,808 B，Java_* 导出 1,919 / 2,236 / 224；
 #          逐名复核（对着同 tag 的 jar，判据 = 比 APK 里那份 3.4.3 对照多出来的缺口）三颗都是「多缺 0 颗」。
-#   3.3.x  **还没编出来**：3.3.1 的 `org_lwjgl_system_libffi_LibFFI.c` 要 `FFI_REGISTER` / `FFI_VFP`
-#          这些跨架构常量，只有 LWJGL vendored 那份合并头里有，而 libffi 3.8.3 的实现喂不进那份
-#          3.4 时代的头——要么为它配一套版本对得上的 libffi，要么把那几个常量单独补上，两条都还没做；
+#   3.3.1  arm64-v8a 326,960 B，armeabi-v7a 273,688 B；Java_* 导出 1,580 / 2,226 / 215，
+#          多缺 core 3 颗（`UIO_npreadv2` / `UIO_npwritev2` 要 bionic 没有的 `process_vm_readv`，
+#          `WinBase_getLastError` 是 Windows）+ opengl 1 颗（WGL，同一个原因）+ stb 0 颗。
+#          这一代一开始也编不过：`org_lwjgl_system_libffi_LibFFI.c` 要 `FFI_REGISTER` / `FFI_VFP`
+#          等一批**本架构没有的 ffi_abi 名字**——LWJGL 的合并头把它们写成 `NAME = -1`，上游按架构拆的
+#          头里根本没这些名字。`libffi-pack.sh` 现在按两风头现判现补 `-D…=(-1)`（本架构真有的一个不补），
+#          1.7.10 往上覆盖 1.19–1.20.2 这一档靠的就是它。
+#   3.3.2  334,063 / 281,393 B，导出 1,776 / 2,228 / 215，多缺只剩 Windows 那两颗（同上）。
+#   3.3.3  334,656 / 281,937 B，导出 1,792 / 2,228 / 215，多缺同样只有 Windows 那两颗。
+#          1.20.5–1.21.5 全在 3.3.3，1.20.3–1.20.4 在 3.3.2，1.19–1.20.2 在 3.3.1，26.1–26.2 在 3.4.1
+#          （这几档的 LWJGL 版本串是从 piston-meta 的版本 JSON 里逐条读出来的，不是记的）。
 #   3.2.2 / 3.1.6  **还没编出来**：那一代的回调机制是 dyncall（`org_lwjgl_system_dyncall_*.c` 要
 #          `dyncall.h`，树里没 vendored），且 `main/c/linux/LinuxLWJGL.h` 引 `X11/X.h`。
 #          `lwjgl-core-pack.sh` 现在会数目标文件，所以这种情况是当场失败而不是链出一颗缺 800 个符号的库。
+#          1.15–1.18.2 落在 3.2.1/3.2.2，1.13.2–1.14.4 落在 3.1.6，所以这两代是 1.7.10 那条线上
+#          在 LWJGL 3 侧唯一还没通的一段。
 #
 # 三道闸门（任一不过就不产出，不给半成品）：
 #   1. ELF 类与 e_machine 对得上这档 ABI；

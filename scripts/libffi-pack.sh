@@ -152,6 +152,22 @@ for abi in arm64-v8a armeabi-v7a; do
         cp "$SRC/src/$A/ffitarget.h" "$CFG/ffitarget.h"
     fi
 
+    # LWJGL 的 ffitarget.h 在上游那份枚举之后追加了一段 `// LWJGL`，把**本架构没有的** ffi_abi
+    # 名字一律写成 `NAME = -1`（3.3.1 的 aarch64 那份里 `FFI_REGISTER` / `FFI_VFP` 就在这一段），
+    # 这样同一份生成码能在每个架构上引用全套名字。走上游按架构拆的头时这些名字根本不存在，
+    # 于是 `org_lwjgl_system_libffi_LibFFI.c:74` 当场报 `use of undeclared identifier 'FFI_REGISTER'`
+    # ——2027-01-02 编 3.3.1 就是断在这。这里把「LWJGL 标了 -1、本架构的头里又没出现」的名字
+    # 逐行写成 -D 参数交给 lwjgl-core-pack.sh；本架构真有的名字一个都不补，补了就是把真值盖成 -1。
+    : > "$CFG/abi-defs.txt"
+    if [ -n "$CORE_SRC" ] && [ -f "$CORE_SRC/main/c/libffi/$A/ffitarget.h" ]; then
+        for nm in $(sed 's://.*::' "$CORE_SRC/main/c/libffi/$A/ffitarget.h" \
+                    | grep -oE 'FFI_[A-Z0-9_]+[[:space:]]*=[[:space:]]*-1' | sed 's/[[:space:]=].*//' | sort -u); do
+            grep -qE "(^|[^A-Za-z0-9_])${nm}([^A-Za-z0-9_]|\$)" "$CFG/ffitarget.h" && continue
+            echo "-D${nm}=(-1)" >> "$CFG/abi-defs.txt"
+        done
+        echo "$abi 跨架构 ffi_abi 占位：$(tr '\n' ' ' < "$CFG/abi-defs.txt")"
+    fi
+
     # 编译开关与 lwjgl-core-pack.sh 的 COMMON 逐字对齐：不一致会让同一颗 .so 里
     # 出现两种 off_t（armv7 上 `ftruncate` vs `ftruncate64` 就是不同符号）。
     CC=("$TRIPLE" -std=gnu11 -O2 -fPIC -pthread -DNDEBUG -DLWJGL_LINUX "$ARCHDEFINE"
@@ -179,10 +195,16 @@ if [ -n "$CORE_SRC" ] && [ -d "$CORE_SRC/generated/c" ]; then
             armeabi-v7a) TRIPLE="--target=armv7a-linux-androideabi24"; ARCHDEFINE=-DLWJGL_arm32; LIBDIR=arm-linux-androideabi ;;
         esac
         CFG="$OUT/ffi-cfg-$abi"; OBJ="$OUT/ffi-obj-$abi"
+        # 探针用的编译行必须和 lwjgl-core-pack.sh 那条一模一样，包括上面那批占位 -D：
+        # 2027-01-02 第一次跑 3.3.1 时 `-D` 只加在了 core 的构建里，探针先一步在
+        # `org_lwjgl_system_libffi_LibFFI.c` 上报 `use of undeclared identifier 'FFI_GNUW64'` 死掉。
+        ABI_DEFS=()
+        [ -s "$CFG/abi-defs.txt" ] && mapfile -t ABI_DEFS < "$CFG/abi-defs.txt"
         PROBE="$OUT/.probe-$abi"; rm -rf "$PROBE"; mkdir -p "$PROBE"
         for f in "$CORE_SRC"/generated/c/org_lwjgl_system_libffi_*.c; do
             "$CL" "$TRIPLE" -std=gnu11 -O2 -fPIC -DNDEBUG -DLWJGL_LINUX "$ARCHDEFINE" \
                 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 \
+                ${ABI_DEFS[@]+"${ABI_DEFS[@]}"} \
                 -I "$CORE_SRC/main/c" -I "$CORE_SRC/main/c/linux" -I "$CFG" \
                 -c "$f" -o "$PROBE/$(basename "$f" .c).o"
         done

@@ -2052,30 +2052,37 @@ pub(crate) fn lwjgl_core_component_needed(core_version: &str) -> bool {
     stem != BUNDLED_LWJGL_CORE
 }
 
-/// 组件包名字里用的版本段：`3.4.3-mojang` → `3.4.3-mojang`，`3.3.1` → `3.3.1`，认不出 → None。
+/// 组件包名字里用的版本段：`3.4.3-mojang` → `3.4.3`，`3.4.1:natives-linux` → `3.4.1`，认不出 → None。
 /// 去掉 `-mojang` 尾巴是因为那是 Mojang fork 的构建标记，上游按同一个号发源码，
 /// `scripts/lwjgl-core-pack.sh` 传的 `LwjglTag` 就是剥掉它的那一段。
 fn lwjgl_core_component_stem(core_version: &str) -> Option<String> {
-    let value = core_version.trim();
-    if value.is_empty() || !value.starts_with(|c: char| c.is_ascii_digit()) {
+    let raw = core_version.trim();
+    // 版本段是从 jar 名 / maven 坐标里切的，脏字符会顺着 URL 变成另一条路径，整条先拦掉。
+    if raw.is_empty()
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw.contains("..")
+        || !raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+    {
         return None;
     }
-    let head = value.split(['-', '_']).next().unwrap_or(value);
+    // 键只取**数字打头的那一段**，尾巴一律丢掉。三种写法指的是同一个上游 tag，
+    // 不归一就会各算一个版本：`3.4.3-mojang` 是 Mojang fork 的构建标记（源码按同一个号发），
+    // `3.4.1:natives-linux` 是 26.2 的 JSON 里 `org.lwjgl:lwjgl` 唯一的形状（裸主坐标那条不存在），
+    // `3.4.1-natives-linux` 是同版本从 jar 文件名切出来的样子。启动前查 stamp 用的是后者，
+    // 下载时算 URL 用的是前者，两边差一个后缀就互不相认——组件包白下一遍。
+    let end = raw
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(raw.len());
+    let head = &raw[..end];
+    let segs: Vec<&str> = head.split('.').collect();
     // 组件包这条通道只给 LWJGL 3 编（`scripts/lwjgl-core-pack.sh` 吃的是 lwjgl3 源码树）。
     // 1.7.10 的坐标也是 `…:lwjgl:2.9.1`，不认主版本的话会去下一条根本不存在的 `aurora-lwjglcore-2.9.1-*.zip`，
     // 报出来的是「下载源全失败」而不是「这一代用不着它」。
-    if !head.starts_with("3.") {
-        return None;
-    }
-    if !head.contains('.') {
-        return None;
-    }
-    // 版本段是从 jar 名 / maven 坐标里切的，脏字符会顺着 URL 变成另一条路径，这里一次性拦掉。
-    let safe = value
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        && !value.contains("..");
-    safe.then(|| value.replace("-mojang", ""))
+    let major_minor_patch = segs.len() >= 2 && segs.iter().all(|seg| !seg.is_empty());
+    (head.starts_with("3.") && major_minor_patch).then(|| segs[..3].join("."))
 }
 
 /// core 组件包落地的目录 = 实例的 natives 目录（和 APK 那份同一个搜索位置，
@@ -3420,6 +3427,12 @@ const VERIFIED_2641_PRECHECK: &[&str] = &[
         // 上游源码树里没这个名字，所以它算同一个版本段）。
         assert!(!lwjgl_core_component_needed("3.4.3"));
         assert!(!lwjgl_core_component_needed("3.4.3-mojang"));
+        // 带分类器的那一形也必须认：26.2 的 JSON 里 `org.lwjgl:lwjgl` 只有 `3.4.1:natives-linux`
+        // 与 `3.4.1:unsafe`，裸主坐标那条不存在。同理会剥出 3.4.3 而不是当成脏值放弃。
+        assert!(lwjgl_core_component_needed("3.4.1:natives-linux"));
+        assert_eq!(lwjgl_core_component_stem("3.4.1:natives-linux").as_deref(), Some("3.4.1"));
+        assert!(!lwjgl_core_component_needed("3.4.3-mojang:natives-linux"));
+        assert_eq!(lwjgl_core_component_stem("3.4.3-mojang:natives-linux").as_deref(), Some("3.4.3"));
         // 逐名实测里每一档都比对照多缺一截，都得现取：3.4.1 缺 4 颗 JNI.invoke*，
         // 3.3.x 缺 40–46 颗 core + 6 颗 stb，3.1.6 的 opengl 缺 1,162 颗。
         for need in ["3.4.1", "3.3.1", "3.3.2", "3.3.3", "3.2.2", "3.1.6"] {
@@ -3431,6 +3444,21 @@ const VERIFIED_2641_PRECHECK: &[&str] = &[
             assert!(!lwjgl_core_component_needed(no), "{no} 不该取组件包");
             assert!(android_lwjgl_core_candidates(no, "arm64-v8a").is_empty());
         }
+        // 同一个 tag 的几种写法必须归一到同一个键，否则下载用的 stamp 名与启动前查的对不上。
+        for same in [
+            "3.3.1",
+            "3.3.1:natives-linux",
+            "3.3.1-natives-linux",
+            "3.3.1-snapshot-20230728",
+        ] {
+            assert_eq!(
+                lwjgl_core_component_stem(same).as_deref(),
+                Some("3.3.1"),
+                "{same} 该归到 3.3.1"
+            );
+        }
+        assert_eq!(lwjgl_core_component_stem("3.4.3-mojang:natives-linux").as_deref(), Some("3.4.3"));
+        assert_eq!(lwjgl_core_component_stem("3."), None);
     }
 
     #[test]
