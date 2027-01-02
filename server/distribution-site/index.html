@@ -726,10 +726,11 @@ nav a.link.cur::after{width:100%}
         <strong>没有触屏分支</strong>（分发表是 <code>javap -c</code> 逐条数出来的），所以这块屏上只能把手指折算成 SDL 的
         鼠标与键盘事件。三条状态通道必须同时喂：事件队列、<code>SDL_GetKeyboardState()</code> 那张 bool 数组
         （<code>SDL_PushEvent</code> <strong>不</strong>更新它）、以及 <code>SDL_SetModState()</code>（鼠标按钮的修饰态取自
-        全局而不在事件体里）。目录 27 条动作 / 5 个分组、候选绑定 3 个鼠标按钮 + 31 个键，改绑即时生效、
+        全局而不在事件体里）。目录 27 条动作 / 5 个分组，候选绑定从这轮起的<strong>一把 108 键的键盘</strong>里挑
+        （功能 16 / 主键 61 / 编辑 6 / 方向 4 / 小键盘 17 / 媒体 4，另给 3 颗鼠标键），改绑即时生效、
         存档只留与默认不同的条目；移动事件同时写绝对坐标与增量，因为指针被 grab 时游戏读 dx/dy、
         没 grab 时读 <code>x - xpos</code>。屏上那层是单个自绘 View（不引第三方控件库），两种模式、
-        多点分流、聊天与指令输入框、常用指令预设。15 个单元测试与两档交叉编译已过，
+        多点分流、聊天与指令输入框、常用指令预设。21 个单元测试与两档交叉编译已过，
         这一层已经<strong>真机玩到了</strong>：默认分层编译那一档从主菜单进世界、<code>加载地形中</code> 之后是第一人称画面，
         <code>破坏</code> 按下去有反应，<code>背包</code> 打开的是生存物品栏，整轮 <code>exited due to signal 11</code> 为 0。
         同一次排查暴露了一个只有真机才会暴露的问题：屏上点「背包」没反应，<strong>不是注入坏了</strong>——设备上存着一份把
@@ -737,7 +738,7 @@ nav a.link.cur::after{width:100%}
         默认键 <code>E</code> 就被盖掉了（清掉之后日志是 <code>映射 背包 → E</code>，状态行从
         <code>改过的键=1</code> 回到 <code>改过的键=0</code>）。所以现在键帽会把<strong>这颗实际发的键</strong>印在右上角
         （<code>背包 E</code>、<code>丢弃 Q</code>、<code>调试屏 F3</code>…），动作目录读不到时只显示中文名、不瞎猜一个键，
-        这条口径由一个单元测试钉住。<strong>角标这一条改动本身还没在真机游戏里看过</strong>，仍按「已实现」计。
+        这条口径由一个单元测试钉住。<strong>角标已在真机看过</strong>：自定义按钮重启后仍带着 <code>F5</code> 角标，面板一行读回 <code>F7 · 现在=F7</code>。
         <strong>开合成台 / 背包时浮层会自动切到指针模式</strong>：摇杆档里一次点击是「拖镜头」，菜单根本点不动，
         所以「界面开了没有」得有判据——不读 MC，读 SDL 的窗口状态：<code>MouseHandler.grabMouse</code>
         开界面时会放开鼠标，<code>nativeWindowGrab()</code> 把「拿到窗口 / 两个查询符号在不在 / 当前是否抓着」
@@ -748,7 +749,49 @@ nav a.link.cur::after{width:100%}
         <code>第一次看到窗口抓鼠标（位=0x17），界面自动切指针开始生效</code> → 四对
         <code>界面开（抓鼠标位=0x7）</code> / <code>界面关（抓鼠标位=0x17）</code>，截图里合成台九格对应角标
         「指针」、ESC 之后回到「操作」；角标手动点一下会脱离自动跟随，
-        免得玩家刚按下「操作」又被界面事件抢回去。这一档还补了<strong>焦点守卫</strong>：上一版把「放开鼠标」直接当成「玩家开了界面」，一发系统通知就误切档（<code>15:21:37.701 FocusPlugin onNotificationPosted</code> 之后 <strong>1 ms</strong> 打出 <code>界面开（抓鼠标位=0x7）</code>，摇杆白闪一秒）；现在窗口没焦点时这个信号不作数，复测一轮 210 条通知事件，与 <code>界面开</code> 最近的两条相差 <strong>0.894 / 0.423 秒</strong>，没再贴脸出现。</small>
+        免得玩家刚按下「操作」又被界面事件抢回去。这一档还补了<strong>焦点守卫</strong>：上一版把「放开鼠标」直接当成「玩家开了界面」，一发系统通知就误切档（<code>15:21:37.701 FocusPlugin onNotificationPosted</code> 之后 <strong>1 ms</strong> 打出 <code>界面开（抓鼠标位=0x7）</code>，摇杆白闪一秒）；现在窗口没焦点时这个信号不作数，复测一轮 210 条通知事件，与 <code>界面开</code> 最近的两条相差 <strong>0.894 / 0.423 秒</strong>，没再贴脸出现。
+        <br><br>
+        <strong>2027-01-02 这一轮把「能改键」改成「能改能加」</strong>：键帽位置原先按像素写死在代码里，
+        换键只有 34 项下拉。现在键位表是注入层里的一份数据 —— <code>KEYBOARD</code> 108 条
+        <code>{code, name, zone}</code>，颗数、scancode 唯一性、十个分区齐全、34 条常用候选同名存在<strong>全是断言</strong>：
+        主键盘的 <code>1</code>=30 与小键盘的 <code>1</code>=89 是两颗不同的 scancode，专门断言不等，因为《Minecraft》也分开认
+        （<code>INPUT_K_1</code> / <code>INPUT_K_KP_1</code>）；媒体键 127 / 128 / 129 / 271 超出 255，走键码规则里
+        <code>SDLK_SCANCODE_MASK</code> 那一支，所以以前根本进不了候选表、现在绑得出去。
+        <pre style="margin:10px 0;padding:10px 12px;overflow-x:auto;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12);border-radius:8px;font-size:11.5px;line-height:1.6">  功能键      Esc  F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12  打印  滚动锁  暂停键     16
+  主键·数字行   `  1 2 3 4 5 6 7 8 9 0  -  =  退格                                  14
+  主键·上排     Tab  Q W E R T Y U I O P  [  ]  \                                   14
+  主键·中排     大写锁  A S D F G H J K L  ;  '  回车                                13
+  主键·下排     左 Shift  Z X C V B N M  ,  .  /  右 Shift                          12
+  主键·底排     左 Ctrl  左 Win  左 Alt  空格  右 Alt  右 Win  菜单键  右 Ctrl         8
+  编辑键      插入  Home  PgUp  删除  End  PgDn                                     6
+  方向键      上  左  下  右                                                        4
+  小键盘      Num 锁  除  ×  −  ＋  数字回车  7 8 9  4 5 6  1 2 3  0  .              17
+  媒体键      静音  音量 +  音量 −  播放/暂停                                        4
+                                                                        合计 = 108</pre>
+        面板里点一行，就是这把按物理分区一排一排摆开的键盘（每排横向滚动），鼠标键单列一排——它的 <code>code</code>
+        与 scancode 不在同一个命名空间，<code>kind</code> 也不同，到 JNI 才折成 0 / 1。键表、键帽角标、存档读回同一个口径，
+        所以不会出现「面板写着 E、按下去发别的键」。
+        <br>
+        <strong>布局编辑在游戏里当场做</strong>：拖中心挪位置、拖右下角改大小、点右上角删除，摇杆同样可挪可缩可删（它在比例表里占自己的 id，删掉后判定一起归零，不然旧圈还留在原地吃掉本该给视角的触摸）。
+        几何按<strong>占安全区宽高的比例</strong>存盘（操作 / 指针各一份），所以转屏、换分辨率、改缩放都不会把按钮留在屏外或系统栏底下；
+        <strong>没编辑过的设备仍走那套逐颗写死的出厂几何，画面一个像素都不变</strong>。切模式会先落盘退出编辑，免得正在拖的键帽被另一套布局换掉。
+        <br>
+        <strong>「＋新增」造玩家自己的按钮</strong>：先起名、再从同一张键表挑键，<strong>挑中键才真的落进布局</strong>，
+        取消或按返回键只清掉待办，不会留下一颗按了没反应的死键。自定义 id 是 <code>cu-</code> 前缀（前缀、长度、字符集都有校验），
+        但它和内置那 27 条<strong>共用同一张覆盖表、同一个 <code>nativeAction</code></strong>，所以键的语义仍然在 Rust 侧、仍然被
+        <code>cargo test</code> 覆盖，也没有为它加一条新通道。代价只是第 18 个 JNI 入口 <code>nativeForgetBinding(id)</code>：
+        删按钮必须<strong>先按当前绑定补发一次抬起、再摘掉覆盖项</strong>，顺序反过来就是「id 先没了、松键时按 id 查不到绑定」，
+        那一键永远卡在下行状态。「内置键位全部恢复默认」也因此只清内置那 27 条，玩家的按钮留着。
+        <br>
+        <strong>状态</strong>：这一轮过的门是桌面 <code>cargo test --offline --lib</code>（<code>android_input</code> 21 项、整库
+        287 passed / 0 failed / 5 ignored）、<code>aarch64</code> 与 <code>armv7</code> 两档 <code>cargo check</code>、
+        <code>:app:compileArm64ReleaseKotlin</code>、<code>tsc --noEmit</code>，<strong>布局编辑与 108 键选择器也已上屏</strong>：
+        <code>0.7.5.8-t27</code> 第一轮在 25102RKBEC（Android 17，2608×1200）按出四处只在真机才暴露的缺陷——拖拽把手指位置当键帽中心（偏出中心多远就凭空跳多远，往左上拖被夹到 (0,0)）、
+        第二下无条件弹键表把拖拽抢成换键、按过「恢复布局」之后比例表清空导致拖不动、以及同样在恢复之后删除是空操作却照打成功日志；
+        修完的 <code>0.7.5.8-t27b</code>（sha256 <code>1d095426…384c16</code>，三道装机闸门全过）逐条重验，日志原文是
+        <code>已挪位 pick_block → 中心 (0.753, 0.524) · 尺寸 (0.11, 0.111)，这一指走了 (-455, -182) px</code>、
+        <code>已新增自定义按钮 cu-911819（自定义）→ 键 F5</code>、<code>布局已存盘：操作模式 0 个元素，指针模式 11 个元素</code>，
+        存盘之后 <code>install -r</code> 与整进程重启都不丢。</small>
       </div>
 
       <div class="dl">

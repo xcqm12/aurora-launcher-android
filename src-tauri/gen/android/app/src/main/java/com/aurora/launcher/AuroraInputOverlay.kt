@@ -157,8 +157,12 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
   private var editPid = INVALID
   private var editTargetId: String? = null
   private var editResize = false
-  private var editOffX = 0f
-  private var editOffY = 0f
+  private var editStartCx = 0f
+  private var editStartCy = 0f
+  private var editDownX = 0f
+  private var editDownY = 0f
+  /** 第二下按在同一颗上时记下它：松手时几乎没动才算「原地换键」，动了就是拖拽。 */
+  private var editTapId: String? = null
   private val editAddRect = RectF()
   private val editResetRect = RectF()
   private val editDoneRect = RectF()
@@ -745,7 +749,16 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
     return out
   }
 
-  private fun specOf(id: String?): Spec? = id?.let { key -> specsOf(mode)?.firstOrNull { it.id == key } }
+  private fun specOf(id: String?): Spec? = id?.let { key -> editableSpecs()?.firstOrNull { it.id == key } }
+
+  /**
+   * 编辑要落笔的那份比例表。「恢复布局」把内存表清空了，这里就地按当前画面重新折算一次，
+   * 否则恢复之后拖哪颗都是 [editDrag] 直接 return，看着像整个编辑器坏了。
+   */
+  private fun editableSpecs(): MutableList<Spec>? = specsOf(mode) ?: captureDefaults()
+
+  /** 千分之一屏，和存档同一个口径，方便拿日志对着 JSON 核。 */
+  private fun p3(v: Float) = (v * 1000f).roundToInt() / 1000.0
 
   private fun allSpecs(): List<Spec> = (playSpecs ?: emptyList()) + (pointerSpecs ?: emptyList())
 
@@ -775,10 +788,12 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
     selected = null
     editPid = INVALID
     editTargetId = null
+    editTapId = null
     saveAllLayouts()
     relayout()
     invalidate()
-    Log.i(TAG, "布局已存盘：操作模式 ${playSpecs?.size ?: 0} 个元素，指针模式 ${pointerSpecs?.size ?: 0} 个元素")
+    Log.i(TAG, "布局已存盘：操作模式 ${playSpecs?.size ?: 0} 个元素，指针模式 ${pointerSpecs?.size ?: 0} 个元素" +
+      "（0 = 这一模式按出厂几何摆）")
   }
 
   /** 选中键帽右下角的「改大小」把手。 */
@@ -839,7 +854,7 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
         return
       }
       if (gripOf(sel).contains(x, y)) {
-        beginDrag(event.getPointerId(index), selId!!, true, sel)
+        beginDrag(event.getPointerId(index), selId!!, true, sel, x, y)
         return
       }
     }
@@ -849,26 +864,30 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
       return
     }
     if (target == selId) {
-      // 原地第二下 = 换键（第一下只是选中，好让 × 和把手露出来）。
-      selected = null
-      if (target == STICK_ID || target in NO_BIND_IDS) {
-        sayNotRebindable(textOf(target))
-      } else {
-        pickKeyboard(target, textOf(target))
-      }
+      // 第二下也按「挪位置」起手；只有松手时几乎没动，才当原地换键（见 [editUp]）。
+      editTapId = target
+      beginDrag(event.getPointerId(index), target, false, editRect(target) ?: return, x, y)
       return
     }
+    editTapId = null
     selected = target
-    beginDrag(event.getPointerId(index), target, false, editRect(target) ?: return)
+    beginDrag(event.getPointerId(index), target, false, editRect(target) ?: return, x, y)
   }
 
-  /** 记住起手势时元素的中心，之后每帧按「手指相对中心」换算，键帽不会因为按下点偏了就跳一下。 */
-  private fun beginDrag(pid: Int, targetId: String, resize: Boolean, rect: RectF) {
+  /**
+   * 记住起手势时元素的中心**和手指落点**，之后每帧按「中心 + 手指位移」换算。
+   * 只记中心不记手指的话，按下点偏出中心多远，键帽就凭空跳多远。
+   */
+  private fun beginDrag(
+    pid: Int, targetId: String, resize: Boolean, rect: RectF, downX: Float, downY: Float,
+  ) {
     editPid = pid
     editTargetId = targetId
     editResize = resize
-    editOffX = if (resize) 0f else rect.centerX()
-    editOffY = if (resize) 0f else rect.centerY()
+    editStartCx = rect.centerX()
+    editStartCy = rect.centerY()
+    editDownX = downX
+    editDownY = downY
   }
 
   private fun editDrag(event: MotionEvent) {
@@ -891,16 +910,36 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
       sp.w = (dx * 2f / (sw * s)).coerceIn(0.03f, 1f)
       if (!sp.stick) sp.h = (dy * 2f / (sh * s)).coerceIn(0.03f, 1f)
     } else {
-      sp.cx = ((x - editOffX - safeL) / sw).coerceIn(0f, 1f)
-      sp.cy = ((y - editOffY - safeT) / sh).coerceIn(0f, 1f)
+      sp.cx = ((editStartCx + (x - editDownX) - safeL) / sw).coerceIn(0f, 1f)
+      sp.cy = ((editStartCy + (y - editDownY) - safeT) / sh).coerceIn(0f, 1f)
     }
     relayout()
   }
 
   private fun editUp(event: MotionEvent) {
     if (editPid != INVALID && event.getPointerId(event.actionIndex) == editPid) {
+      val tap = editTapId
+      val tgt = editTargetId
+      val resize = editResize
+      val i = event.actionIndex
       editPid = INVALID
       editTargetId = null
+      editTapId = null
+      val dx = event.getX(i) - editDownX
+      val dy = event.getY(i) - editDownY
+      val moved = dx * dx + dy * dy > DRAG_SLOPE * DRAG_SLOPE
+      // 第二下按在同一颗上、这一指几乎没挪窝 = 原地换键；挪过就是拖完了，别弹键盘。
+      if (tap != null && !moved) {
+        selected = null
+        if (tap == STICK_ID || tap in NO_BIND_IDS) sayNotRebindable(textOf(tap))
+        else pickKeyboard(tap, textOf(tap))
+      } else if (tgt != null && moved) {
+        // 数字回执：光看截图说不清「跟不跟手」，把落点比例打出来才能对着手指坐标算。
+        specOf(tgt)?.let { sp ->
+          Log.i(TAG, "已${if (resize) "改大小" else "挪位"} $tgt → 中心 (${p3(sp.cx)}, ${p3(sp.cy)}) · " +
+            "尺寸 (${p3(sp.w)}, ${p3(sp.h)})，这一指走了 (${dx.roundToInt()}, ${dy.roundToInt()}) px")
+        }
+      }
       // 松手就落盘，不等「完成」——编辑到一半被系统杀掉也不该白忙一场。
       saveAllLayouts()
     }
@@ -938,8 +977,10 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
 
   /** 删一颗按钮：两份布局里都摘掉，`cu-` 的绑定一起忘掉（内置那 27 条只恢复默认、不删）。 */
   private fun removeSpec(id: String) {
-    specsOf(Mode.PLAY)?.removeAll { it.id == id }
-    specsOf(Mode.POINTER)?.removeAll { it.id == id }
+    // 当前这一模式按画面折算一份出来再摘（刚「恢复布局」时表是空的）；另一模式只在已有存档时摘。
+    editableSpecs()?.removeAll { it.id == id }
+    val other = if (mode == Mode.PLAY) pointerSpecs else playSpecs
+    other?.removeAll { it.id == id }
     saveAllLayouts()
     if (id.startsWith("cu-") && ready) SdlMinecraftActivity.nativeForgetBinding(id)
     pressing.entries.removeAll { it.value == id }
