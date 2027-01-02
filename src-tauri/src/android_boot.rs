@@ -202,27 +202,28 @@ fn boot_android(
     // getenv 的，等 Java 侧跑起来再设就晚了。（`LD_LIBRARY_PATH` 更特殊：linker 在进程启动时
     // 就缓存过了，运行期改了没用，所以库的位置只能走 `-D` 属性，见 android_runtime 模块头。）
     let abi = crate::android_runtime::abi_key();
+    // 三张原生层表（预检名单 / 随 APK 复制清单 / `org.lwjgl.*.libname` 属性）都从版本 JSON 的
+    // 模块清单推，不再按 26.4.1 写死。输入用 classpath + 待补库坐标两处，理由见 `NativeFace`。
+    let face_names: Vec<&str> = classpath
+        .iter()
+        .map(|path| path.as_str())
+        .chain(plan.missing_natives.iter().map(|coord| coord.as_str()))
+        .collect();
+    let backend = crate::android_renderer::WindowBackend::from_jars(face_names.iter().copied());
+    let face = crate::launch::android_native_face(backend, face_names.iter().copied());
     // LWJGL 2 那一代（1.12 及以前）自带窗口层、压根不提 glfw，`from_jars` 的保守默认也会把它算成
     // GLFW，所以闸门另认一次「版本自己有没有说要 glfw」——没说的不拦。
-    let glfw_named = crate::android_renderer::jars_reference_glfw(
-        classpath
-            .iter()
-            .map(|path| path.as_str())
-            .chain(plan.missing_natives.iter().map(|coord| coord.as_str())),
-    );
-    let backend = crate::android_renderer::WindowBackend::from_jars(
-        classpath
-            .iter()
-            .map(|path| path.as_str())
-            .chain(plan.missing_natives.iter().map(|coord| coord.as_str())),
-    );
-    // 26.4 起版本 JSON 用 `org.lwjgl:lwjgl-sdl` 顶掉了 glfw，窗口层只能交给 SDL：那条线程由
-    // 官方 Java 胶水起（见 `android_sdl` 模块头），游戏跑在 SDLThread 上，EGL 归 SDL 管。
-    // 老的 SurfaceView 自绘档只服务 GLFW 那一代（以及「渲染自测」那三帧），两条不能并存。
+    let glfw_named = crate::android_renderer::jars_reference_glfw(face_names.iter().copied());
+    // 26.3 起版本 JSON 用 `org.lwjgl:lwjgl-sdl` 顶掉了 glfw（边界是 26.2 → 26.3，不是先前记的
+    // 「26.4 起」；六份 piston-meta JSON 的核对见 `android_renderer` 模块头），窗口层只能交给
+    // SDL：那条线程由官方 Java 胶水起（见 `android_sdl` 模块头），游戏跑在 SDLThread 上，
+    // EGL 归 SDL 管。老的 SurfaceView 自绘档只服务 GLFW / LWJGL 2 那一代，两条不能并存。
     let uses_sdl = matches!(backend, crate::android_renderer::WindowBackend::Sdl);
+    // 档位可以现场点名（和 `debug.aurora.vksurf` 同一套手法）：A/B 两个渲染层时不必为对照重出包。
+    let forced = crate::debug_prop("debug.aurora.renderer");
     let renderer = match (crate::android_runtime::runtime_root(app), abi) {
         (Ok(root), Some(abi)) => {
-            crate::android_renderer::select(&root.to_string_lossy(), Some(abi), backend)
+            crate::android_renderer::select(&root.to_string_lossy(), Some(abi), backend, &forced)
         }
         _ => None,
     };
@@ -247,17 +248,34 @@ fn boot_android(
     // ——这颗 GPU 在 EGL 上请求桌面 GL 3.3 core 是直接 `EGL_BAD_ATTRIBUTE` 的（test11 真机原文），
     // ANGLE 与系统 GLES 都只发 ES。两样缺任一样，原先的现场都是游戏自己那份看不懂的
     // `UnsatisfiedLinkError` 崩溃报告，所以起 JVM 之前先把「查过哪些位置、还差哪几样」说出去。
-    // 探到 glfw 时下发的是**真正 dlopen 成功的那个名字**，不是候选表里的第一个；属性吃绝对路径
+    // 探到窗口层时下发的是**真正 dlopen 成功的那个名字**，不是候选表里的第一个；属性吃绝对路径
     // （jar 里的 `org.lwjgl.glfw.libname` 默认值才是裸名 `glfw`）。
-    if !uses_sdl && glfw_named {
+    // LWJGL 2 那一代没有这条属性——那颗 `liblwjgl.so` 由 LWJGL 2 自己按 `org.lwjgl.librarypath`
+    // 绝对加载（实测 `org.lwjgl.Sys$1.run()`），这里只把它探到的来路写进日志。
+    let lwjgl2_door = matches!(backend, crate::android_renderer::WindowBackend::Lwjgl2);
+    if !uses_sdl && (glfw_named || lwjgl2_door) {
+        let candidates = if lwjgl2_door {
+            crate::android_renderer::lwjgl2_candidates(&plan.natives_dir, &extra_dirs)
+        } else {
+            crate::android_renderer::glfw_candidates(&plan.natives_dir, &extra_dirs)
+        };
         let mut probed: Vec<(String, bool)> = Vec::new();
-        for cand in crate::android_renderer::glfw_candidates(&plan.natives_dir, &extra_dirs) {
+        for cand in candidates {
             let ok = crate::android_runtime::open_lib(std::path::Path::new(&cand)).is_ok();
             probed.push((cand, ok));
         }
-        match crate::android_renderer::glfw_gate(&probed, chosen) {
+        let gate = if lwjgl2_door {
+            crate::android_renderer::lwjgl2_gate(&probed, chosen)
+        } else {
+            crate::android_renderer::glfw_gate(&probed, chosen)
+        };
+        match gate {
             crate::android_renderer::GlfwGate::Ready(path) => {
-                sys_props.push(("org.lwjgl.glfw.libname".to_string(), path));
+                if lwjgl2_door {
+                    out.detail = format!("{} 窗口层 {path}", out.detail);
+                } else {
+                    sys_props.push(("org.lwjgl.glfw.libname".to_string(), path));
+                }
             }
             crate::android_renderer::GlfwGate::Missing(reason) => {
                 out.stage = "窗口层".into();
@@ -303,8 +321,16 @@ fn boot_android(
     // `org.lwjgl.egl.libname` 给出真实名字；这颗是 NDK 公开库，`loadNativeFromSystem`
     // 用 dlopen 按名字取，不需要我们带文件。两个属性都是懒读（`GL.<clinit>` 里才第一次
     // `get()`），所以走 `sys_props` 的 `System.setProperty` 来得及，不必塞进 JVM 创建参数。
-    sys_props.push(("org.lwjgl.opengl.contextAPI".to_string(), "EGL".to_string()));
-    sys_props.push(("org.lwjgl.egl.libname".to_string(), "libEGL.so".to_string()));
+    //
+    // 这两条只在 SDL 那一代（26.3+）成立，别的世代不能一套下发到底：`contextAPI` 是
+    // `Configuration.OPENGL_CONTEXT_API`，取的是 `Platform.EGL` 枚举，而 `lwjgl-egl` 这个模块
+    // 是 3.3.x 才进版本 JSON 的——1.13.2 的 JSON 里没有它，那一代的 `GL.create()` 读到 EGL
+    // 之后没有对应的原生层可加载；LWJGL 2 更是连这套键都不认（见 `props_for`）。所以按
+    // `NativeFace::egl_props` 走，判据是「窗口层是 SDL」或「版本清单里真的带了 lwjgl-egl」。
+    if face.egl_props {
+        sys_props.push(("org.lwjgl.opengl.contextAPI".to_string(), "EGL".to_string()));
+        sys_props.push(("org.lwjgl.egl.libname".to_string(), "libEGL.so".to_string()));
+    }
     // 工作目录只能走 JVM 创建参数。log4j2.xml 里那个 `logs/latest.log` 是相对路径，而 Linux 上
     // `java.io.UnixFileSystem` 把 `user.dir` 收在构造期读到的 `private final String userDir`
     // （`StaticProperty.userDir()`）里，起完 JVM 再 `System.setProperty("user.dir", …)` 改不动
@@ -458,7 +484,9 @@ fn boot_android(
     sys_props.push(("jna.noclasspath".to_string(), "true".to_string()));
     sys_props.push(("jna.debug_load".to_string(), "true".to_string()));
     if let Some(res) = chosen {
-        sys_props.extend(res.props.iter().cloned());
+        // 档位给的那批 `-D` 要按世代过一遍：gl4es 档的 `AURORA_GL_LIB` 和 `LIBGL_*` 两类都留得下，
+        // 但 LWJGL 2 那一代不读任何 `org.lwjgl.*.libname`，给它等于凭空造出一条「看着像接上了」的属性。
+        sys_props.extend(crate::android_renderer::props_for(backend, &res.props));
     }
     let renderer_note = match &renderer {
         Some(item) => format!("；{}", item.line),
@@ -497,6 +525,10 @@ fn boot_android(
     // `libSDL3.so` 从这份复制清单里拿掉了，而且**旧实例里的那颗要删掉**：窗口层换到 SDL 之后，
     // 那颗只能有「随 APK 装的这一份」，实例目录里留一份同名文件，LWJGL 就会 dlopen 出第二个
     // SDL3 实例（详见 `launch.rs` 的 `LWJGL_LIB_PROPS`）。test9 的实例目录里已经躺了一颗。
+    //
+    // 这一张名单现在由 `NativeFace::bundled` 按版本 JSON 推：1.13.2 没有 vma，1.7.10 连 LWJGL 3
+    // 都不带（那份清单是空的——它的窗口层来自组件包，不随 APK 装，见 `android_renderer::lwjgl2_gate`），
+    // 硬编码六颗等于给老版本报「已放好」然后再让它撞一个完全不同的坑。
     let stale_sdl = std::path::Path::new(&plan.natives_dir).join("libSDL3.so");
     if stale_sdl.is_file() {
         out.detail = match std::fs::remove_file(&stale_sdl) {
@@ -507,14 +539,7 @@ fn boot_android(
     match bundled_sources() {
         Err(reason) => out.detail = format!("{reason}；{detail}", reason = reason, detail = out.detail),
         Ok(sources) => {
-            for name in [
-                "liblwjgl.so",
-                "liblwjgl_opengl.so",
-                "liblwjgl_stb.so",
-                "liblwjgl_vma.so",
-                "libflite.so",
-                "libflite_cmu_us_kal16.so",
-            ] {
+            for name in face.bundled.iter().copied() {
                 let mut placed = None;
                 let mut trouble = String::new();
                 for source in &sources {
@@ -554,17 +579,27 @@ fn boot_android(
             meta.len(),
             jna_so = jna_so.display()
         ),
-        Err(_) => format!(
+        Err(_) if face.precheck.contains(&"libjnidispatch.so") => format!(
             "{} natives 目录里没有 libjnidispatch.so，MC 会在加载 JNA 那步判死（下不到 jna 的 Android aar）",
             out.detail
         ),
+        // 这一代没点名 JNA（1.7.10 不带它；更老的世代只在 oshi 那条路上碰，MC 自己 catch 得住），
+        // 说「会判死」就是把没做的事说成做错的事。
+        Err(_) => out.detail,
     };
     // 六颗实体库的绝对路径属性。放在这里而不是上面的属性块里：那条只讲「去哪找」，这几条讲的是
     // 「已经落到了哪」，必须等 natives 解压、APK 里那几颗复制好、组件包取完之后再算，
     // 而且要跳过磁盘上不存在的那些——`Library.loadSystem` 的 METHOD 1 收到绝对路径就只认绝对
     // 路径，指向不存在的文件比不下发更难查。`org.lwjgl.util.DebugLoader=true` 是同一条规则里
     // 要求一起给的：真机上它是唯一能看到 LWJGL 逐条 loader 决策的通道。
-    sys_props.extend(crate::launch::lwjgl_lib_props(&plan.natives_dir));
+    //
+    // 只下发这一代认得的键（`NativeFace::libname_keys`）：1.13.2 不带 freetype/shaderc/spvc，
+    // 给一条指向不存在文件的绝对路径，`Library.loadSystem` 的 METHOD 1 会不回退地撞成
+    // `UnsatisfiedLinkError`；LWJGL 2 那一代一个键都不认，这里只剩 `DebugLoader` 一条。
+    sys_props.extend(crate::launch::lwjgl_lib_props(
+        &plan.natives_dir,
+        &face.libname_keys,
+    ));
     // Vulkan 这条属性不在 `lwjgl_lib_props` 里：那一张表讲的是「natives 目录里我们自己的那颗」，
     // 而 vulkan 要用的是**系统**那颗 loader。为什么值得单列：MC 26.4 的 renderpearl 先试 Vulkan
     // （`Minecraft.java:522`）再试 OpenGL（`:525`），而 OpenGL 那半在真机上必死——
@@ -600,7 +635,8 @@ fn boot_android(
             }
         }
     }
-    // 十颗库逐个 dlopen，缺哪颗当场说哪颗。这一步必须在起 JVM 之前：MC 的七个 loader 里六个
+    // 这一代点名的那几颗逐个 dlopen（名单来自版本 JSON，见 `NativeFace::precheck`；26.4.1 是十颗），
+    // 缺哪颗当场说哪颗。这一步必须在起 JVM 之前：MC 的七个 loader 里六个
     // 致命（只有 tryLoadingVulkan 自己 catch Throwable），少一颗的现场是一份看不懂的游戏崩溃报告，
     // 而原因其实是启动器给的包不完整。绝对路径 dlopen **不会**带上同目录的兄弟依赖：bionic
     // 解析 DT_NEEDED 只看命名空间的搜索路径和「已经装上的库」，所以 `preflight_native_libs`
@@ -612,7 +648,7 @@ fn boot_android(
     // 的 .so 刚刚被链接器映射成代码段（`preflight_native_libs` 逐个 dlopen 过），
     // 同一套挂载属性自然也能让 libffi 映射它的 trampoline。
     crate::android_runtime::set_env("LIBFFI_TMPDIR", &plan.natives_dir);
-    match preflight_native_libs(&plan.natives_dir) {
+    match preflight_native_libs(&plan.natives_dir, &face.precheck) {
         Ok(note) => out.detail = format!("{} {note}", out.detail),
         Err(error) => {
             out.stage = "原生层".into();
@@ -1556,7 +1592,7 @@ fn dump_crash_reports(dir: &str) {
 /// 拿到的句柄故意不 dlclose：这些库 JVM 起来之后本来就要用，同一个进程里同一颗再开一次是
 /// refcount +1；反过来若真去 close，反而可能把已经映射的符号表拆了。
 #[cfg(target_os = "android")]
-fn preflight_native_libs(natives_dir: &str) -> Result<String, String> {
+fn preflight_native_libs(natives_dir: &str, names: &[&str]) -> Result<String, String> {
     let dir = std::path::Path::new(natives_dir);
     // 先把整包过一遍，让被依赖的那颗先进全局组。bionic 解析 DT_NEEDED 时只看命名空间的
     // 搜索路径和「已经装上的库」，不会去看调用方那颗 `.so` 旁边的目录，所以真机上第一轮
@@ -1596,7 +1632,7 @@ fn preflight_native_libs(natives_dir: &str) -> Result<String, String> {
         }
     }
     let mut sizes = Vec::new();
-    for name in crate::launch::ANDROID_NATIVE_PRECHECK {
+    for name in names {
         // SDL 那颗按 soname 验，不拼实例目录：它只随 APK 装在 nativeLibraryDir，由
         // `SDLActivity` 用 `System.loadLibrary` 装上，LWJGL 那边也必须落到同一份实例上
         // （理由见 `launch.rs` 里 `LWJGL_LIB_PROPS` 的注释）。这里能按名字 dlopen 到，
@@ -1631,7 +1667,8 @@ fn preflight_native_libs(natives_dir: &str) -> Result<String, String> {
         ));
     }
     Ok(format!(
-        "原生层装入 {loaded} 颗、十颗致命库可加载：{}",
+        "原生层装入 {loaded} 颗、{} 颗致命库可加载：{}",
+        names.len(),
         sizes.join(" ")
     ))
 }

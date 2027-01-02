@@ -1708,52 +1708,214 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// 就是这个坑），也不往实例目录复制那颗文件，让 LWJGL 走到 `loadNativeFromSystem("libSDL3.so")`：
 /// 按 soname 的 dlopen 走的是本进程命名空间的搜索路径，命中的正是 `System.loadLibrary` 已经
 /// 装上的那一份，天然去重。
-const LWJGL_LIB_PROPS: &[(&str, &str)] = &[
-    ("org.lwjgl.libname", "liblwjgl.so"),
-    ("org.lwjgl.openal.libname", "libopenal.so"),
-    ("org.lwjgl.spvc.libname", "libspirv-cross.so"),
-    ("org.lwjgl.freetype.libname", "libfreetype.so"),
-    ("org.lwjgl.shaderc.libname", "libshaderc.so"),
-    ("org.lwjgl.shaderc.spirv_tools.libname", "libSPIRV-Tools-shared.so"),
+const LWJGL_LIB_PROPS: &[(&str, &str, &str)] = &[
+    ("org.lwjgl.libname", "liblwjgl.so", "lwjgl"),
+    ("org.lwjgl.openal.libname", "libopenal.so", "lwjgl-openal"),
+    ("org.lwjgl.spvc.libname", "libspirv-cross.so", "lwjgl-spvc"),
+    ("org.lwjgl.freetype.libname", "libfreetype.so", "lwjgl-freetype"),
+    ("org.lwjgl.shaderc.libname", "libshaderc.so", "lwjgl-shaderc"),
+    (
+        "org.lwjgl.shaderc.spirv_tools.libname",
+        "libSPIRV-Tools-shared.so",
+        "lwjgl-shaderc",
+    ),
 ];
 
-/// 起 JVM 之前要逐个 dlopen 的十颗。顺序按真机 crash report 的 `Loading order` 字段
-/// （`OpenAL,SDL,spvc,freetype,OpenGL,shaderc,STB`），`libjnidispatch.so` 再往前——
-/// `NativeLibrariesBootstrap.loadLibraries` 第一件正事是无条件 `loadJNA()`，它在
-/// `liblwjgl.so` 之前；`liblwjgl_opengl.so` / `liblwjgl_stb.so` 排在 core 之后，
-/// 因为 OpenGL 和 STB 是最后两个 loader。
+/// 版本 JSON 里的 LWJGL 模块 → 这一代在安卓上**必须能加载**的那颗 `.so`。数组顺序就是预检顺序，
+/// 按 26.4.1 真机 crash report 的 `Loading order`（OpenAL,SDL,spvc,freetype,OpenGL,shaderc,STB）
+/// 钉的，vma 再往后（test12 点名 `NativeLibrariesBootstrap.loadVma`）。
 ///
-/// `liblwjgl_vma.so` 是 test12 真机加进来的：`loadLibraries()` 那八个名字（SDL/OpenGL/OpenAL/
-/// STB/freetype/shaderc/spvc/vma）经 `Collections.shuffle` 打乱后逐个 load，vma 也在其中，
-/// 缺它当场就是 `UnsatisfiedLinkError: Failed to locate library: liblwjgl_vma.so`，
-/// 栈顶 `NativeLibrariesBootstrap.loadVma(…:348)` → `org.lwjgl.util.vma.Vma.<clinit>`。
-///
-/// 这十颗 loader 六颗致命（只有 `tryLoadingVulkan()` 自己 catch Throwable），所以缺哪颗都
-/// 会伪装成「游戏启动失败」。缺库这件事在启动器里就该说清楚：库文件是启动器给的。
-pub(crate) const ANDROID_NATIVE_PRECHECK: &[&str] = &[
-    "libjnidispatch.so",
-    "libopenal.so",
-    "libSDL3.so",
-    "libspirv-cross.so",
-    "libfreetype.so",
-    "liblwjgl.so",
-    "libshaderc.so",
-    "liblwjgl_opengl.so",
-    "liblwjgl_stb.so",
-    "liblwjgl_vma.so",
+/// `lwjgl-glfw` 故意是空表：那颗窗口层不在这里报，它由 `android_renderer::glfw_gate` 那道门管，
+/// 两处都报同一个缺失只会让人以为是两件事。`lwjgl-jemalloc` / `lwjgl-tinyfd` / `lwjgl-vulkan`
+/// 同样是空的，理由分别是「分配器已钉成 `system`」（见 `android_boot` 里 `org.lwjgl.system.allocator`
+/// 那段真机现场）、「原生文件对话框不在启动路径上」、「vulkan 用的是系统 loader 加我们自己的
+/// `libaurora_vk_surface.so`，走 soname 命中同一份实例」。
+const LWJGL_FACE_LIBS: &[(&str, &[&str])] = &[
+    ("lwjgl-openal", &["libopenal.so"]),
+    ("lwjgl-sdl", &["libSDL3.so"]),
+    ("lwjgl-spvc", &["libspirv-cross.so"]),
+    ("lwjgl-freetype", &["libfreetype.so"]),
+    ("lwjgl", &["liblwjgl.so"]),
+    ("lwjgl-shaderc", &["libshaderc.so"]),
+    ("lwjgl-opengl", &["liblwjgl_opengl.so"]),
+    ("lwjgl-stb", &["liblwjgl_stb.so"]),
+    ("lwjgl-vma", &["liblwjgl_vma.so"]),
+    ("lwjgl-glfw", &[]),
+    ("lwjgl-jemalloc", &[]),
+    ("lwjgl-tinyfd", &[]),
+    ("lwjgl-vulkan", &[]),
 ];
+
+/// 版本 JSON 里的 LWJGL 模块 → 从 APK 的 `nativeLibraryDir` 复制进实例 natives 目录的那些。
+/// 都是本仓库自己为 bionic 编的（`scripts/lwjgl-core-pack.sh` / `scripts/vma-pack.sh`）。
+///
+/// 已知缺口：APK 里这一份是按 3.4.3-mojang 编的，而 LWJGL 的 core **不能跨小版本**用（3.1.6 的
+/// JNI 符号布局和 3.4.3 不同）。给 1.13.2 – 26.2 那几代用，要按每个 LWJGL 版本各编一份
+/// core/opengl/stb 再按 `core_version` 挑名字，那是计划里的 P2-A，不在这一轮。
+const LWJGL_BUNDLED_LIBS: &[(&str, &[&str])] = &[
+    ("lwjgl", &["liblwjgl.so"]),
+    ("lwjgl-opengl", &["liblwjgl_opengl.so"]),
+    ("lwjgl-stb", &["liblwjgl_stb.so"]),
+    ("lwjgl-vma", &["liblwjgl_vma.so"]),
+];
+
+/// 这一代 LWJGL 的原生层形状。三张表都从版本 JSON 的模块清单推出来，不再按 26.4.1 写死。
+///
+/// 为什么值得推一遍：`ANDROID_NATIVE_PRECHECK` 那十颗是按 26.3+ 的
+/// `NativeLibrariesBootstrap.loadLibraries` 量的，而实测六份版本 JSON 的模块清单差得很远——
+/// 1.13.2 只有 core/jemalloc/openal/opengl/glfw/stb（没有 freetype、没有 shaderc/spvc/vma/vulkan），
+/// 1.21.5 多 freetype + tinyfd，26.2 才第一次出现 shaderc/spvc/vma/vulkan，26.3 起 glfw 换成 sdl，
+/// 1.7.10 / 1.12.2 干脆是 `org.lwjgl.lwjgl:lwjgl:2.x`（什么窗口层模块都不带）。拿 26.4.1 那张表
+/// 去拦 1.7.10，报出来的是「包不完整：缺 libSDL3.so」——那是把根本没做的事说成做错的事。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NativeFace {
+    /// 这一代的窗口层，原样带出来：日志、门禁、以及「这套属性该不该发」都按它分支。
+    pub(crate) backend: crate::android_renderer::WindowBackend,
+    /// 起 JVM 之前逐个 dlopen 的名单。空表 = 这一代的缺库判断全在窗口层那道门里。
+    pub(crate) precheck: Vec<&'static str>,
+    /// 要从 APK 复制进 natives 目录的名单。
+    pub(crate) bundled: Vec<&'static str>,
+    /// 这一代会读的 `org.lwjgl.*.libname` 键（再和「文件真的在磁盘上」一起过滤，见
+    /// `lwjgl_lib_props`）。LWJGL 2 那一代是空表：它的 Java 层不认这套键。
+    pub(crate) libname_keys: Vec<&'static str>,
+    /// 要不要下发 `org.lwjgl.opengl.contextAPI=EGL` + `org.lwjgl.egl.libname`。
+    /// 只有 SDL 那一代真机验过这条路（test24），GLFW 世代的 JSON 里根本没有 `lwjgl-egl` 模块。
+    pub(crate) egl_props: bool,
+    /// 日志用的一行形状描述，含从版本 JSON 读到的 LWJGL 核心版本号。
+    pub(crate) label: String,
+}
+
+/// 把一条 jar 名 / maven 坐标归一成 artifactId。
+///
+/// 两种形状都见过：坐标 `org.lwjgl:lwjgl-opengl:3.4.1`（缺库清单里是这种，可能还带
+/// `:natives-linux` 分类器），文件名 `/repo/org/lwjgl/lwjgl-opengl/3.4.1/lwjgl-opengl-3.4.1.jar`。
+/// 文件名按「第一个 `-数字`」切，所以 `lwjgl3ify-2.5.jar` 不会被切成 `lwjgl`。
+fn artifact_token(name: &str) -> &str {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    if let Some((_, rest)) = base.split_once(':') {
+        return rest.split(':').next().unwrap_or("");
+    }
+    let stem = base.strip_suffix(".jar").unwrap_or(base);
+    let bytes = stem.as_bytes();
+    for index in 1..bytes.len() {
+        if bytes[index - 1] == b'-' && bytes[index].is_ascii_digit() {
+            return &stem[..index - 1];
+        }
+    }
+    stem
+}
+
+/// 按版本 JSON 认出来的模块清单 + 窗口层，算出这一代要什么。
+pub(crate) fn android_native_face<'a>(
+    backend: crate::android_renderer::WindowBackend,
+    names: impl Iterator<Item = &'a str>,
+) -> NativeFace {
+    let mut modules: Vec<&'static str> = Vec::new();
+    let mut jna = false;
+    let mut text2speech = false;
+    let mut core_version = String::new();
+    for raw in names {
+        let lower = raw.to_lowercase();
+        let artifact = artifact_token(&lower);
+        jna |= artifact == "jna";
+        text2speech |= artifact == "text2speech";
+        if artifact == "lwjgl" && core_version.is_empty() {
+            core_version = version_after_lwjgl(&lower).unwrap_or_default().to_string();
+        }
+        // `lwjgl_util` / `lwjgl-platform` 是 LWJGL 2 的两个附属包，`lwjgl3ify` 那类第三方衍生
+        // 也不在表里：只认表里出现过的模块名，认不出的跳过——它们要什么库不由版本 JSON 决定。
+        let known = LWJGL_FACE_LIBS.iter().map(|(id, _)| *id).find(|id| *id == artifact);
+        if let Some(id) = known.filter(|_| !matches!(artifact, "lwjgl_util" | "lwjgl-platform")) {
+            if !modules.contains(&id) {
+                modules.push(id);
+            }
+        }
+    }
+    let has = |id: &str| modules.iter().any(|module| *module == id);
+    let mut face = NativeFace {
+        backend,
+        precheck: Vec::new(),
+        bundled: Vec::new(),
+        libname_keys: LWJGL_LIB_PROPS
+            .iter()
+            .filter(|(_, _, module)| has(module))
+            .map(|(prop, _, _)| *prop)
+            .collect(),
+        egl_props: backend == crate::android_renderer::WindowBackend::Sdl || has("lwjgl-egl"),
+        label: String::new(),
+    };
+    match backend {
+        // LWJGL 2：窗口层就是整颗 `liblwjgl.so`（本仓库重编），缺它的判断全部由
+        // `android_renderer::lwjgl2_gate` 那道门给出，这里不再点名第二遍。
+        crate::android_renderer::WindowBackend::Lwjgl2 => {}
+        _ => {
+            // JNA 只点名 SDL 那一代：26.3+ 的 bootstrap 第一件事就是无条件 `loadJNA()`（真机回执），
+            // 而更老的世代只在 oshi 那条路上碰它，MC 自己 catch 得住——拦下来等于凭空加墙。
+            if jna && backend == crate::android_renderer::WindowBackend::Sdl {
+                face.precheck.push("libjnidispatch.so");
+            }
+            for (module, libs) in LWJGL_FACE_LIBS {
+                if has(module) {
+                    face.precheck.extend(libs.iter().copied());
+                }
+            }
+            for (module, libs) in LWJGL_BUNDLED_LIBS {
+                if has(module) {
+                    face.bundled.extend(libs.iter().copied());
+                }
+            }
+            // flite 那两颗是**桩**，不是上游 flite：MC 26.4 的 text2speech 在 `os.name=Linux` 上
+            // 必走 flite，机上没有那颗时 JNA 的兜底搜索会把进程撞成 SIGSEGV（test13）。
+            // 1.7.10 的 JSON 里根本没有 text2speech，所以这条也跟着版本清单走。
+            if text2speech {
+                face.bundled.extend(["libflite.so", "libflite_cmu_us_kal16.so"]);
+            }
+        }
+    }
+    if backend == crate::android_renderer::WindowBackend::Lwjgl2 {
+        // 认模块是为了判代，不是给那一代下发属性：LWJGL 2 整个 jar 里没有一处读 `org.lwjgl.*.libname`
+        // （字节码依据见 `android_renderer::props_for`），给它六条等于凭空造出「翻译层接上了」的假象。
+        face.libname_keys.clear();
+    }
+    face.label = format!(
+        "LWJGL {}（{} 窗口层）：预检 {} 颗、随 APK 复制 {} 颗、libname 属性 {} 条",
+        if core_version.is_empty() { "?" } else { core_version.as_str() },
+        backend.label(),
+        face.precheck.len(),
+        face.bundled.len(),
+        face.libname_keys.len()
+    );
+    face
+}
+
+/// 从 `lwjgl-3.4.3-mojang.jar` / `org.lwjgl:lwjgl:3.4.3-mojang` 里取版本段（只用于日志）。
+fn version_after_lwjgl(lower: &str) -> Option<&str> {
+    let base = lower.rsplit(['/', '\\']).next().unwrap_or(lower);
+    if let Some((_, rest)) = base.split_once(':') {
+        let mut parts = rest.split(':');
+        parts.next()?;
+        return parts.next().filter(|value| value.starts_with(|c: char| c.is_ascii_digit()));
+    }
+    let stem = base.strip_suffix(".jar").unwrap_or(base);
+    let after = stem.strip_prefix("lwjgl-")?;
+    (!after.is_empty() && after.starts_with(|c: char| c.is_ascii_digit())).then_some(after)
+}
 
 /// 已经落在 natives 目录里的那些，才下发绝对路径属性。
 ///
 /// 必须挑着发：`Library.loadSystem` 的 METHOD 1 是「名字是绝对路径就直接 load，不兜底」，
 /// 给一条指向不存在文件的路径，报出来的会是比「缺库」更难懂的 `UnsatisfiedLinkError`。
 /// 没下发的仍然由 `org.lwjgl.librarypath` / `java.library.path` 两条搜索路径兜住。
-pub(crate) fn lwjgl_lib_props(natives_dir: &str) -> Vec<(String, String)> {
+///
+/// `allowed` 是这一代认得的属性键（`NativeFace::libname_keys`）：LWJGL 2 那一代一个都不认，
+/// 传空表进来就只剩 `DebugLoader` 一条。
+pub(crate) fn lwjgl_lib_props(natives_dir: &str, allowed: &[&str]) -> Vec<(String, String)> {
     let dir = Path::new(natives_dir);
     LWJGL_LIB_PROPS
         .iter()
-        .filter(|(_, file)| dir.join(file).is_file())
-        .map(|(prop, file)| (prop.to_string(), dir.join(file).display().to_string()))
+        .filter(|(prop, _, _)| allowed.contains(prop))
+        .filter(|(_, file, _)| dir.join(file).is_file())
+        .map(|(prop, file, _)| (prop.to_string(), dir.join(file).display().to_string()))
         .chain(std::iter::once((
             "org.lwjgl.util.DebugLoader".to_string(),
             "true".to_string(),
@@ -1763,13 +1925,16 @@ pub(crate) fn lwjgl_lib_props(natives_dir: &str) -> Vec<(String, String)> {
 
 /// 只看 stamp + 文件在不在、大小对不对。sha256 是在入库那一刻逐颗验过的（下面
 /// `prefetch_android_natives`），每次启动再哈希 18 MiB 对手机是白付的几百毫秒。
-fn natives_already_ready(natives_dir: &Path, abi_dir: &str) -> Option<(usize, u64)> {
-    let raw = fs::read(natives_dir.join(natives_stamp_name(abi_dir))).ok()?;
+///
+/// 组件包共用这一个判据：`prefetch_android_renderer` 落的 gl4es 也是「manifest 逐颗 sha256 +
+/// stamp 最后写」，两处只有目录和 stamp 名字不同。
+fn component_already_ready(dir: &Path, stamp: &str) -> Option<(usize, u64)> {
+    let raw = fs::read(dir.join(stamp)).ok()?;
     let manifest: NativesManifest = serde_json::from_slice(&raw).ok()?;
     let mut total = 0u64;
     for file in &manifest.files {
         // 只看存在与大小：内容已经在校验入库那一刻定死，运行期改这个目录的人等于改游戏本体。
-        let meta = fs::metadata(natives_dir.join(&file.name)).ok()?;
+        let meta = fs::metadata(dir.join(&file.name)).ok()?;
         if !meta.is_file() || meta.len() != file.size {
             return None;
         }
@@ -1787,43 +1952,137 @@ pub(crate) async fn prefetch_android_natives(
     client: &reqwest::Client,
     abi_dir: &str,
 ) -> Result<String, String> {
-    let dir = Path::new(&plan.natives_dir);
-    if let Some((count, bytes)) = natives_already_ready(dir, abi_dir) {
-        return Ok(format!(
-            "原生层组件包已就位（{count} 颗共 {bytes} B），跳过下载"
-        ));
+    let dir = Path::new(&plan.natives_dir).to_path_buf();
+    prefetch_component(
+        client,
+        abi_dir,
+        &android_natives_candidates(abi_dir),
+        "aurora-natives",
+        &dir,
+        &natives_stamp_name(abi_dir),
+        "原生层组件包",
+    )
+    .await
+}
+
+/// gl4es 组件包的两条源。顺序和 `android_natives_candidates` 同一条理由（境内实测快源
+/// 1,356,013 B/s、自家分发站 33,309 B/s，45 上回环 38 MB/s 说明慢的不是 nginx 是跨境链路）。
+/// 包由 `scripts/gl4es-pack.sh` 产出，里面只有 `libGL.so.1` 和 `LICENSE.gl4es` 两颗。
+pub(crate) fn android_gl4es_candidates(abi_dir: &str) -> Vec<String> {
+    vec![
+        format!("https://gitee.com/xcqmtd/aurora-launcher-android/raw/main/server/distribution-site/download/runtimes/android/aurora-gl4es-{abi_dir}.zip"),
+        format!("https://aurora.qlm.org.cn/download/runtimes/android/aurora-gl4es-{abi_dir}.zip"),
+    ]
+}
+
+/// 渲染层组件包落在运行层根目录下的 `renderer/lib`，不是实例的 natives 目录——这是
+/// `android_renderer::prefix_roots` 认定的第一个根，档位表里的 `lib/libGL.so.1` 就是相对它写的。
+/// 放实例目录有两个问题：每个实例重下一遍，以及和 LWJGL 3 自己那颗 `liblwjgl.so` 抢同一个目录。
+pub(crate) fn renderer_lib_dir(store: &Path) -> PathBuf {
+    store.join("renderer").join("lib")
+}
+
+fn gl4es_stamp_name(abi_dir: &str) -> String {
+    format!(".aurora-gl4es-{abi_dir}.json")
+}
+
+/// 桌面 GL 翻译层（gl4es）取到运行层目录下，逐颗校验，和 natives 完全同一套判据。
+///
+/// 为什么值得单独取一次：这一颗不在 APK 里（1.4 MB，而且它属于「档位」而不是「启动器本体」——
+/// 装了它才有桌面 GL，没装的用户跑 26.3+ 的 Vulkan 路线一点关系都没有），也不在 Mojang 的
+/// 库清单里（那是游戏依赖，gl4es 是 GPU 驱动的替身）。校验失败就整包作废，宁可报「这档不可用」，
+/// 也不要把来历不明的 `libGL.so.1` 放进搜索路径。
+pub(crate) async fn prefetch_android_renderer(
+    store: &Path,
+    client: &reqwest::Client,
+    abi_dir: &str,
+) -> Result<String, String> {
+    let dir = renderer_lib_dir(store);
+    prefetch_component(
+        client,
+        abi_dir,
+        &android_gl4es_candidates(abi_dir),
+        "aurora-gl4es",
+        &dir,
+        &gl4es_stamp_name(abi_dir),
+        "渲染层组件包",
+    )
+    .await
+}
+
+/// 两条组件包共用的取法：先看 stamp 在不在（在就一个字节都不下），再逐条源试到成功，
+/// 最后交给同一套校验落盘。`zip_stem` 用来把失败说清楚——报「取 aurora-gl4es-arm64-v8a.zip 失败」
+/// 比报「所有下载源都失败」有用得多（上一轮就是被这句话遮住了真正的超时根因）。
+async fn prefetch_component(
+    client: &reqwest::Client,
+    abi_dir: &str,
+    urls: &[String],
+    zip_stem: &str,
+    dir: &Path,
+    stamp: &str,
+    label: &str,
+) -> Result<String, String> {
+    if let Some((count, total)) = component_already_ready(dir, stamp) {
+        return Ok(format!("{label}已就位（{count} 颗共 {total} B），跳过下载"));
     }
-    let urls = android_natives_candidates(abi_dir);
-    let bytes = crate::loaders::fetch_first(client, &urls)
+    let bytes = crate::loaders::fetch_first(client, urls)
         .await
-        .map_err(|error| format!("取 aurora-natives-{abi_dir}.zip 失败：{error}"))?;
-    let mut archive = ZipArchive::new(std::io::Cursor::new(&bytes))
-        .map_err(|error| format!("aurora-natives-{abi_dir}.zip 读不成 zip：{error}"))?;
+        .map_err(|error| format!("取 {zip_stem}-{abi_dir}.zip 失败：{error}"))?;
+    install_component_zip(&bytes, abi_dir, dir, stamp, label)
+}
+
+/// manifest → 逐颗 sha256/尺寸/ELF 校验 → 写文件 → 最后写 stamp。
+///
+/// ELF 只验名字里带 `.so` 的那些：组件包里还允许放许可证文本（gl4es 的 `LICENSE.gl4es`），
+/// 那是分发要求，不是可加载对象。stamp 最后写的理由和 natives 一样——中途失败下一轮重来，
+/// 不会把半套当成「已就位」。
+fn install_component_zip(
+    bytes: &[u8],
+    abi_dir: &str,
+    dir: &Path,
+    stamp: &str,
+    label: &str,
+) -> Result<String, String> {
+    let mut archive =
+        ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|error| format!("{label} 读不成 zip：{error}"))?;
     let mut manifest_raw = Vec::new();
     archive
         .by_name("manifest.json")
-        .map_err(|error| format!("组件包里没有 manifest.json：{error}"))?
+        .map_err(|error| format!("{label}里没有 manifest.json：{error}"))?
         .read_to_end(&mut manifest_raw)
         .map_err(|error| format!("读 manifest.json 失败：{error}"))?;
     let manifest: NativesManifest =
         serde_json::from_slice(&manifest_raw).map_err(|error| format!("manifest.json 不合法：{error}"))?;
     if manifest.abi != abi_dir {
         return Err(format!(
-            "组件包是给 {} 的，本机要 {}",
+            "{label}是给 {} 的，本机要 {}",
             manifest.abi, abi_dir
         ));
     }
     if manifest.files.is_empty() {
-        return Err("组件包的 manifest 里一个文件都没有".to_string());
+        return Err(format!("{label}的 manifest 里一个文件都没有"));
     }
-    fs::create_dir_all(dir).map_err(|error| format!("建 natives 目录失败：{error}"))?;
+    fs::create_dir_all(dir).map_err(|error| format!("建 {dir} 失败：{error}", dir = dir.display()))?;
     let mut written = 0usize;
     let mut total = 0u64;
     for file in &manifest.files {
+        // 组件包的条目一律是平的文件名（`libGL.so.1`、`LICENSE.gl4es`），清单里出现分隔符就说明
+        // 包不是 `scripts/*-pack.sh` 产的那一份。校验只保证内容对得上哈希，管不了条目想写到哪：
+        // 这条要在读之前拦，拦不住就轮到 `..` 去目录外面落一颗「哈希完全正确」的库。
+        if file.name.is_empty()
+            || file.name.contains('/')
+            || file.name.contains('\\')
+            || Path::new(&file.name).is_absolute()
+        {
+            return Err(format!(
+                "{label}的清单里有不安全的条目名：{}（只接受平的文件名）",
+                file.name
+            ));
+        }
         let mut blob = Vec::new();
         archive
             .by_name(&file.name)
-            .map_err(|error| format!("组件包里没有 {}：{error}", file.name))?
+            .map_err(|error| format!("{label}里没有 {}：{error}", file.name))?
             .read_to_end(&mut blob)
             .map_err(|error| format!("读 {} 失败：{error}", file.name))?;
         let got = sha256_hex(&blob);
@@ -1834,9 +2093,12 @@ pub(crate) async fn prefetch_android_natives(
             ));
         }
         if blob.len() as u64 != file.size {
-            return Err(format!("{} 大小不符（manifest {}，实际 {}）", file.name, file.size, blob.len()));
+            return Err(format!(
+                "{} 大小不符（manifest {}，实际 {}）",
+                file.name, file.size, blob.len()
+            ));
         }
-        if !blob.starts_with(b"\x7fELF") {
+        if file.name.contains(".so") && !blob.starts_with(b"\x7fELF") {
             return Err(format!("{} 不是 ELF 文件", file.name));
         }
         fs::write(dir.join(&file.name), &blob)
@@ -1844,12 +2106,10 @@ pub(crate) async fn prefetch_android_natives(
         written += 1;
         total += file.size;
     }
-    // stamp 最后写：中途失败时下一轮还会重来，不会把半套当成「已就位」。
-    fs::write(dir.join(natives_stamp_name(abi_dir)), manifest_raw)
-        .map_err(|error| format!("写组件包 stamp 失败：{error}"))?;
+    fs::write(dir.join(stamp), manifest_raw)
+        .map_err(|error| format!("写 {label}的 stamp 失败：{error}"))?;
     Ok(format!(
-        "原生层组件包已下载并校验 {written} 颗共 {} B → {}",
-        total,
+        "{label}已下载并校验 {written} 颗共 {total} B → {}",
         dir.display()
     ))
 }
@@ -2871,24 +3131,145 @@ mod tests {
         }
     }
 
+/// 真机验证过的 26.4.1 预检名单：起 JVM 之前要逐个 dlopen 的十颗。顺序按真机 crash report 的 `Loading order` 字段
+/// （`OpenAL,SDL,spvc,freetype,OpenGL,shaderc,STB`），`libjnidispatch.so` 再往前——
+/// `NativeLibrariesBootstrap.loadLibraries` 第一件正事是无条件 `loadJNA()`，它在
+/// `liblwjgl.so` 之前；`liblwjgl_opengl.so` / `liblwjgl_stb.so` 排在 core 之后，
+/// 因为 OpenGL 和 STB 是最后两个 loader。
+///
+/// `liblwjgl_vma.so` 是 test12 真机加进来的：`loadLibraries()` 那八个名字（SDL/OpenGL/OpenAL/
+/// STB/freetype/shaderc/spvc/vma）经 `Collections.shuffle` 打乱后逐个 load，vma 也在其中，
+/// 缺它当场就是 `UnsatisfiedLinkError: Failed to locate library: liblwjgl_vma.so`，
+/// 栈顶 `NativeLibrariesBootstrap.loadVma(…:348)` → `org.lwjgl.util.vma.Vma.<clinit>`。
+///
+/// 这十颗 loader 六颗致命（只有 `tryLoadingVulkan()` 自己 catch Throwable），所以缺哪颗都
+/// 会伪装成「游戏启动失败」。缺库这件事在启动器里就该说清楚：库文件是启动器给的。
+const VERIFIED_2641_PRECHECK: &[&str] = &[
+    "libjnidispatch.so",
+    "libopenal.so",
+    "libSDL3.so",
+    "libspirv-cross.so",
+    "libfreetype.so",
+    "liblwjgl.so",
+    "libshaderc.so",
+    "liblwjgl_opengl.so",
+    "liblwjgl_stb.so",
+    "liblwjgl_vma.so",
+];
+
+    /// 版本 JSON 里 26.4.1 的 LWJGL 模块清单（真机 test24 跑通过的那一份）。
+    /// 三张表现在都从这种清单推，所以「推出来的结果」必须等于「真机验证过的那份名单」——
+    /// 这条断言就是那件事的凭据，改表的人要是把顺序或名字动了，这里会先响。
+    const V2641: &[&str] = &[
+        "org.lwjgl:lwjgl:3.4.3-mojang",
+        "org.lwjgl:lwjgl-opengl:3.4.3-mojang",
+        "org.lwjgl:lwjgl-openal:3.4.3-mojang",
+        "org.lwjgl:lwjgl-sdl:3.4.3-mojang",
+        "org.lwjgl:lwjgl-stb:3.4.3-mojang",
+        "org.lwjgl:lwjgl-freetype:3.4.3-mojang",
+        "org.lwjgl:lwjgl-shaderc:3.4.3-mojang",
+        "org.lwjgl:lwjgl-spvc:3.4.3-mojang",
+        "org.lwjgl:lwjgl-vma:3.4.3-mojang",
+        "org.lwjgl:lwjgl-vulkan:3.4.3-mojang",
+        "org.lwjgl:lwjgl-jemalloc:3.4.3-mojang",
+        "net.java.dev.jna:jna:5.17.0",
+        "com.mojang:text2speech:1.18.0",
+    ];
+
     #[test]
-    fn precheck_covers_every_fatal_loader() {
-        // crash report 的 Loading order 是 OpenAL,SDL,spvc,freetype,OpenGL,shaderc,STB，
-        // 七颗都要在；再加上 loadJNA 那颗、core，以及 test12 真机点名的 vma。
-        // 少一颗就是让游戏去报 UnsatisfiedLinkError。
-        let need = [
-            "libjnidispatch.so",
-            "libopenal.so",
-            "libSDL3.so",
-            "libspirv-cross.so",
-            "libfreetype.so",
-            "liblwjgl.so",
-            "libshaderc.so",
-            "liblwjgl_opengl.so",
-            "liblwjgl_stb.so",
-            "liblwjgl_vma.so",
+    fn native_face_reproduces_the_verified_2641_tables() {
+        use crate::android_renderer::WindowBackend;
+        let face = android_native_face(
+            WindowBackend::from_jars(V2641.iter().copied()),
+            V2641.iter().copied(),
+        );
+        assert_eq!(face.backend, WindowBackend::Sdl);
+        assert_eq!(face.precheck, VERIFIED_2641_PRECHECK.to_vec());
+        assert_eq!(
+            face.bundled,
+            vec![
+                "liblwjgl.so",
+                "liblwjgl_opengl.so",
+                "liblwjgl_stb.so",
+                "liblwjgl_vma.so",
+                "libflite.so",
+                "libflite_cmu_us_kal16.so",
+            ]
+        );
+        // 六颗实体库的属性键（spirv_tools 那条算在 shaderc 模块下，所以是六而不是五）。
+        assert_eq!(face.libname_keys.len(), 6, "{:?}", face.libname_keys);
+        assert!(face.egl_props, "26.3+ 真机验的就是 contextAPI=EGL 这条路");
+        // 版本号只进日志，但它来自清单，写错就说明解析换了形状没跟上。
+        assert!(face.label.contains("3.4.3-mojang"), "{}", face.label);
+    }
+
+    #[test]
+    fn native_face_follows_older_generations() {
+        use crate::android_renderer::WindowBackend;
+        // 1.13.2：lwjgl 3.1.6 + glfw，没有 freetype/shaderc/spvc/vma/vulkan，也没有 sdl。
+        let v1132 = [
+            "org.lwjgl:lwjgl:3.1.6",
+            "org.lwjgl:lwjgl-opengl:3.1.6",
+            "org.lwjgl:lwjgl-openal:3.1.6",
+            "org.lwjgl:lwjgl-glfw:3.1.6",
+            "org.lwjgl:lwjgl-stb:3.1.6",
+            "org.lwjgl:lwjgl-jemalloc:3.1.6",
+            "net.java.dev.jna:jna:5.13.0",
         ];
-        assert_eq!(ANDROID_NATIVE_PRECHECK, &need);
+        let face = android_native_face(WindowBackend::from_jars(v1132.iter().copied()), v1132.iter().copied());
+        assert_eq!(face.backend, WindowBackend::Glfw);
+        assert_eq!(
+            face.precheck,
+            vec![
+                "libopenal.so",
+                "liblwjgl.so",
+                "liblwjgl_opengl.so",
+                "liblwjgl_stb.so",
+            ],
+            "那一代没有 freetype/shaderc/spvc/vma，硬按 26.4.1 的名单拦就是凭空加墙"
+        );
+        assert!(
+            !face.precheck.iter().any(|n| *n == "libjnidispatch.so"),
+            "JNA 只在 SDL 那一代是必死项"
+        );
+        assert!(!face.egl_props, "3.1.6 的清单里没有 lwjgl-egl 模块");
+        assert_eq!(
+            face.libname_keys,
+            vec!["org.lwjgl.libname", "org.lwjgl.openal.libname"]
+        );
+
+        // 1.7.10 / 1.12.2：LWJGL 2，一个 LWJGL 3 的名字都没有。
+        let v1710 = [
+            "org.lwjgl.lwjgl:lwjgl:2.9.1",
+            "org.lwjgl.lwjgl:lwjgl_util:2.9.1",
+            "org.lwjgl.lwjgl:lwjgl-platform:2.9.1:natives-linux",
+            "net.java.dev.jna:jna:3.4.0",
+        ];
+        let face = android_native_face(WindowBackend::from_jars(v1710.iter().copied()), v1710.iter().copied());
+        assert_eq!(face.backend, WindowBackend::Lwjgl2);
+        assert!(face.precheck.is_empty(), "{:?}", face.precheck);
+        assert!(face.bundled.is_empty(), "{:?}", face.bundled);
+        assert!(face.libname_keys.is_empty(), "{:?}", face.libname_keys);
+        assert!(!face.egl_props);
+        // `lwjgl-platform` 的 natives 分类器不能把 `liblwjgl.so` 算进 LWJGL 3 那一代。
+        assert!(face.label.starts_with("LWJGL 2.9.1"), "{}", face.label);
+    }
+
+    #[test]
+    fn artifact_token_reads_both_shapes() {
+        // 缺库清单里是 maven 坐标，classpath 里是文件名，两种都要认。
+        assert_eq!(artifact_token("org.lwjgl:lwjgl-opengl:3.4.1"), "lwjgl-opengl");
+        assert_eq!(
+            artifact_token("org.lwjgl:lwjgl:3.4.3-mojang:natives-linux"),
+            "lwjgl"
+        );
+        assert_eq!(
+            artifact_token("/repo/org/lwjgl/lwjgl-opengl/3.4.1/lwjgl-opengl-3.4.1.jar"),
+            "lwjgl-opengl"
+        );
+        // 「第一个 -数字」这条不能把 lwjgl3ify 切成 lwjgl：它在 1.20.x 实例里是真的会出现。
+        assert_eq!(artifact_token("lwjgl3ify-2.5.jar"), "lwjgl3ify");
+        assert_eq!(artifact_token("lwjgl_util-2.9.1.jar"), "lwjgl_util");
     }
 
     #[test]
@@ -2897,7 +3278,8 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let dir = root.to_string_lossy().to_string();
-        let props = lwjgl_lib_props(&dir);
+        let all: Vec<&str> = LWJGL_LIB_PROPS.iter().map(|(prop, _, _)| *prop).collect();
+        let props = lwjgl_lib_props(&dir, &all);
         // 空目录里只该剩 DebugLoader 一条：绝对路径属性会把 Library.loadSystem 逼进
         // 「METHOD 1: absolute path，不兜底」那条支路，指向不存在的文件比不发属性更糟。
         assert_eq!(props.len(), 1);
@@ -2906,7 +3288,7 @@ mod tests {
         for name in ["libopenal.so", "libshaderc.so", "liblwjgl.so"] {
             fs::write(root.join(name), b"\x7fELFfake").unwrap();
         }
-        let props = lwjgl_lib_props(&dir);
+        let props = lwjgl_lib_props(&dir, &all);
         let got: HashMap<String, String> = props.into_iter().collect();
         assert_eq!(
             got.get("org.lwjgl.openal.libname").map(|s| s.as_str()),
@@ -2918,6 +3300,115 @@ mod tests {
             "没落位的库不该下发属性"
         );
         assert!(got.contains_key("org.lwjgl.libname"));
+
+        // 这一代不认的键，文件在也不下发：LWJGL 2 传空表进来就只剩 DebugLoader，
+        // 1.13.2 那类没有 shaderc 模块的清单也一样（属性是给错的，比不给更难查）。
+        let none: Vec<&str> = Vec::new();
+        assert_eq!(
+            lwjgl_lib_props(&dir, &none)
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .collect::<Vec<_>>(),
+            vec!["org.lwjgl.util.DebugLoader"]
+        );
+        let no_shaderc = ["org.lwjgl.libname", "org.lwjgl.openal.libname"];
+        let got: Vec<String> = lwjgl_lib_props(&dir, &no_shaderc)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert!(!got.contains(&"org.lwjgl.shaderc.libname".to_string()), "{:?}", got);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 按 `*-pack.sh` 的形状现造一份组件包：条目平铺在根上，`manifest.json` 放最后。
+    /// `tamper` 把清单里的哈希改错，用来验「整包作废」那条路。
+    fn fake_component_zip(entries: &[(&str, &[u8])], abi: &str, tamper: bool) -> Vec<u8> {
+        let files: Vec<Value> = entries
+            .iter()
+            .map(|(name, blob)| {
+                serde_json::json!({
+                    "name": name,
+                    "size": blob.len(),
+                    "sha256": if tamper { "0".repeat(64) } else { sha256_hex(blob) },
+                })
+            })
+            .collect();
+        let manifest = serde_json::json!({ "abi": abi, "component": "gl4es", "files": files });
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, blob) in entries {
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(blob).unwrap();
+        }
+        zip.start_file("manifest.json", options).unwrap();
+        zip.write_all(manifest.to_string().as_bytes()).unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn renderer_component_pack_lands_where_the_tier_looks() {
+        use crate::android_renderer::{prefix_roots, PROFILES};
+        let root = std::env::temp_dir().join("aurora-gl4es-pack");
+        let _ = fs::remove_dir_all(&root);
+        let store = root.join("android-runtime");
+        let dir = renderer_lib_dir(&store);
+        let stamp = gl4es_stamp_name("arm64-v8a");
+        let lib: &[u8] = b"\x7fELF\x02\x01\x00\x00 fake gl4es";
+        let lic: &[u8] = b"MIT text";
+        let abi = "arm64-v8a";
+
+        let zip = fake_component_zip(&[("libGL.so.1", lib), ("LICENSE.gl4es", lic)], abi, false);
+        let report = install_component_zip(&zip, abi, &dir, &stamp, "渲染层组件包").unwrap();
+        assert!(report.contains("2 颗"), "{report}");
+        assert_eq!(fs::read(dir.join("libGL.so.1")).unwrap(), lib);
+
+        // 这一条就是「落位」这件事的凭据：档位表里 `needs` 的相对路径是照着 `prefix_roots` 的根写的，
+        // 装包的目录必须让那颗文件被探到。两边任一边挪动，这里先响——上一版脚本注释写的是
+        // `renderer/gl4es/lib`，照那份放文件的话这一档永远探不到，日志只会说「缺桌面 GL」。
+        let profile = PROFILES.iter().find(|p| p.id == "gl4es").unwrap();
+        let roots = prefix_roots(&store.to_string_lossy(), None);
+        for rel in profile.needs {
+            assert!(
+                roots.iter().any(|r| r.join(rel).is_file()),
+                "档位 gl4es 要 {}，装完之后根目录 {:?} 里没有",
+                rel,
+                roots
+            );
+        }
+        // 环境变量模板里的 `{prefix}` 展开成根目录，不是展开成命中的文件，所以这条也要指同一个文件。
+        for (key, template) in profile.env {
+            if !template.contains("{prefix}") {
+                continue;
+            }
+            let joined = roots[0].join(template.replace("{prefix}", "").trim_start_matches('/'));
+            assert!(joined.is_file(), "{key} 指向 {}", joined.display());
+        }
+        assert_eq!(
+            component_already_ready(&dir, &stamp).map(|(count, total)| (count, total)),
+            Some((2, (lib.len() + lic.len()) as u64)),
+            "stamp 要最后写，写完才算就位"
+        );
+
+        // 哈希对不上：整包作废，既不落文件也不给 stamp（否则下一轮把半套当「已就位」）。
+        let dir2 = renderer_lib_dir(&root.join("other"));
+        let bad = fake_component_zip(&[("libGL.so.1", lib)], abi, true);
+        let err = install_component_zip(&bad, abi, &dir2, &stamp, "渲染层组件包").unwrap_err();
+        assert!(err.contains("哈希不符"), "{err}");
+        assert!(!dir2.join("libGL.so.1").exists(), "坏包不许留下文件");
+        assert!(component_already_ready(&dir2, &stamp).is_none());
+
+        // 条目名带路径的一律拒绝，尤其是 `..`：校验只管内容对不对，不管条目想写到哪儿去。
+        for name in ["../evil.so", "lib/evil.so", "sub\\evil.so"] {
+            let evil = fake_component_zip(&[(name, lib)], abi, false);
+            let err = install_component_zip(&evil, abi, &dir2, &stamp, "渲染层组件包").unwrap_err();
+            assert!(err.contains("不安全的条目名"), "{name} → {err}");
+            assert!(!root.join("evil.so").exists(), "{name} 落到了目录外面");
+        }
+
+        // abi 对不上同样拦：arm 那颗的 ELF 类不同，装进 arm64 的目录只会在预检里伪装成「库损坏」。
+        let wrong_abi = fake_component_zip(&[("libGL.so.1", lib)], "armeabi-v7a", false);
+        let err = install_component_zip(&wrong_abi, abi, &dir2, &stamp, "渲染层组件包").unwrap_err();
+        assert!(err.contains("本机要"), "{err}");
         let _ = fs::remove_dir_all(&root);
     }
 

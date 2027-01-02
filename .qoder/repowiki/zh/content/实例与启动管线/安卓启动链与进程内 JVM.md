@@ -416,24 +416,24 @@ Java 8 运行层目前只有静态闸门与分发回执，**没有真机画面**
 | llvmpipe | Mesa Zink + lavapipe（CPU 兜底） | `libGL.so` | `libEGL.so` | zink 全套 + `libvulkan_lvp.so` + lvp ICD 清单 | false | true | 无 GPU 加速时只够验证渲染链通不通 |
 | angle | ANGLE（GLES-on-Vulkan，仅覆盖 opengles 绑定） | 空 | `libEGL_angle.so` | `libEGL_angle.so` + `libGLESv2_angle.so` | false | false | 单用不够，需搭配 GL4ES / MobileGlues 之类的翻译层 |
 | system-gles | 系统 GLES 直通（不装翻译层） | 空 | 空 | 无 | false | false | 什么都不覆盖，纯粹为了让启动日志把缺哪个符号报清楚 |
-| gl4es | GL4ES（桌面 GL→GLES 翻译层） | `libgl4es_114.so` | `libEGL.so` | `libgl4es_114.so` + `libEGL.so` | false | true | 自备 .so 到运行层 `lib/` 下即可 |
+| gl4es | GL4ES（桌面 GL→GLES 翻译层，本仓库自编） | `libGL.so.1` | 空 | `lib/libGL.so.1` | false | true | 由 `scripts/gl4es-pack.sh` 编好，启动前作为运行时组件包取到运行层 `renderer/lib/` |
 
 注意这几条边界：
 
-- GL4ES 在 Termux main 中不存在包，仓库也不分发别家编译产物，只能由用户自己放进运行层目录。
+- GL4ES 在 Termux main 里确实没有包，仓库也不分发别家编译产物（FCL 那颗 `NG-GL4ES-release.aar` 一次都没用）——但这一档已经不需要用户自备：上游 `ptitSeb/gl4es` 是 **MIT**（本仓库先前写它是 GPL，错了），`scripts/gl4es-pack.sh` 从上游提交 `afa2a34` 自己为 bionic 编，产物 `libGL.so.1` 连同上游 LICENSE 原文打成 `aurora-gl4es-<abi>.zip`，与 natives 同一套逐颗 sha256 校验后落到运行层 `renderer/lib/`。Mesa 那三档仍然要 一个 X11/Wayland 显示服务：测试机装了 Termux:X11，所以那三档在那台机上不是够不着，但走它们等于把游戏窗口交给 X server（要 `DISPLAY`、要 X 服务在跑），和 SDL/GLFW 那块 Android Surface 是两个屏幕，这条路一次都没验过——第一档排 gl4es 就是因为它是直接画在窗口面上的翻译层。
 - Angle 只提供 GLES 层，而 MC 桌面版要的是 `org.lwjgl.opengl`（桌面 GL 入口点），所以这一档单独用不起来。
 - `system-gles` 的 `needs` 为空，因此 `usable` 恒为 true——它的价值是让游戏自己报缺哪个符号。
 - 现在没有任何一档标记 `sdl_ready`，所以 26.4+ 下 `pick(backend=Sdl)` 一定返回 `None`；这是行为上的真实边界。
 - `desktop_gl` 是真机量出来的位：这颗 GPU 的驱动在 EGL 上请求桌面 GL 3.3 core 直接回 `EGL_BAD_ATTRIBUTE`（test11 真机原文），ANGLE 与系统 GLES 都只发 ES，所以只有 glvnd+Mesa（zink / turnip / llvmpipe）和 gl4es 这类翻译层算“给得了桌面 GL”。
 
-### 26.3 及以前的闸门：glfw 与桌面 GL 缺一不可
+### 26.2 及以前的闸门：glfw 与桌面 GL 缺一不可
 
 `WindowBackend::Glfw` 只代表“版本 JSON 没把窗口层换成 SDL”，不代表这一代进得去游戏。真要跑，两样东西缺一不可，`android_boot` 在起 JVM 之前逐个 dlopen 探一遍，缺哪样当场说哪样：
 
 - **窗口层**：Java 侧 `org.lwjgl.glfw.GLFW` 要 dlopen 到 `mapLibraryName("glfw")`。`glfw_candidates` 的搜索顺序是裸 soname（`libglfw.so`、`libglfw.so.3`）在最前，再逐个拼 natives 目录与渲染档位命中的 `lib/`；一律用 `/` 拼接，这些串最终交给设备侧的 linker，不是主机的 `Path`。探到才下发 `org.lwjgl.glfw.libname`，值是**真正 dlopen 成功的那一个**，不是候选表里的第一个——`libname` 吃绝对路径是核对过 LWJGL 的 `Configuration` 分支的。
 - **桌面 GL**：上表那一列 `desktop_gl`。只有 glfw 而档位只发 GLES 时，补上文件也照样建不出上下文，所以这一样单独报，不并进“缺 glfw”。
 
-两样都缺时 `glfw_gate` 回 `Missing`，启动链把原因原样贴回界面（`stage = "窗口层"`）并收工，不再让游戏自己抛一份看不懂的 `UnsatisfiedLinkError` 崩溃报告。LWJGL 2 那一代（1.12 及以前）自带窗口层、压根不提 glfw，`jars_reference_glfw` 把它们排除在这道闸门之外——`from_jars` 的兜底方向是 GLFW，不另认一次就是凭空多堵墙。
+两样都缺时 `glfw_gate` 回 `Missing`，启动链把原因原样贴回界面（`stage = "窗口层"`）并收工，不再让游戏自己抛一份看不懂的 `UnsatisfiedLinkError` 崩溃报告。LWJGL 2 那一代（1.7.10 – 1.12.2）自带窗口层、压根不提 glfw，所以 `jars_reference_glfw` 把它们排除在 **glfw** 这道闸门之外——但那一代不是没有门：`WindowBackend::Lwjgl2` 走 `lwjgl2_gate`，探的是 `liblwjgl.so` / `liblwjgl64.so` 这一颗还没产出的自制窗口层库，加同一个桌面 GL 位，缺哪样照样把查过的位置逐个吐出来。`from_jars` 的兜底方向是 GLFW，所以 LWJGL 2 要按版本 JSON 里的 LWJGL 2 坐标单独认出来，不认一次就是把那一代当成 26.x。
 
 这一段是有单测钉住的（`glfw_gate_lists_every_path_it_probed` 等四项，主机上 `cargo test --offline --lib` 直接跑）：拒绝的措辞必须把查过的位置逐个吐出来，因为“文件明明在，只是名字差一点”和“这台机器根本没装”在真机上是两条不同的下一步。
 
@@ -836,7 +836,7 @@ graph LR
 | `detail` 带“没有能顶住 {backend} 窗口层的渲染档位；探了 N 档：zink 缺 3 项、turnip 缺 2 项……” | `select` 求完了全部 profile，`pick` 找不到任一可用档 |
 | `detail` 带“{label}｜窗口层 SDL｜属性 N 条、环境变量 M 项” | 命中了一档，但 26.4+ 下 `sdl_ready` 全为 false，调用方主动返回 None 并贴出探表 |
 | 命中了 `system-gles` 但画不出来 | 正确行为：该档永不缺失，日志只记录“让它自己报缺哪个符号” |
-| GL4ES 相关日志 | 需要用户在运行层 `lib/` 下自备 `libgl4es_114.so` |
+| gl4es 这一档缺项 | 运行层 `renderer/lib/libGL.so.1` 不在——组件包没取到（启动日志里 `gl4es：` 那一行会说是哪条源失败），不再要求用户自备 `libgl4es_114.so` |
 | Angle 相关日志 | Angle 只提供 GLES，还需要 GL→GLES 翻译层 |
 
 `window_layer_comes_from_the_version_jar_list` 这条测试正是为了防误诊：如果从 JAR 名单把 SDL 误判成 GLFW，就会把“窗口后端换家”的失败伪装成“GPU 不行”。`pick` 还有一条常被忽略的特性——指定 `forced=id` 时哪怕档不可用也返回它，让用户能看到详细缺项；`auto` 才会严格过滤。
@@ -2828,8 +2828,11 @@ glibc `libshaderc.so`（9,047,672 B）把 glslang 与 SPIRV-Tools 静态链在�
   内容却 `import static org.lwjgl.glfw.CallbackBridge.windowWidth`——**它已经被改成耦合自己的
   GPL 窗口层了**。看文件头判断许可会误判，得看内容。自研线要这份胶水就只能取 SDL 上游原始版本。
 
-顺带一句：`gl4es` 是 GPL，所以档位表里那一格在自研线上永远只能显示「需要外部提供」，
-不能因为我们能下载它就说它是自研能力。
+顺带改一处口径：`gl4es` 是 **MIT**（上游仓库根的 LICENSE），不是先前这里写的 GPL，所以这一档在自研线上
+不是「永远只能显示需要外部提供」，而是 `scripts/gl4es-pack.sh` 从上游提交自编、按运行时组件包分发的一颗
+`libGL.so.1`。它的上限是能力不是许可：1,223 个 `gl*` 里没有 UBO（`glBindBufferBase`），顶得住
+1.13.2–1.21.5，顶不住 1.21.6 起 RenderPearl 直接用 UBO 的那一批；而且这一档至今只过了编译门与包体闸门，
+真机画面还没有。
 
 ## 触屏注入层：MC 的事件契约、三条状态通道与可自定义映射
 
@@ -3586,11 +3589,11 @@ Server: Integrated @ 6.6/50.0 ms
 | Fabric（loader 0.20.1） | **有**，`meta.fabricmc.net/v2/versions/loader/26.4.1/0.20.1/profile/json` 回 200，`inheritsFrom=26.4.1`，mainClass `…knot.KnotClient` | **不要**：`install_fabric_profile` 直接落清单 + 7 个纯 Java 库，0 个 natives | 3 条，无 JPMS | 计划阶段已经带上；真机未验 |
 | Forge | 本机只有 ≤1.20.1 那代（1.12.2 / 1.16.5 / 1.20.1 实测） | **要**：官方安装器要跑 processors，APK 里 exec 不了 java | 1.16.5 是 13 条（`-cp ${classpath}` + `--add-exports`） | 装不上；且那代是 GLFW 那一代，先被 glfw 闸门拦住 |
 | NeoForge | 同上（`maven.neoforged.net` 这台机现在连不上，HTTP 000） | 要 | 本机 `1.20.1-NeoForge_47.1.106.json` 实测 29 条：`-p` 后面七个 jar、`--add-modules ALL-MODULE-PATH`、两条 `--add-opens`、两条 `--add-exports`、`-DlegacyClassPath`、`-DignoreList`、`-DlibraryDirectory` | 同上 |
-| OptiFine | **最新只到 26.3**（BMCLAPI `optifine/versionList` 511 条里 26.x 只有 26.1.2 / 26.2 / 26.3） | 要：`AuroraOptiFineDriver` 反射调 `optifine.Installer.doInstall` | — | 装不上，而且 26.3 及以前同样卡在 glfw 闸门 |
+| OptiFine | **最新只到 26.3**（BMCLAPI `optifine/versionList` 511 条里 26.x 只有 26.1.2 / 26.2 / 26.3） | 要：`AuroraOptiFineDriver` 反射调 `optifine.Installer.doInstall` | — | 装不上；26.3 落在已经跑通的 SDL 那一代，卡的是安装器不是 glfw，26.2 及以前才另外卡在 glfw 闸门 |
 
 所以顺序是：**Fabric 是唯一一个「现在就有版本可装、装完就差真机一验」的加载器**，
 Forge / NeoForge / OptiFine 差两道——一道是安装器要 exec Java（要么把 processors 用 Rust 重写，
-要么让用户把桌面端装好的 `versions` + `libraries` 同步过来），另一道是 26.3 及以前需要
+要么让用户把桌面端装好的 `versions` + `libraries` 同步过来），另一道是 26.2 及以前需要
 bionic 版 `libglfw.so` 和一个能发桌面 GL 入口点的档位（见上面那节闸门）。
 `-javaagent` 那条路（Fabric 某些版本、authlib-injector 一类）在 `JNI_CreateJavaVM` 下挂不挂得上
 还没验过，所以计划里遇到它就明说，不假装能跑。

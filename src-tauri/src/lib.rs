@@ -6706,6 +6706,16 @@ async fn android_launch_in_process(
             match launch::plan_android(&context) {
                 Ok(plan) => {
                     let abi = crate::android_boot::abi_dir_for_this_process();
+                    // 窗口层是哪一代，决定下面两个组件包取不取。判据和 `launch::NativeFace` 同源，
+                    // 都读版本 JSON 的库清单，不按版本号写死：LWJGL 2 那一代（1.12 及以前）用不到
+                    // 那 18 MiB 的 LWJGL 3 实体库，而 26.3+ 第一帧走 Vulkan（真机 test24），gl4es
+                    // 只在要桌面 GL 的世代才值得占这 1.4 MB。
+                    let backend = crate::android_renderer::WindowBackend::from_jars(
+                        plan.classpath
+                            .iter()
+                            .map(|path| path.as_str())
+                            .chain(plan.missing_natives.iter().map(|coord| coord.as_str())),
+                    );
                     let jna = match launch::prefetch_jna_native(&plan, &bulk, abi).await {
                         Ok(text) => text,
                         Err(error) => format!("{error}（继续启动，JNA 会退回 jar 里那颗 glibc 的）"),
@@ -6717,11 +6727,48 @@ async fn android_launch_in_process(
                     // 九库预检用 linker 的原话告诉我们缺哪颗。
                     // 用 `bulk` 不用 `client`：这颗 zip 4.5 MB、只有一个源，机上实测 38 KB/s
                     // 要 120 s，45 s 整体超时下它永远取不到（真机回执就是这么来的）。
-                    let natives = match launch::prefetch_android_natives(&plan, &bulk, abi).await {
-                        Ok(text) => text,
-                        Err(error) => format!("{error}（继续启动，缺的库会在预检里点名）"),
-                    };
-                    android_boot_log(app, state, instance_id, &format!("组件：{natives}"));
+                    if matches!(backend, crate::android_renderer::WindowBackend::Lwjgl2) {
+                        android_boot_log(
+                            app,
+                            state,
+                            instance_id,
+                            "组件：这一代是 LWJGL 2，LWJGL 3 的原生层组件包一颗都用不上，跳过",
+                        );
+                    } else {
+                        let natives =
+                            match launch::prefetch_android_natives(&plan, &bulk, abi).await
+                        {
+                            Ok(text) => text,
+                            Err(error) => format!("{error}（继续启动，缺的库会在预检里点名）"),
+                        };
+                        android_boot_log(app, state, instance_id, &format!("组件：{natives}"));
+                    }
+                    // 桌面 GL 翻译层。落在运行层根目录下的 `renderer/lib`（跨实例共用，见
+                    // `launch::renderer_lib_dir`），取不到不拦启动：窗口层那道门会说清「这一档缺
+                    // 桌面 GL」以及查过哪些位置。
+                    if !matches!(backend, crate::android_renderer::WindowBackend::Sdl) {
+                        match crate::android_runtime::runtime_root(app) {
+                            Ok(store) => {
+                                let line = match launch::prefetch_android_renderer(
+                                    &store, &bulk, abi,
+                                )
+                                .await
+                                {
+                                    Ok(text) => text,
+                                    Err(error) => format!(
+                                        "{error}（继续启动，缺桌面 GL 会在窗口层那道门点名）"
+                                    ),
+                                };
+                                android_boot_log(app, state, instance_id, &format!("gl4es：{line}"));
+                            }
+                            Err(error) => android_boot_log(
+                                app,
+                                state,
+                                instance_id,
+                                &format!("gl4es：拿不到运行层目录，跳过预取：{error}"),
+                            ),
+                        }
+                    }
                 }
                 Err(error) => android_boot_log(
                     app,

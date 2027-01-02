@@ -8,10 +8,13 @@
 //! `mesa 26.3.3` / `libglvnd 1.7.1` / `angle-android 2.1.24923` / `mesa-vulkan-icd-*` /
 //! `vulkan-loader-android 30` / `openal-soft 1.25.2` 这几个 deb 的文件清单，不是照抄别家的字符串。
 //!
-//! 最重要的一条天花板（也是三家共同的停步点）：MC **26.4 起把 `org.lwjgl:lwjgl-glfw` 换成了
-//! `org.lwjgl:lwjgl-sdl`**（26.3-snapshot-3 及以前还是 glfw，实测版本 JSON 对比）。上游的窗口层是
-//! 各自重写的 `org.lwjgl.glfw` Java 实现（GPL，我们不能搬），所以他们的「最高 26.3」不是 GPU 或
-//! Java 的限制，是**窗口后端换家**。我们的解法是随 APK 带一颗自己为 bionic 编的 `libSDL3.so`，
+//! 最重要的一条天花板（也是三家共同的停步点）：MC 的窗口层换家在 **26.2 → 26.3**。判据是六份
+//! 真实版本 JSON（piston-meta 上的 `1.7.10 / 1.13.2 / 1.21.5 / 26.1 / 26.2 / 26.3 / 26.4.1`）：
+//! `26.2` 的模块清单里是 `org.lwjgl:lwjgl-glfw:3.4.1`，`26.3` 起换成 `org.lwjgl:lwjgl-sdl:3.4.3`，
+//! 而 `1.7.10` / `1.12.2` 那一代连 `org.lwjgl:lwjgl` 都不是——是 `org.lwjgl.lwjgl:lwjgl:2.9.1` /
+//! `2.9.4-nightly-20150209`，窗口层在 LWJGL 2 自己那颗 `liblwjgl.so` 里，既没有 glfw 也没有 sdl。
+//! 所以窗口层有三种，见 `WindowBackend`。上游的窗口层是各自重写的 `org.lwjgl.glfw` Java 实现
+//! （GPL，我们不能搬），所以他们的「最高 26.3」不是 GPU 或 Java 的限制，是**窗口后端换家**。我们的解法是随 APK 带一颗自己为 bionic 编的 `libSDL3.so`，
 //! 由 SDL 官方 Java 胶水（`android_sdl` 模块 + `SdlMinecraftActivity`）先 `System.loadLibrary`
 //! 装上，LWJGL 再按 soname dlopen 命中同一份实例——**不下发 `org.lwjgl.sdl.libname`、也不往实例
 //! 目录复制那颗文件**，否则会出现两份 SDL3 全局状态（见 `launch.rs` 的 `LWJGL_LIB_PROPS`）。
@@ -19,26 +22,64 @@
 
 use std::path::{Path, PathBuf};
 
-/// 版本 JSON 用哪个窗口层，决定这一档在 26.4+ 还能不能用。
+/// 版本 JSON 用哪个窗口层，决定这一档还能不能用、以及三张原生层表按哪一套走。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowBackend {
+    /// LWJGL 3 + `org.lwjgl:lwjgl-glfw`（1.13.2 – 26.2）：窗口层是 `libglfw.so`，本仓库没有。
     Glfw,
+    /// LWJGL 3 + `org.lwjgl:lwjgl-sdl`（26.3+）：窗口层是 APK 自带的 `libSDL3.so`，已真机跑通。
     Sdl,
+    /// LWJGL 2（1.7.10 – 1.12.2）：窗口层在 LWJGL 2 自己那颗 `liblwjgl.so` 里，
+    /// 既没有 glfw 也没有 sdl，要的是**为 bionic 重编的 LWJGL 2 原生层**。
+    Lwjgl2,
+}
+
+/// 只从**核心包**的名字里读 LWJGL 的大版本。
+///
+/// 模块名一律不读：`lwjgl-glfw-3.4.1.jar`、`lwjgl_util-2.9.1.jar`、
+/// `lwjgl-platform-2.9.4-nightly-20150209-natives-linux.jar` 这些带后缀的名字给的是模块版本，
+/// 而 1.12.2 的 JSON 里同时出现 `lwjgl:2.9.4-nightly-20150209` 和 `lwjgl:2.9.2-nightly-20140822`
+/// 两份核心（后者是 `lwjgl_util` 的传递依赖），按字符串扫会把两代混成一代。
+///
+/// 认两种形状：maven 坐标 `org.lwjgl.lwjgl:lwjgl:2.9.1` / `org.lwjgl:lwjgl:3.4.3-mojang`，
+/// 以及文件名 `lwjgl-2.9.1.jar` / `lwjgl-3.4.3-mojang.jar`（路径先剥掉，仓库目录里也有 `lwjgl` 段）。
+fn lwjgl_core_major(name: &str) -> Option<u32> {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let digits = |text: &str| -> Option<u32> {
+        let head: String = text.chars().take_while(|c| c.is_ascii_digit()).collect();
+        head.parse().ok()
+    };
+    if let Some(index) = base.find(":lwjgl:") {
+        return digits(&base[index + ":lwjgl:".len()..]);
+    }
+    digits(base.strip_prefix("lwjgl-")?)
 }
 
 impl WindowBackend {
     /// 从 classpath / 缺库清单里认窗口层是哪个。
     ///
-    /// 判据来自实测的版本 JSON：26.3-snapshot-3 及以前列的是 `org.lwjgl:lwjgl-glfw`，
-    /// 26.4 起换成 `org.lwjgl:lwjgl-sdl`。两个都认不出（老版本或加载器自带窗口层）时按
-    /// GLFW 处理——那是覆盖面更广的一档，猜错的代价只是多报一次「缺 SDL」。
+    /// 判据来自实测的版本 JSON：26.3 起列的是 `org.lwjgl:lwjgl-sdl`，1.13.2 – 26.2 是
+    /// `org.lwjgl:lwjgl-glfw`，1.12.2 及以前是 `org.lwjgl.lwjgl:lwjgl:2.x`（不带任何窗口层模块）。
+    /// sdl 优先——26.3+ 的 JSON 里没有 glfw，两者同时出现只能是模组包自己塞了旧 core；
+    /// 三个都认不出时按 GLFW 处理，那是覆盖面最广的一档，猜错的代价只是多报一次「缺 SDL」。
     pub fn from_jars<'a>(names: impl Iterator<Item = &'a str>) -> Self {
-        if names
-            .filter(|name| name.contains("lwjgl-sdl") || name.contains("lwjgl3-sdl"))
-            .next()
-            .is_some()
-        {
+        let (mut sdl, mut glfw, mut lwjgl2) = (false, false, false);
+        for name in names {
+            let lower = name.to_lowercase();
+            if lower.contains("lwjgl-sdl") || lower.contains("lwjgl3-sdl") {
+                sdl = true;
+            }
+            if lower.contains("glfw") {
+                glfw = true;
+            }
+            if lwjgl_core_major(&lower) == Some(2) {
+                lwjgl2 = true;
+            }
+        }
+        if sdl {
             WindowBackend::Sdl
+        } else if lwjgl2 && !glfw {
+            WindowBackend::Lwjgl2
         } else {
             WindowBackend::Glfw
         }
@@ -48,6 +89,7 @@ impl WindowBackend {
         match self {
             WindowBackend::Glfw => "GLFW",
             WindowBackend::Sdl => "SDL",
+            WindowBackend::Lwjgl2 => "LWJGL 2",
         }
     }
 }
@@ -69,18 +111,54 @@ pub struct Profile {
     pub env: &'static [(&'static str, &'static str)],
     /// 除 libname 之外还要补的 `-D` 属性模板。
     pub props: &'static [(&'static str, &'static str)],
-    /// 能不能顶住 MC 26.4+ 的 SDL 窗口层。
+    /// 能不能顶住 MC 26.3+ 的 SDL 窗口层。
     pub sdl_ready: bool,
-    /// 这一档能不能给出**桌面 OpenGL** 入口点（`org.lwjgl.opengl` 那套）。26.3 及以前的 MC
+    /// 这一档能不能给出**桌面 OpenGL** 入口点（`org.lwjgl.opengl` 那套）。26.2 及以前的 MC
     /// 建上下文要 GL 3.2 core，只有 glvnd+Mesa（zink / turnip / llvmpipe）或 gl4es 这类翻译层顶得住；
     /// ANGLE 只发 GLES，系统直通什么都没有。缺这一样时补上 glfw 也进不去游戏，所以单独列一位。
+    /// LWJGL 2 那一代（1.12.2 及以前）同样要桌面 GL 入口点，只是取值的路径不一样：它的 Java 层
+    /// 里没有 `libGL` 这个字符串，开库发生在 `liblwjgl.so` 内部（`LinuxDisplay.loadOpenGLLibrary`
+    /// 是 native 方法），所以那一代吃的是环境变量 `AURORA_GL_LIB`，见 `gl4es` 档的 `env`。
     pub desktop_gl: bool,
     /// 这一档的来路，写进 UI 与发布说明，避免让人以为是我们自己测出来的结论。
     pub note: &'static str,
 }
 
 /// 按 `needs` 是否齐全排序用，靠前的优先——和上游「列表顺序就是回退顺序」一致。
+///
+/// 顺序是有含义的：`pick(.., "auto")` 取的是**表里第一个可用**的那一档，所以能把桌面 GL 和窗口层
+/// 一次给齐的排前面。gl4es 排第一是 2027-01-02 改的：本仓库自编的产物已经落地
+/// （`scripts/gl4es-pack.sh`，MIT，产物只有 `libGL.so.1` 一颗），而 Mesa 那三档除了文件多得多，
+/// 还额外要一个 X11/Wayland 显示服务才建得出窗口——手机上没有装 Termux:X11 的人是大多数。
 pub const PROFILES: &[Profile] = &[
+    Profile {
+        id: "gl4es",
+        label: "GL4ES（桌面 GL→GLES 翻译层，本仓库自编）",
+        gl: "libGL.so.1",
+        // 不下发 `org.lwjgl.egl.libname`：gl4es 自己按名字 dlopen 系统的 libEGL.so /
+        // libGLESv*.so，而且 1.13.2 – 26.2 那些 LWJGL 3 世代的 JSON 里根本没有 `lwjgl-egl` 模块
+        // （实测六份版本 JSON，只有 26.3+ 带 vulkan/sdl），指一条它不会读的路径只会让日志更难懂。
+        egl: "",
+        needs: &["lib/libGL.so.1"],
+        env: &[
+            ("LIBGL_ES", "3"),
+            ("LIBGL_GL", "31"),
+            ("LIBGL_NORMALIZE", "1"),
+            ("LIBGL_MIPMAP", "3"),
+            ("LIBGL_NOERROR", "1"),
+            ("LIBGL_NOINTOVLHACK", "1"),
+            // LWJGL 2 那一代唯一的取值通道：它的 Java 层没有 `org.lwjgl.opengl.libname` 这条属性，
+            // 开 libGL 发生在原生层内部，所以给绝对路径的环境变量，自制的那颗 `liblwjgl.so` 读它。
+            ("AURORA_GL_LIB", "{prefix}/lib/libGL.so.1"),
+        ],
+        props: &[],
+        sdl_ready: false,
+        desktop_gl: true, // gl4es：桌面 GL→GLES 翻译层，就是干这个的
+        note: "本仓库自己从上游 gl4es 源码为 bionic 编（MIT，可随仓库分发），编法与逐颗 sha256 见 \
+               `scripts/gl4es-pack.sh`，落位目录是运行层的 `renderer/lib/`。导出的只有桌面 GL 入口点：\
+               没有 glX*（不需要 X），也还没有 UBO（`glBindBufferBase`），所以顶得住 1.13.2–1.21.5\
+               那一代，顶不住 1.21.6 起 RenderPearl 直接用 UBO 的那一批。",
+    },
     Profile {
         id: "zink",
         label: "Mesa Zink（桌面 GL→Vulkan，走 glvnd 分发）",
@@ -102,11 +180,17 @@ pub const PROFILES: &[Profile] = &[
             ("LIBGL_DRIVERS_PATH", "{prefix}/lib/dri"),
             ("EGL_PLATFORM", "surfaceless"),
         ],
-        props: &[("glfwstub.initEgl", "false")],
+        // 不下发 `glfwstub.initEgl`：那是上游自研 glfw 垫片（重写的 `org.lwjgl.glfw` Java 实现）
+        // 自己认的属性，LWJGL 官方 Java 层里没有这个键，发出去只是一条没人读的 `-D`。
+        props: &[],
         sdl_ready: false,
         desktop_gl: true, // zink：glvnd + Mesa，桌面 GL 4.6 compat
-        note: "对应上游的 Kopper/Zink 档；glvnd+mesa 都是 MIT，可以随本仓库分发。窗口层仍是 GLFW，\
-               26.4+ 需要另给 bionic SDL。",
+        note: "对应上游的 Kopper/Zink 档；glvnd+mesa 都是 MIT，可以随本仓库分发。**要一个 \
+               X11/Wayland 显示服务**（Termux:X11 那一类）：这档的窗口表面走的是 Mesa 的 \
+               X11/wayland 平台，安卓 Surface 直连拿不到，没装显示服务时它只会建不出上下文。\
+               装了也不等于能用——这条路的窗口在 X server 那块屏上（还要 `DISPLAY` 指向在跑的 X 服务），\
+               不是我们的 Surface；测试机装了 Termux:X11，这一档在真机上一次画面都没验过。\
+               窗口层仍是 GLFW，26.3+ 还要另给 bionic SDL。",
     },
     Profile {
         id: "turnip",
@@ -131,8 +215,9 @@ pub const PROFILES: &[Profile] = &[
         props: &[],
         sdl_ready: false,
         desktop_gl: true, // turnip：zink 之上换高通 ICD，仍是桌面 GL
-        note: "Turnip 是 Mesa 的一部分（MIT）。清单文件名里的架构段是 `{abi}` 占位，32 位上展开成 \
-               arm；Turnip 在 32 位是否可用仍未验证——上游也只给 64 位。",
+        note: "Turnip 是 Mesa 的一部分（MIT）。和 zink 同一道门：**要 X11/Wayland 显示服务**才建得出\
+               窗口表面。清单文件名里的架构段是 `{abi}` 占位，32 位上展开成 arm；Turnip 在 32 位是否\
+               可用仍未验证——上游也只给 64 位。",
     },
     Profile {
         id: "llvmpipe",
@@ -156,7 +241,8 @@ pub const PROFILES: &[Profile] = &[
         props: &[],
         sdl_ready: false,
         desktop_gl: true, // llvmpipe：软件 Mesa，给的是桌面 GL
-        note: "能出画面不代表能玩：软件光栅在手机上只够验证渲染链通不通。",
+        note: "和 zink 同一道门：**要 X11/Wayland 显示服务**。能出画面不代表能玩：软件光栅在手机上\
+               只够验证渲染链通不通。",
     },
     Profile {
         id: "angle",
@@ -172,7 +258,7 @@ pub const PROFILES: &[Profile] = &[
         sdl_ready: false,
         desktop_gl: false, // angle：只发 GLES，MC 那代要的是桌面 GL 入口点
         note: "ANGLE 只给 GLES，MC 桌面版要的是 `org.lwjgl.opengl`（桌面 GL 入口点），\
-               所以这一档单独用不起来，必须配一个 GL→GLES 翻译层（gl4es / MobileGlues 那一类）。\
+               所以这一档单独用不起来，必须配一个 GL→GLES 翻译层（gl4es 那一类）。\
                留着是给自带渲染器和诊断用的。",
     },
     Profile {
@@ -187,26 +273,6 @@ pub const PROFILES: &[Profile] = &[
         desktop_gl: false, // system-gles：什么都不覆盖，安卓驱动只有 ES
         note: "什么都不覆盖，让 LWJGL 自己按 `java.library.path` 找。这台机器上必然找不到\
                `libGL.so`，它的价值是让启动日志把「到底缺哪个符号」原样报出来。",
-    },
-    Profile {
-        id: "gl4es",
-        label: "GL4ES（桌面 GL→GLES 翻译层，需自备 .so）",
-        gl: "libgl4es_114.so",
-        egl: "libEGL.so",
-        needs: &["lib/libgl4es_114.so", "lib/libEGL.so"],
-        env: &[
-            ("LIBGL_ES", "3"),
-            ("LIBGL_GL", "31"),
-            ("LIBGL_NORMALIZE", "1"),
-            ("LIBGL_MIPMAP", "3"),
-            ("LIBGL_NOERROR", "1"),
-            ("LIBGL_NOINTOVLHACK", "1"),
-        ],
-        props: &[],
-        sdl_ready: false,
-        desktop_gl: true, // gl4es：桌面 GL→GLES 翻译层，就是干这个的
-        note: "Termux main 里没有 gl4es 包（已按索引确认），本仓库也不分发别家编译的产物；\
-               自己放进运行层目录的 `lib/` 下就能被这一档认到。上游用它能到 MC 1.21.4。",
     },
 ];
 
@@ -232,6 +298,12 @@ pub struct Resolution {
 /// 目录形状统一按 Termux 的 `$PREFIX` 来（`lib/`、`share/`、`opt/`），这样表里的相对路径
 /// 两边通用。我们自己那份排在前面是故意的：同名 `libGL.so` 谁在前面就用谁，随运行层一起
 /// 分发的那份版本可控，不该被机器上任意一份 Termux mesa 顶掉。
+///
+/// 第二条根要说清一件事：`/data/data/com.termux/…` 是**别家应用的私有数据目录**，我们的进程
+/// 以自家 uid 走进去大概率是 `EACCES`（安卓 9 起 SELinux 把应用私有目录隔开了，见
+/// `android_runtime` 模块头那条同样的理由），所以「手机装了 Termux:X11 + mesa」在这张表里多半
+/// 仍然显示缺项——真要吃到那份 mesa，得让它落到我们的运行层目录（和 gl4es 同一套组件包通道）。
+/// 这条按已知限制记：这台机上没实测过我们的 `Path::exists()` 打到 Termux 目录的回执。
 pub fn prefix_roots(store: &str, termux_prefix: Option<&str>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if !store.is_empty() {
@@ -372,14 +444,17 @@ pub fn evaluate(roots: &[PathBuf], abi: &str) -> Vec<Resolution> {
 
 /// 选一档：`auto` 就是「表里第一个可用且能顶住这个窗口后端的」。
 ///
-/// 26.4+ 没有任何一档 `sdl_ready`，所以这一档在 SDL 上必返回 `None`。这不是拦路环，别把它读成
-/// 「进不去游戏」：test24 真机就是一个档位都没下发，游戏自己走
+/// 26.3+ 的 SDL 那一代没有任何一档 `sdl_ready`，所以它在 SDL 上必返回 `None`。这不是拦路环，别把它
+/// 读成「进不去游戏」：test24 真机就是一个档位都没下发，游戏自己走
 /// `Using graphics backend Vulkan … Adreno (TM) 840` + `Created window using SDL video driver: android`
 /// 出到主菜单。原因在模块头那条天花板里——SDL 窗口层由 APK 自带的 `libSDL3.so` 顶，而这六档
-/// 是 Termux 形状的 Mesa / ANGLE 前缀，它们能给的只有**桌面 GL 入口点**，26.4+ 只在游戏退回
+/// 是 Termux 形状的 Mesa / ANGLE / gl4es 前缀，它们能给的只有**桌面 GL 入口点**，26.3+ 只在游戏退回
 /// OpenGL 后端时才需要。也正因如此，SDL 这一代**不能**退而求其次去挑一档：下发
 /// `org.lwjgl.egl.libname` + `EGL_PLATFORM=surfaceless` 会盖到 SDL 自己管的 EGL 上，
 /// 把已经能出帧的那条路弄坏。
+///
+/// GLFW（1.13.2 – 26.2）和 LWJGL 2（– 1.12.2）两代都要桌面 GL，所以照常挑档；两者的区别在
+/// **属性名**，见 `props_for`。
 pub fn pick<'a>(list: &'a [Resolution], backend: WindowBackend, forced: &str) -> Option<&'a Resolution> {
     let needs_sdl = backend == WindowBackend::Sdl;
     if !forced.is_empty() && forced != "auto" {
@@ -398,13 +473,47 @@ pub struct Selection {
 
 /// `abi` 认不出来（x86 手机）时返回 None，由调用方把「这台机器的架构没有对应预设」原样说出去，
 /// 而不是拿 aarch64 的表去撞一条不存在的路径。
-pub fn select(store: &str, abi: Option<&str>, backend: WindowBackend) -> Option<Selection> {
+///
+/// `forced` 是给真机 A/B 用的口子（`debug.aurora.renderer=<档位 id>`，`auto`/空 = 按表回退）。
+/// 没有这条口子时表里的顺序就是唯一答案，同一台机器上换档位要重打一包，而「档位选错」和
+/// 「这颗 .so 本身有问题」在真机日志里长得一模一样——test22 那轮垫片三档能一次验完，
+/// 靠的就是这种现场可切的开关。
+pub fn select(
+    store: &str,
+    abi: Option<&str>,
+    backend: WindowBackend,
+    forced: &str,
+) -> Option<Selection> {
     let abi = abi?;
     let roots = prefix_roots(store, None);
     let list = evaluate(&roots, abi);
-    let chosen = pick(&list, backend, "auto").cloned();
+    let chosen = pick(&list, backend, forced).cloned();
     let line = summary(chosen.as_ref(), &list, backend);
     Some(Selection { chosen, line })
+}
+
+/// 这一代 LWJGL 真正会读的 `-D` 属性。
+///
+/// LWJGL 2（1.12.2 及以前）的 Java 层里根本没有 `org.lwjgl.*.libname` 这套键——实测
+/// `lwjgl-2.9.1.jar` / `lwjgl-2.9.4-nightly` 两份，整 jar 里出现过的键只有
+/// `org.lwjgl.librarypath`、`java.library.path`、`org.lwjgl.util.Debug`、`org.lwjgl.util.NoChecks`
+/// 和 `org.lwjgl.opengl.Window.undecorated*`；`LWJGLUtil` 里那个 `libname` 是
+/// `getLibraryName(String)` 的参数名（把逻辑名映射成 `liblwjgl.so` 这种文件名），不是属性键。
+/// 库名是各模块自己写死的候选表（`AL.library_names = {libopenal.so, libopenal64.so}`），
+/// 覆盖不了。所以这一代只滤掉两类必然无效的：`*.libname` 和 `opengl.contextAPI`（后者是
+/// LWJGL 3 `Configuration` 才有的枚举开关）。剩下的原样下发——包括本仓库自己约定的
+/// `AURORA_*`，它们由我们的原生层读，不看 LWJGL 版本。
+pub fn props_for(backend: WindowBackend, props: &[(String, String)]) -> Vec<(String, String)> {
+    if backend != WindowBackend::Lwjgl2 {
+        return props.to_vec();
+    }
+    props
+        .iter()
+        .filter(|(key, _)| {
+            !key.ends_with(".libname") && key != "org.lwjgl.opengl.contextAPI"
+        })
+        .cloned()
+        .collect()
 }
 
 /// 一行给启动日志的结论。缺什么都要原样写出来——「这台机器没有 mesa」和「mesa 在但 ICD
@@ -478,11 +587,12 @@ pub fn library_path(store: &str, extra: &[String]) -> String {
 
 /// classpath / 缺库清单里到底有没有 glfw 这回事。
 ///
-/// 这一条和 `WindowBackend::from_jars` 不能合成一个判断：老到用 LWJGL 2 的版本（1.12 及以前）
-/// 根本不带 glfw，`from_jars` 按「认不出就当 GLFW」的保守方向也会回 `Glfw`，但那时代码不需要
-/// 窗口层垫片。只有版本自己提了 glfw，才轮得到下面那道闸门去拦它。
+/// 这一条和 `WindowBackend::from_jars` 不能合成一个判断：`from_jars` 在三个都认不出时会保守地回
+/// `Glfw`（模组包自带窗口层、加载器改写清单那些形状），而闸门要拦的只有「版本 JSON 自己提了 glfw」
+/// 那一种。LWJGL 2 那一代（`from_jars` 现在会认成 `Lwjgl2`）不带 glfw，拿 glfw 的门槛拦它是凭空
+/// 加墙——它缺的是整颗 `liblwjgl.so`，见 `lwjgl2_gate`。
 pub fn jars_reference_glfw<'a>(mut names: impl Iterator<Item = &'a str>) -> bool {
-    names.any(|name| name.contains("glfw"))
+    names.any(|name| name.to_lowercase().contains("glfw"))
 }
 
 /// GLFW 那一代要的原生窗口库位置，按「先试谁」排。
@@ -492,16 +602,30 @@ pub fn jars_reference_glfw<'a>(mut names: impl Iterator<Item = &'a str>) -> bool
 /// `prefix/lib` 里，但 soname 搜索到不了」的机器。`libglfw.so.3` 也列上：LWJGL 只 dlopen
 /// `mapLibraryName("glfw")` 那一个名字，而按 SONAME 安装的包常常只有带版本的那颗，多试一个名字
 /// 能把「文件在、名字差一点」和「真没有」区分开——这两件事在真机上是两句话，不是一句「不支持」。
-///
-/// 一律用 `/` 拼：这些串最终交给的是设备侧的 dlopen，不是主机的 `Path`。
 pub fn glfw_candidates(natives_dir: &str, extra_dirs: &[String]) -> Vec<String> {
-    const NAMES: [&str; 2] = ["libglfw.so", "libglfw.so.3"];
-    let mut out: Vec<String> = NAMES.iter().map(|n| n.to_string()).collect();
+    lib_candidates(&["libglfw.so", "libglfw.so.3"], natives_dir, extra_dirs)
+}
+
+/// LWJGL 2 那一代要的原生层位置。名字钉死成 `liblwjgl.so`，不是 `liblwjgl64.so`——
+/// 实测 `org.lwjgl.Sys.loadLibrary("lwjgl")` 的字节码：只有 `os.arch` **等于** `amd64` 或
+/// `x86_64` 时才先试 `lwjgl64`，`aarch64` 走的是另一条支路（先 `liblwjgl.so`，失败了才在
+/// `has64Bit()` 为真时补试一次 `lwjgl64`）；而 `Sys$1.run()` 拿到 `org.lwjgl.librarypath`
+/// 之后是 `System.load(librarypath + File.separator + System.mapLibraryName("lwjgl"))`，
+/// `mapLibraryName` 是 JVM 通用实现，给的就是 `liblwjgl.so`。两颗都列上是给「先出 64 位那颗」
+/// 留的余量，顺序不能反：名字不对的探测会让人把成功读成失败。
+pub fn lwjgl2_candidates(natives_dir: &str, extra_dirs: &[String]) -> Vec<String> {
+    lib_candidates(&["liblwjgl.so", "liblwjgl64.so"], natives_dir, extra_dirs)
+}
+
+/// 裸名在前、绝对路径在后的候选表。一律用 `/` 拼：这些串最终交给的是设备侧的 dlopen 或
+/// `System.load`，不是主机的 `Path`。
+fn lib_candidates(names: &[&str], natives_dir: &str, extra_dirs: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = names.iter().map(|n| n.to_string()).collect();
     for dir in std::iter::once(natives_dir).chain(extra_dirs.iter().map(|s| s.as_str())) {
         if dir.is_empty() {
             continue;
         }
-        for name in NAMES {
+        for name in names {
             let cand = format!("{dir}/{name}");
             if !out.contains(&cand) {
                 out.push(cand);
@@ -511,9 +635,11 @@ pub fn glfw_candidates(natives_dir: &str, extra_dirs: &[String]) -> Vec<String> 
     out
 }
 
-/// 26.3 及以前那一代的准入结论。
+/// 缺窗口层 / 缺桌面 GL 那一代（GLFW、LWJGL 2）的准入结论。
 pub enum GlfwGate {
     /// 下发给 `org.lwjgl.glfw.libname` 的值（候选里第一个真能 dlopen 的）。
+    /// LWJGL 2 那一代没有这条属性，`Ready` 里的串只用于日志：那颗文件是 LWJGL 2 自己按
+    /// `org.lwjgl.librarypath` 绝对加载的。
     Ready(String),
     /// 进不去。串是给 UI 看的原话，点名查过哪些位置、还差哪几样。
     Missing(String),
@@ -525,10 +651,37 @@ pub enum GlfwGate {
 /// `EGL_BAD_ATTRIBUTE`（test11），ANGLE 与系统 GLES 都只发 ES，补上 glfw 也照样建不出上下文。
 /// 只报「缺 glfw」会让人以为丢一颗文件就通了。
 pub fn glfw_gate(probed: &[(String, bool)], tier: Option<&Resolution>) -> GlfwGate {
+    door_gate(
+        probed,
+        tier,
+        "libglfw.so",
+        "GLFW 那一代（1.13.2 – 26.2）",
+    )
+}
+
+/// LWJGL 2 那一代（1.7.10 – 1.12.2）的同一道门，缺的两样换了名字。
+///
+/// 这一代的窗口层不是垫片、是整颗 `liblwjgl.so`（本仓库为 bionic 重编的 LWJGL 2 原生层），
+/// 桌面 GL 还是 gl4es 那一档，只是取值通道从 `-D` 换成 `AURORA_GL_LIB`，见 `props_for`。
+pub fn lwjgl2_gate(probed: &[(String, bool)], tier: Option<&Resolution>) -> GlfwGate {
+    door_gate(
+        probed,
+        tier,
+        "liblwjgl.so",
+        "LWJGL 2 那一代（1.7.10 – 1.12.2）",
+    )
+}
+
+fn door_gate(
+    probed: &[(String, bool)],
+    tier: Option<&Resolution>,
+    lib_name: &str,
+    era: &str,
+) -> GlfwGate {
     // 借用来判，别把 String 搬进元组：后面还要用 `glfw.is_none()` 决定报哪条缺口。
-    let glfw: Option<&str> = probed.iter().find(|(_, ok)| *ok).map(|(path, _)| path.as_str());
+    let found: Option<&str> = probed.iter().find(|(_, ok)| *ok).map(|(path, _)| path.as_str());
     let desktop_gl = tier.map(|res| res.usable && res.desktop_gl).unwrap_or(false);
-    if let (Some(path), true) = (glfw, desktop_gl) {
+    if let (Some(path), true) = (found, desktop_gl) {
         return GlfwGate::Ready(path.to_string());
     }
     let mut blockers: Vec<String> = Vec::new();
@@ -543,16 +696,16 @@ pub fn glfw_gate(probed: &[(String, bool)], tier: Option<&Resolution>) -> GlfwGa
             Some(res) => format!("桌面 GL：档位 {} 只发 OpenGL ES，给不了 MC 要的桌面 GL 入口点", res.id),
         });
     }
-    if glfw.is_none() {
+    if found.is_none() {
         let searched = if probed.is_empty() {
             "一个位置都没探到（natives 目录是空的？）".to_string()
         } else {
             format!("{} 个位置：{}", probed.len(), probed.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>().join("、"))
         };
-        blockers.push(format!("窗口层：没有能 dlopen 的 libglfw.so，查过 {searched}"));
+        blockers.push(format!("窗口层：没有能加载的 {lib_name}，查过 {searched}"));
     }
     GlfwGate::Missing(format!(
-        "GLFW 那一代（26.3 及以前）还差 {} 样：{}",
+        "{era} 还差 {} 样：{}",
         blockers.len(),
         blockers.join("；")
     ))
@@ -580,6 +733,43 @@ mod tests {
     /// 模板里的相对路径又是正斜杠，写成字符串常量拼 `/` 测的就不是逻辑而是分隔符了。
     fn joined(root: &Path, rel: &str) -> String {
         root.join(rel).to_string_lossy().to_string()
+    }
+
+    /// 档位表里的 `{prefix}/lib/…` 是字符串拼接（设备上本来就是 `/`），`joined` 走的是 `Path::join`
+    /// （主机是 Windows 时给 `\`）。比的是同一个位置，比较前把分隔符归一，否则这条断言只在
+    /// Linux 上成立——那种「换台机器就红」的测试留不住。
+    fn same_path(a: &str, b: &str) -> bool {
+        a.replace('\\', "/") == b.replace('\\', "/")
+    }
+
+    #[test]
+    fn select_puts_gl4es_first_and_honours_the_forced_id() {
+        // P1-4 的两件事在同一个用例里：表序（gl4es 排第一，zink 那三档往后）和现场点名的口子
+        // （`debug.aurora.renderer`，同一台机换档位不用重出包——test22 垫片三档就是这么一次验完的）。
+        let store = temp("renderer-select");
+        let root = store.join("renderer");
+        fake_prefix(&root, &["lib/libGL.so.1"]);
+        let sel = select(
+            &store.to_string_lossy(),
+            Some("aarch64"),
+            WindowBackend::Glfw,
+            "auto",
+        )
+        .expect("aarch64 有表");
+        let chosen = sel.chosen.expect("gl4es 就位就该选出档位");
+        assert_eq!(chosen.id, "gl4es");
+        assert!(chosen.desktop_gl, "选中它的理由就是能给桌面 GL");
+        // 强制那一档即使不可用也照原样返回：A/B 的时候「这一档在这台机器上缺什么」就是要看的东西。
+        let forced = select(
+            &store.to_string_lossy(),
+            Some("aarch64"),
+            WindowBackend::Glfw,
+            "zink",
+        )
+        .expect("aarch64 有表");
+        assert_eq!(forced.chosen.as_ref().map(|r| r.id.as_str()), Some("zink"));
+        assert!(!forced.chosen.as_ref().unwrap().usable);
+        std::fs::remove_dir_all(&store).ok();
     }
 
     #[test]
@@ -678,7 +868,7 @@ mod tests {
             .iter()
             .filter(|(key, _)| key.ends_with(".libname"))
             .all(|(_, value)| value.starts_with(&root_text)));
-        // 非 libname 的那条（zink 的 glfwstub.initEgl）也不能带模板残留。
+        // 属性表里不许有模板残留（`{prefix}` 没换掉就会原样下发给 JVM）。
         assert!(!out.props.iter().any(|(_, value)| value.contains('{')));
         let env = out
             .env
@@ -739,19 +929,110 @@ mod tests {
                     .collect::<Vec<_>>(),
             );
         }
-        fake_prefix(&root, &["lib/libEGL_mesa.so", "lib/libgl4es_114.so"]);
         let list = evaluate(&[root.clone()], "aarch64");
-        // 26.4+ 换 SDL：现在一档都顶不住，pick 必须老实返回 None，而不是退回第一个凑数。
+        // 26.3+ 换 SDL：现在一档都顶不住，pick 必须老实返回 None，而不是退回第一个凑数。
         assert_eq!(
             pick(&list, WindowBackend::Sdl, "auto").map(|item| item.id.clone()),
             None
         );
-        // 26.3 及以前用 GLFW，就有可用的档。
-        assert!(pick(&list, WindowBackend::Glfw, "auto").is_some());
+        // GLFW 与 LWJGL 2 两代都要桌面 GL，满配时 auto 取的是表里第一个可用档 = gl4es。
+        // 这一条同时钉住「gl4es 升第一档」：Mesa 那三档还要 X11/Wayland 显示服务，不该抢在前面。
+        for backend in [WindowBackend::Glfw, WindowBackend::Lwjgl2] {
+            assert_eq!(
+                pick(&list, backend, "auto").map(|item| item.id.as_str()),
+                Some("gl4es"),
+                "{} 这一代该先取 gl4es",
+                backend.label()
+            );
+        }
         // 指定 id 时哪怕不可用也返回它——用户手动选的就是要看失败原因。
         let forced = pick(&list, WindowBackend::Sdl, "angle");
         assert_eq!(forced.map(|item| item.id.as_str()), Some("angle"));
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn gl4es_tier_expects_exactly_the_shipped_library() {
+        // 这一档的形状跟着**真编出来的产物**走，不是跟着计划走：scripts/gl4es-pack.sh 的产物只有
+        // SONAME `libGL.so.1` 一颗（读的是它的 DT_NEEDED：libm / libdl / libc，没有 EGL 依赖），
+        // 所以 needs 里不能有第二颗，egl 也不能填——填了就等于永远缺一项、整档判死。
+        let profile = PROFILES.iter().find(|p| p.id == "gl4es").unwrap();
+        assert_eq!(profile.gl, "libGL.so.1");
+        assert_eq!(profile.egl, "");
+        assert_eq!(profile.needs, &["lib/libGL.so.1"]);
+        assert!(profile.desktop_gl);
+        let root = temp("renderer-gl4es");
+        fake_prefix(&root, &["lib/libGL.so.1"]);
+        let out = resolve(profile, &[root.clone()], "aarch64");
+        assert!(out.usable, "缺 {:?}", out.missing);
+        assert_eq!(
+            out.props
+                .iter()
+                .find(|(k, _)| k == "org.lwjgl.opengl.libname")
+                .map(|(_, v)| v.as_str()),
+            Some(joined(&root, "lib/libGL.so.1").as_str()),
+            "GL 入口点要指到自编那颗"
+        );
+        assert!(
+            !out.props.iter().any(|(k, _)| k == "org.lwjgl.egl.libname"),
+            "gl4es 自己按名字开系统 libEGL.so，指一条它不读的路径只会把日志弄脏"
+        );
+        // LWJGL 2 那一代在原生层内部开 libGL，绝对路径只能走这条环境变量；{prefix} 要展开干净。
+        let gl_lib = out
+            .env
+            .iter()
+            .find(|(k, _)| k == "AURORA_GL_LIB")
+            .map(|(_, v)| v.clone())
+            .expect("gl4es 档必须给出 AURORA_GL_LIB");
+        assert!(
+            same_path(&gl_lib, &joined(&root, "lib/libGL.so.1")),
+            "{gl_lib} vs {found}",
+            found = joined(&root, "lib/libGL.so.1")
+        );
+        assert!(!gl_lib.contains('{'));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn mesa_tiers_do_not_advertise_a_window_without_a_display_server() {
+        // 三档 Mesa 都只在全集齐时可用，而「齐了」不等于「建得出窗口」：note 里必须写明还要
+        // X11/Wayland 显示服务，否则用户装完 Termux 的 mesa 包会以为万事俱备。
+        for id in ["zink", "turnip", "llvmpipe"] {
+            let profile = PROFILES.iter().find(|p| p.id == id).unwrap();
+            assert!(
+                profile.note.contains("X11/Wayland"),
+                "{id} 的 note 没写显示服务这件事：{}",
+                profile.note
+            );
+            assert!(
+                !profile.props.iter().any(|(k, _)| *k == "glfwstub.initEgl"),
+                "{id} 还在下发 glfwstub.initEgl——那是上游自研 glfw 垫片的键，LWJGL 官方 Java 层不读"
+            );
+        }
+    }
+
+    #[test]
+    fn lwjgl2_props_are_filtered_because_that_generation_reads_none_of_them() {
+        let all = vec![
+            ("org.lwjgl.librarypath".to_string(), "/n".to_string()),
+            ("org.lwjgl.opengl.libname".to_string(), "/r/lib/libGL.so.1".to_string()),
+            ("org.lwjgl.egl.libname".to_string(), "libEGL.so".to_string()),
+            ("org.lwjgl.opengl.contextAPI".to_string(), "EGL".to_string()),
+            ("org.lwjgl.util.Debug".to_string(), "true".to_string()),
+            ("AURORA_GL_LIB".to_string(), "/r/lib/libGL.so.1".to_string()),
+        ];
+        // LWJGL 3 两代原样下发。
+        for backend in [WindowBackend::Glfw, WindowBackend::Sdl] {
+            assert_eq!(props_for(backend, &all).len(), all.len());
+        }
+        let kept = props_for(WindowBackend::Lwjgl2, &all);
+        let keys: Vec<&str> = kept.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            // 只剩 LWJGL 2 真读的这两条 + 我们自己的约定；`.libname` 和 `contextAPI` 那三条
+            // 在 2.9.x 的整个 jar 里一个都找不到读的代码。
+            vec!["org.lwjgl.librarypath", "org.lwjgl.util.Debug", "AURORA_GL_LIB"]
+        );
     }
 
     #[test]
@@ -836,7 +1117,7 @@ mod tests {
 
     #[test]
     fn window_layer_comes_from_the_version_jar_list() {
-        // MC 26.4 起版本 JSON 里是 lwjgl-sdl，之前是 lwjgl-glfw——这是三家上游共同的停步点，
+        // 三个窗口层各对应一段实测版本 JSON 的模块清单——这是三家上游共同的停步点，
         // 判错方向就会把「窗口后端换家」误诊成「GPU 不行」。
         assert_eq!(
             WindowBackend::from_jars(["/jars/lwjgl-sdl-3.4.3-mojang.jar"].into_iter()),
@@ -844,11 +1125,52 @@ mod tests {
         );
         assert_eq!(
             WindowBackend::from_jars(
-                ["/jars/lwjgl-glfw-3.4.3-mojang.jar", "org.lwjgl:lwjgl:3.4.3"].into_iter()
+                ["/jars/lwjgl-glfw-3.4.1.jar", "org.lwjgl:lwjgl:3.4.1"].into_iter()
             ),
             WindowBackend::Glfw
         );
+        // 1.7.10 / 1.12.2 的 JSON 里是 org.lwjgl.lwjgl:lwjgl:2.x（外加 lwjgl-platform 的分平台
+        // natives），既不提 glfw 也不提 sdl：这一代要的是自制 liblwjgl.so，不是窗口层垫片。
+        assert_eq!(
+            WindowBackend::from_jars(
+                [
+                    "org.lwjgl.lwjgl:lwjgl:2.9.1",
+                    "org.lwjgl.lwjgl:lwjgl_util:2.9.1",
+                    "org.lwjgl.lwjgl:lwjgl-platform:2.9.1:natives-linux",
+                ]
+                .into_iter()
+            ),
+            WindowBackend::Lwjgl2
+        );
+        assert_eq!(
+            WindowBackend::from_jars(["/repo/org/lwjgl/lwjgl/lwjgl/2.9.4-nightly-20150209/lwjgl-2.9.4-nightly-20150209.jar"].into_iter()),
+            WindowBackend::Lwjgl2
+        );
+        // 模块名不能顶替核心名：lwjgl-glfw-3.1.6 里那段 "lwjgl-" 后面跟的是 `glfw`，读不出大版本。
+        assert_eq!(lwjgl_core_major("lwjgl-glfw-3.1.6.jar"), None);
+        assert_eq!(lwjgl_core_major("lwjgl_util-2.9.1.jar"), None);
+        assert_eq!(lwjgl_core_major("lwjgl-3.4.3-mojang.jar"), Some(3));
+        assert_eq!(lwjgl_core_major("org.lwjgl.lwjgl:lwjgl:2.9.1"), Some(2));
+        // 仓库目录里 `…/lwjgl/2.9.1/lwjgl-2.9.1.jar` 那种路径，剥掉目录段之后仍然认得出。
+        assert_eq!(
+            lwjgl_core_major("C:/libs/org/lwjgl/lwjgl/2.9.1/lwjgl-2.9.1.jar"),
+            Some(2)
+        );
+        // 1.12.2 同时带 2.9.4 与 2.9.2 两份核心，认出的仍然是 LWJGL 2 那一代。
+        assert_eq!(
+            WindowBackend::from_jars(
+                [
+                    "org.lwjgl.lwjgl:lwjgl:2.9.4-nightly-20150209",
+                    "org.lwjgl.lwjgl:lwjgl:2.9.2-nightly-20140822",
+                ]
+                .into_iter()
+            ),
+            WindowBackend::Lwjgl2
+        );
+        // 两个都认不出（自带窗口层的加载器）时按 GLFW 处理，那是覆盖面更广的一档。
+        assert_eq!(WindowBackend::from_jars(["asm-commons.jar"].into_iter()), WindowBackend::Glfw);
         assert_eq!(WindowBackend::Sdl.label(), "SDL");
+        assert_eq!(WindowBackend::Lwjgl2.label(), "LWJGL 2");
     }
 
     fn tier(id: &str, usable: bool, desktop_gl: bool) -> Resolution {
@@ -902,7 +1224,7 @@ mod tests {
         };
         assert!(why.contains("只发 OpenGL ES"), "{why}");
         assert!(
-            !why.contains("没有能 dlopen 的 libglfw.so"),
+            !why.contains("没有能加载的 libglfw.so"),
             "glfw 已经探到了，不该再报缺它：{why}"
         );
         // 两样都缺时要一条不漏地列出来——「还差几样」是真机上决定下一步装什么的信息。
@@ -946,6 +1268,44 @@ mod tests {
         // LWJGL 2 那一代自带窗口层，没有 glfw 这一说；拿这一代的门槛拦它是凭空加墙。
         assert!(!jars_reference_glfw(["lwjgl-2.9.4-nightly-20150209.jar", "asm-commons.jar"].into_iter()));
         assert!(!jars_reference_glfw(std::iter::empty()));
+        // 但它有自己的门：整颗 liblwjgl.so（本仓库重编的 LWJGL 2 原生层），缺了要当场说，
+        // 不能让 26.4.1 形状的九库预检去报「缺 libSDL3.so」——那是把没做的事说成做错的事。
+        let names = [
+            "org.lwjgl.lwjgl:lwjgl:2.9.1",
+            "org.lwjgl.lwjgl:lwjgl-platform:2.9.1:natives-linux",
+        ];
+        assert_eq!(WindowBackend::from_jars(names.into_iter()), WindowBackend::Lwjgl2);
+        assert!(!jars_reference_glfw(names.into_iter()));
+    }
+
+    #[test]
+    fn lwjgl2_door_names_the_shim_and_the_translation_layer() {
+        // 名字钉死 liblwjgl.so（不带 64）：理由写在 `lwjgl2_candidates` 的注释里，判据是
+        // org.lwjgl.Sys 的字节码，不是猜的。
+        let list = lwjgl2_candidates("/data/x/natives/1.7.10", &["/system/lib64".to_string()]);
+        assert_eq!(&list[..2], ["liblwjgl.so", "liblwjgl64.so"]);
+        assert!(list.contains(&"/data/x/natives/1.7.10/liblwjgl.so".to_string()));
+        assert!(list.iter().all(|p| !p.contains('\\')));
+        // 两样缺一不可：垫片在、桌面 GL 没有（system-gles 只发 ES）→ 拦，并且两条都列出来。
+        let probed = vec![("/data/x/natives/1.7.10/liblwjgl.so".to_string(), true)];
+        let why = match lwjgl2_gate(&probed, Some(&tier("system-gles", true, false))) {
+            GlfwGate::Ready(_) => panic!("只有 ES 入口点，1.7.10 建不出上下文"),
+            GlfwGate::Missing(why) => why,
+        };
+        assert!(why.contains("LWJGL 2 那一代（1.7.10 – 1.12.2）"), "{why}");
+        assert!(why.contains("还差 1 样"), "{why}");
+        // 垫片没有 + 档位齐：报的是窗口层缺 liblwjgl.so，而不是 libglfw.so（那是 GLFW 那一代的话）。
+        let why = match lwjgl2_gate(&[("liblwjgl.so".to_string(), false)], Some(&tier("gl4es", true, true))) {
+            GlfwGate::Ready(_) => panic!("一颗都没开起来不该放行"),
+            GlfwGate::Missing(why) => why,
+        };
+        assert!(why.contains("liblwjgl.so"), "{why}");
+        assert!(!why.contains("libglfw.so"), "{why}");
+        // 两样都有才放行。
+        assert!(matches!(
+            lwjgl2_gate(&probed, Some(&tier("gl4es", true, true))),
+            GlfwGate::Ready(_)
+        ));
     }
 
     #[test]
