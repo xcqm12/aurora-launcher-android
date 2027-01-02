@@ -142,7 +142,15 @@ pub const PROFILES: &[Profile] = &[
         needs: &["lib/libGL.so.1"],
         env: &[
             ("LIBGL_ES", "3"),
-            ("LIBGL_GL", "31"),
+            // 报出去的 GL 版本就取这一条：`src/gl/init.c:193-210` 认 10…45 这些整数，
+            // `init.c:394` 把它拼成 `"%d.%d gl4es wrapper …"` 给 `GL_VERSION`，
+            // `getter.c:316-319` 又用同一处填 `GL_MAJOR_VERSION` / `GL_MINOR_VERSION`。
+            // 取 32 的理由是窗口层那一边：MC 1.13.2 起按 3.2 core 提请求，而 GLFW 3.5 的
+            // `_glfwRefreshContextAttribs`（`src/context.c:432`）在**报出来的版本低于请求**时直接
+            // 回 `GLFW_VERSION_UNAVAILABLE`，游戏连窗口都拿不到。它只是「报几版」这一位，
+            // gl4es 的能力上限不看它（不看 UBO 有没有，`LIBGL_VERSION` 那条例外只改字符串、
+            // 会让 `GL_MAJOR_VERSION` 与 `GL_VERSION` 各说一套，所以不用它）。
+            ("LIBGL_GL", "32"),
             ("LIBGL_NORMALIZE", "1"),
             ("LIBGL_MIPMAP", "3"),
             ("LIBGL_NOERROR", "1"),
@@ -645,6 +653,26 @@ pub enum GlfwGate {
     Missing(String),
 }
 
+/// LWJGL 2 那一代的**判据符号**：名字撞车不是假设，是这台机上已经存在的事实——APK 里随装的
+/// `liblwjgl.so` 是 LWJGL **3** 的 core（`scripts/lwjgl-core-pack.sh`，实测 1,980 个
+/// `Java_org_lwjgl*` 导出、里面一颗 `LinuxDisplay` / `GLContext` 都没有），而那一代要的窗口层
+/// 是 LWJGL 2 自己那颗同名的库（`org.lwjgl.opengl.LinuxDisplay` 一个类就声明 55 个 native 方法，
+/// 判据取自 `javap -p lwjgl-2.9.1.jar`）。
+///
+/// 所以 LWJGL 2 那道门不能只看「dlopen 得动」：P2-B 那颗自制库还没产出，光凭同名就把 LWJGL 3 的
+/// core 当回执，等于把「还没做的东西」报成「已经接上」，游戏里只剩一句
+/// `UnsatisfiedLinkError: org.lwjgl.opengl.LinuxDisplay.nIsXrandrSupported`。
+pub const LWJGL2_MARKERS: &[&str] = &[
+    "Java_org_lwjgl_opengl_LinuxDisplay_nIsXrandrSupported",
+    "Java_org_lwjgl_opengl_LinuxDisplay_nLockAWT",
+    "Java_org_lwjgl_opengl_GLContext_nLoadOpenGLLibrary",
+];
+
+/// 这一颗是不是 LWJGL 2 的窗口层。`has_symbol` 由调用方给（真机是 dlsym），为的是这条判断在主机上也能测。
+pub fn lwjgl2_face(has_symbol: impl Fn(&str) -> bool) -> bool {
+    LWJGL2_MARKERS.iter().all(|name| has_symbol(name))
+}
+
 /// GLFW 那一代要同时有**窗口层**（libglfw.so）和**桌面 GL 入口点**，缺一不可，所以分开报。
 ///
 /// 桌面 GL 这一位是真机量出来的：这颗 GPU 的驱动在 EGL 上请求桌面 GL 3.3 core 直接回
@@ -656,6 +684,7 @@ pub fn glfw_gate(probed: &[(String, bool)], tier: Option<&Resolution>) -> GlfwGa
         tier,
         "libglfw.so",
         "GLFW 那一代（1.13.2 – 26.2）",
+        None,
     )
 }
 
@@ -663,12 +692,24 @@ pub fn glfw_gate(probed: &[(String, bool)], tier: Option<&Resolution>) -> GlfwGa
 ///
 /// 这一代的窗口层不是垫片、是整颗 `liblwjgl.so`（本仓库为 bionic 重编的 LWJGL 2 原生层），
 /// 桌面 GL 还是 gl4es 那一档，只是取值通道从 `-D` 换成 `AURORA_GL_LIB`，见 `props_for`。
-pub fn lwjgl2_gate(probed: &[(String, bool)], tier: Option<&Resolution>) -> GlfwGate {
+/// `same_name_other_face` 是「探到的那颗同名但不是 LWJGL 2」，得写进拒绝理由，不然读日志的人
+/// 会以为 `liblwjgl.so` 已经在机器上了。
+pub fn lwjgl2_gate(
+    probed: &[(String, bool)],
+    tier: Option<&Resolution>,
+    same_name_other_face: bool,
+) -> GlfwGate {
+    let note = same_name_other_face.then_some(format!(
+        "窗口层：机器上那颗同名的 `liblwjgl.so` 是 LWJGL 3 的 core，没有 LWJGL 2 的判据符号 \
+         {}，这一代要的是本仓库为 bionic 重编的那一颗（P2-B，还没产出）",
+        LWJGL2_MARKERS.join(" / ")
+    ));
     door_gate(
         probed,
         tier,
         "liblwjgl.so",
         "LWJGL 2 那一代（1.7.10 – 1.12.2）",
+        note.as_deref(),
     )
 }
 
@@ -677,6 +718,7 @@ fn door_gate(
     tier: Option<&Resolution>,
     lib_name: &str,
     era: &str,
+    extra: Option<&str>,
 ) -> GlfwGate {
     // 借用来判，别把 String 搬进元组：后面还要用 `glfw.is_none()` 决定报哪条缺口。
     let found: Option<&str> = probed.iter().find(|(_, ok)| *ok).map(|(path, _)| path.as_str());
@@ -704,11 +746,17 @@ fn door_gate(
         };
         blockers.push(format!("窗口层：没有能加载的 {lib_name}，查过 {searched}"));
     }
-    GlfwGate::Missing(format!(
+    let mut text = format!(
         "{era} 还差 {} 样：{}",
         blockers.len(),
         blockers.join("；")
-    ))
+    );
+    // 补的那条不是「第 N 样」，是「为什么同名那颗不算」，所以数在句子外面。
+    if let Some(extra) = extra {
+        text.push('；');
+        text.push_str(extra);
+    }
+    GlfwGate::Missing(text)
 }
 
 #[cfg(test)]
@@ -1288,24 +1336,50 @@ mod tests {
         assert!(list.iter().all(|p| !p.contains('\\')));
         // 两样缺一不可：垫片在、桌面 GL 没有（system-gles 只发 ES）→ 拦，并且两条都列出来。
         let probed = vec![("/data/x/natives/1.7.10/liblwjgl.so".to_string(), true)];
-        let why = match lwjgl2_gate(&probed, Some(&tier("system-gles", true, false))) {
+        let why = match lwjgl2_gate(&probed, Some(&tier("system-gles", true, false)), false) {
             GlfwGate::Ready(_) => panic!("只有 ES 入口点，1.7.10 建不出上下文"),
             GlfwGate::Missing(why) => why,
         };
         assert!(why.contains("LWJGL 2 那一代（1.7.10 – 1.12.2）"), "{why}");
         assert!(why.contains("还差 1 样"), "{why}");
-        // 垫片没有 + 档位齐：报的是窗口层缺 liblwjgl.so，而不是 libglfw.so（那是 GLFW 那一代的话）。
-        let why = match lwjgl2_gate(&[("liblwjgl.so".to_string(), false)], Some(&tier("gl4es", true, true))) {
+        // 同名那颗不是这一代的窗口层（APK 里随装的 liblwjgl.so 是 LWJGL 3 的 core）：要多说一句
+        // 「机器上有同名但不是它」，否则读日志的人会以为文件已经在手机上了。
+        let why = match lwjgl2_gate(&[("liblwjgl.so".to_string(), false)], Some(&tier("gl4es", true, true)), true) {
             GlfwGate::Ready(_) => panic!("一颗都没开起来不该放行"),
             GlfwGate::Missing(why) => why,
         };
         assert!(why.contains("liblwjgl.so"), "{why}");
         assert!(!why.contains("libglfw.so"), "{why}");
+        assert!(why.contains("LWJGL 3 的 core"), "{why}");
+        for marker in LWJGL2_MARKERS {
+            assert!(why.contains(marker), "拒绝理由里没列判据符号 {marker}：{why}");
+        }
+        // 那句补充不算「样」：缺口只有窗口层一样，多说的一行是解释。
+        assert!(why.contains("还差 1 样"), "{why}");
+        assert_eq!(why.matches("还差").count(), 1, "{why}");
         // 两样都有才放行。
         assert!(matches!(
-            lwjgl2_gate(&probed, Some(&tier("gl4es", true, true))),
+            lwjgl2_gate(&probed, Some(&tier("gl4es", true, true)), false),
             GlfwGate::Ready(_)
         ));
+    }
+
+    #[test]
+    fn lwjgl2_face_needs_every_marker_not_just_the_file_name() {
+        // LWJGL 3 的 core 里这三颗都查不到（实测 1,980 个 Java_org_lwjgl* 导出中没有
+        // LinuxDisplay / GLContext），所以「有符号」不能只满足一颗，否则名字相近的库会蒙过去。
+        let markers: Vec<&str> = LWJGL2_MARKERS.to_vec();
+        assert!(lwjgl2_face(|_| true), "标记表本身不该自相矛盾");
+        for drop in 0..markers.len() {
+            let hit = |name: &str| markers.iter().enumerate().any(|(i, m)| *m == name && i != drop);
+            assert!(!lwjgl2_face(hit), "少一颗 {} 就该判不是 LWJGL 2 的窗口层", markers[drop]);
+        }
+        assert!(!lwjgl2_face(|_| false));
+        assert!(!markers.is_empty());
+        // 判据符号取自 javap 的真实方法名，写错一个字节这条门就永远返回 false。
+        for m in &markers {
+            assert!(m.starts_with("Java_org_lwjgl_opengl_"), "{m} 不是 LWJGL 2 的 JNI 命名");
+        }
     }
 
     #[test]

@@ -786,10 +786,19 @@ pub(crate) fn open_lib(path: &Path) -> Result<*mut std::os::raw::c_void, String>
     }
 }
 
+/// 那颗库里有没有这一号导出。用来分开**同名不同家**的那两颗（LWJGL 3 的 core 与 LWJGL 2 的
+/// 窗口层都叫 `liblwjgl.so`），只看 `dlopen` 成不成功分不出来。
 #[cfg(target_os = "android")]
-unsafe fn lookup_create(
-    handle: *mut std::os::raw::c_void,
-) -> Result<*mut std::os::raw::c_void, String> {
+pub(crate) fn lib_has_symbol(handle: *mut std::os::raw::c_void, name: &str) -> bool {
+    use std::ffi::CString;
+    let Ok(c_name) = CString::new(name) else {
+        return false;
+    };
+    !unsafe { ffi::dlsym(handle, c_name.as_ptr()) }.is_null()
+}
+
+#[cfg(target_os = "android")]
+unsafe fn lookup_create(handle: *mut std::os::raw::c_void) -> Result<*mut std::os::raw::c_void, String> {
     use std::ffi::CString;
     let name = CString::new("JNI_CreateJavaVM").unwrap();
     let symbol = ffi::dlsym(handle, name.as_ptr());

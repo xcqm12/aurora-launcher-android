@@ -217,8 +217,19 @@ fn boot_android(
     // 26.3 起版本 JSON 用 `org.lwjgl:lwjgl-sdl` 顶掉了 glfw（边界是 26.2 → 26.3，不是先前记的
     // 「26.4 起」；六份 piston-meta JSON 的核对见 `android_renderer` 模块头），窗口层只能交给
     // SDL：那条线程由官方 Java 胶水起（见 `android_sdl` 模块头），游戏跑在 SDLThread 上，
-    // EGL 归 SDL 管。老的 SurfaceView 自绘档只服务 GLFW / LWJGL 2 那一代，两条不能并存。
+    // EGL 归 SDL 管。
     let uses_sdl = matches!(backend, crate::android_renderer::WindowBackend::Sdl);
+    // 基板是 SDL 的那两代都要排在 SDLThread 上：26.3+ 是 Java 侧直接调 lwjgl-sdl；
+    // 1.13.2 – 26.2 那一代调的是 `glfwCreateWindow`，而我们的 `libglfw.so`
+    // （`scripts/glfw-pack.sh`：上游 GLFW 3.5.1 + 一个 SDL3 平台后端）内部还是走同一份
+    // `libSDL3.so`、同一个 `SdlMinecraftActivity` 交出的 Surface。Surface 和 JavaVM 只有在
+    // SDL 那条 Java 胶水的线上才齐，所以这一代也不能落在自绘 EGL 的 SurfaceView 档上
+    // （那是 `android_gl` 那块试验田，两条并存会各开一份上下文）。
+    // LWJGL 2 那一代（1.12.2 及以前）还没有自制的窗口层产物，仍走 Surface 档。
+    let sdl_substrate = matches!(
+        backend,
+        crate::android_renderer::WindowBackend::Sdl | crate::android_renderer::WindowBackend::Glfw
+    );
     // 档位可以现场点名（和 `debug.aurora.vksurf` 同一套手法）：A/B 两个渲染层时不必为对照重出包。
     let forced = crate::debug_prop("debug.aurora.renderer");
     let renderer = match (crate::android_runtime::runtime_root(app), abi) {
@@ -260,12 +271,29 @@ fn boot_android(
             crate::android_renderer::glfw_candidates(&plan.natives_dir, &extra_dirs)
         };
         let mut probed: Vec<(String, bool)> = Vec::new();
+        // LWJGL 2 那一代多一道判据：APK 里随装的 `liblwjgl.so` 是 LWJGL 3 的 core，和那一代要的
+        // 窗口层同名（见 `android_renderer::LWJGL2_MARKERS`），光 dlopen 成功就当回执的话，
+        // 报出去的是「窗口层已就位」，游戏里剩一句没人看得懂的 UnsatisfiedLinkError。
+        let mut same_name_other_face = false;
         for cand in candidates {
-            let ok = crate::android_runtime::open_lib(std::path::Path::new(&cand)).is_ok();
+            let handle = match crate::android_runtime::open_lib(std::path::Path::new(&cand)) {
+                Ok(handle) => handle,
+                Err(_) => {
+                    probed.push((cand, false));
+                    continue;
+                }
+            };
+            let ok = !lwjgl2_door
+                || crate::android_renderer::lwjgl2_face(|name| {
+                    crate::android_runtime::lib_has_symbol(handle, name)
+                });
+            if !ok {
+                same_name_other_face = true;
+            }
             probed.push((cand, ok));
         }
         let gate = if lwjgl2_door {
-            crate::android_renderer::lwjgl2_gate(&probed, chosen)
+            crate::android_renderer::lwjgl2_gate(&probed, chosen, same_name_other_face)
         } else {
             crate::android_renderer::glfw_gate(&probed, chosen)
         };
@@ -708,15 +736,16 @@ fn boot_android(
         main_class,
         java_note,
         renderer_note,
-        if uses_sdl { "SDL 窗口 " } else { "Surface " }
+        if sdl_substrate { "SDL 窗口 " } else { "Surface " }
     );
     let job = move || {
         let text = boot_body(vm, &classpath, &main_class, &args, &sys_props);
         set_result(&text, result_path.as_deref());
         text
     };
-    // 两条窗口层各走各的线程：SDL 那档排在 SDLThread 上，GLFW 那档排在自绘 EGL 的 Surface 线程上。
-    let queued = if uses_sdl {
+    // 两条基板各走各的线程：SDL 那一代（含走 SDL 后端的 glfw 那代）排在 SDLThread 上，
+    // 只有还没有自制窗口层的 LWJGL 2 那一代排在自绘 EGL 的 Surface 线程上。
+    let queued = if sdl_substrate {
         crate::android_sdl::boot_on_sdl(job)
     } else {
         crate::android_gl::boot_on_surface(job)
@@ -727,8 +756,11 @@ fn boot_android(
             out.detail = format!("{} {text}", out.detail);
         }
         Err(error) => {
-            out.stage = if uses_sdl { "SDL" } else { "Surface" }.into();
-            out.message = format!("起不来{}页：{error}", if uses_sdl { " SDL 窗口 " } else { " Surface " });
+            out.stage = if sdl_substrate { "SDL" } else { "Surface" }.into();
+            out.message = format!(
+                "起不来{}页：{error}",
+                if sdl_substrate { " SDL 窗口 " } else { " Surface " }
+            );
         }
     }
     out

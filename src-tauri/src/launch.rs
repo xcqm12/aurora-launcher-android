@@ -1747,16 +1747,23 @@ const LWJGL_FACE_LIBS: &[(&str, &[&str])] = &[
 ];
 
 /// 版本 JSON 里的 LWJGL 模块 → 从 APK 的 `nativeLibraryDir` 复制进实例 natives 目录的那些。
-/// 都是本仓库自己为 bionic 编的（`scripts/lwjgl-core-pack.sh` / `scripts/vma-pack.sh`）。
+/// 都是本仓库自己为 bionic 编的（`scripts/lwjgl-core-pack.sh` / `scripts/vma-pack.sh` /
+/// `scripts/glfw-pack.sh`）。
 ///
-/// 已知缺口：APK 里这一份是按 3.4.3-mojang 编的，而 LWJGL 的 core **不能跨小版本**用（3.1.6 的
+/// `lwjgl-glfw` 这一条要连着看两处：Mojang 那颗 `lwjgl-glfw-3.x-natives-linux.zip` 里是 glibc 的
+/// x86_64 库，在 bionic 上 dlopen 不动（预检会把它记进 errs 但不拦），所以这一代的窗口层由我们
+/// 那颗顶掉；而**能不能真的开窗口**由 `android_renderer::glfw_gate` 判（它探的第一站就是这个 natives
+/// 目录），所以这颗不进 `precheck`——两处报同一个缺失只会让人以为是两件事。
+///
+/// 已知缺口：APK 里这一份 core 是按 3.4.3-mojang 编的，而 LWJGL 的 core **不能跨小版本**用（3.1.6 的
 /// JNI 符号布局和 3.4.3 不同）。给 1.13.2 – 26.2 那几代用，要按每个 LWJGL 版本各编一份
-/// core/opengl/stb 再按 `core_version` 挑名字，那是计划里的 P2-A，不在这一轮。
+/// core/opengl/stb 再按 `core_version` 挑名字，那是 P2-A 的后半件，不在这一轮。
 const LWJGL_BUNDLED_LIBS: &[(&str, &[&str])] = &[
     ("lwjgl", &["liblwjgl.so"]),
     ("lwjgl-opengl", &["liblwjgl_opengl.so"]),
     ("lwjgl-stb", &["liblwjgl_stb.so"]),
     ("lwjgl-vma", &["liblwjgl_vma.so"]),
+    ("lwjgl-glfw", &["libglfw.so"]),
 ];
 
 /// 这一代 LWJGL 的原生层形状。三张表都从版本 JSON 的模块清单推出来，不再按 26.4.1 写死。
@@ -3231,6 +3238,18 @@ const VERIFIED_2641_PRECHECK: &[&str] = &[
         assert!(
             !face.precheck.iter().any(|n| *n == "libjnidispatch.so"),
             "JNA 只在 SDL 那一代是必死项"
+        );
+        // 窗口层那一颗要随 APK 复制进这个目录——`glfw_candidates` 探的第一站就是它，
+        // 名单里没有这颗的话 1.13.2 永远停在「缺窗口层」（26.4.1 那条用例反过来钉它不该出现）。
+        assert_eq!(
+            face.bundled,
+            vec![
+                "liblwjgl.so",
+                "liblwjgl_opengl.so",
+                "liblwjgl_stb.so",
+                "libglfw.so",
+            ],
+            "glfw 那一代的窗口层由我们的 libglfw.so 顶掉 Mojang 那颗 glibc 库"
         );
         assert!(!face.egl_props, "3.1.6 的清单里没有 lwjgl-egl 模块");
         assert_eq!(
