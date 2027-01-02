@@ -45,7 +45,7 @@ Aurora Launcher 的发布流程由四类工件协同构成：**CI 测试注解**
 - [RELEASE_NOTES.md:1-12](../../RELEASE_NOTES.md#L1-L12)
 - [server/distribution-site/index.html:20-32](../../server/distribution-site/index.html#L20-L32)
 - [scripts/export-wiki.py:12-29](../../scripts/export-wiki.py#L12-L29)
-- [server/distribution-site/download/runtimes/android/aurora-android-jre-index.json:1-48](../../server/distribution-site/download/runtimes/android/aurora-android-jre-index.json#L1-L48)
+- [server/distribution-site/download/runtimes/android/aurora-android-jre-index.json:1-88](../../server/distribution-site/download/runtimes/android/aurora-android-jre-index.json#L1-L48)
 
 ## 仓库结构中的相关位置
 
@@ -94,7 +94,7 @@ graph TB
 - [scripts/ci-cargo-test.sh:1-34](../../scripts/ci-cargo-test.sh#L1-L34)
 - [scripts/generate-icons.mjs:167-258](../../scripts/generate-icons.mjs#L167-L258)
 - [scripts/export-wiki.py:12-29](../../scripts/export-wiki.py#L12-L29)
-- [server/distribution-site/download/runtimes/android/aurora-android-jre-index.json:1-48](../../server/distribution-site/download/runtimes/android/aurora-android-jre-index.json#L1-L48)
+- [server/distribution-site/download/runtimes/android/aurora-android-jre-index.json:1-88](../../server/distribution-site/download/runtimes/android/aurora-android-jre-index.json#L1-L48)
 
 **Section sources**
 
@@ -167,7 +167,7 @@ sequenceDiagram
 - [.github/workflows/build-windows.yml:1-58](../../.github/workflows/build-windows.yml#L1-L58)
 - [.github/workflows/build-windows.yml:155-185](../../.github/workflows/build-windows.yml#L155-L185)
 - [scripts/export-wiki.py:12-29](../../scripts/export-wiki.py#L12-L29)
-- [server/distribution-site/download/runtimes/android/aurora-android-jre-index.json:1-48](../../server/distribution-site/download/runtimes/android/aurora-android-jre-index.json#L1-L48)
+- [server/distribution-site/download/runtimes/android/aurora-android-jre-index.json:1-88](../../server/distribution-site/download/runtimes/android/aurora-android-jre-index.json#L1-L48)
 
 ## 详细组件分析
 
@@ -303,7 +303,7 @@ Android 运行层索引 `server/distribution-site/download/runtimes/android/auro
 
 **Section sources**
 
-- [server/distribution-site/download/runtimes/android/aurora-android-jre-index.json:1-48](../../server/distribution-site/download/runtimes/android/aurora-android-jre-index.json#L1-L48)
+- [server/distribution-site/download/runtimes/android/aurora-android-jre-index.json:1-88](../../server/distribution-site/download/runtimes/android/aurora-android-jre-index.json#L1-L48)
 
 ### 发行包下载兜底顺序
 
@@ -333,7 +333,7 @@ Android 下载链路对 `index.html` 中的下载卡片与后端镜像返回顺�
 
 - [server/distribution-site/index.html:20-32](../../server/distribution-site/index.html#L20-L32)
 - [server/distribution-site/index.html:631-645](../../server/distribution-site/index.html#L631-L645)
-- [server/distribution-site/download/runtimes/android/aurora-android-jre-index.json:1-48](../../server/distribution-site/download/runtimes/android/aurora-android-jre-index.json#L1-L48)
+- [server/distribution-site/download/runtimes/android/aurora-android-jre-index.json:1-88](../../server/distribution-site/download/runtimes/android/aurora-android-jre-index.json#L1-L48)
 
 ## Wiki 发布管线的前置条件
 
@@ -382,7 +382,7 @@ graph TB
 - [.github/workflows/build-windows.yml:30-58](../../.github/workflows/build-windows.yml#L30-58)
 - [scripts/generate-icons.mjs:167-200](../../scripts/generate-icons.mjs#L167-L200)
 - [scripts/export-wiki.py:12-29](../../scripts/export-wiki.py#L12-L29)
-- [server/distribution-site/download/runtimes/android/aurora-android-jre-index.json:1-48](../../server/distribution-site/download/runtimes/android/aurora-android-jre-index.json#L1-L48)
+- [server/distribution-site/download/runtimes/android/aurora-android-jre-index.json:1-88](../../server/distribution-site/download/runtimes/android/aurora-android-jre-index.json#L1-L48)
 
 ### 耦合与契约
 
@@ -453,7 +453,7 @@ graph TB
 - [.github/workflows/build-windows.yml:155-185](../../.github/workflows/build-windows.yml#L155-L185)
 - [RELEASE_NOTES.md:1-12](../../RELEASE_NOTES.md#L1-L12)
 - [scripts/export-wiki.py:12-29](../../scripts/export-wiki.py#L12-L29)
-- [server/distribution-site/download/runtimes/android/aurora-android-jre-index.json:1-48](../../server/distribution-site/download/runtimes/android/aurora-android-jre-index.json#L1-L48)
+- [server/distribution-site/download/runtimes/android/aurora-android-jre-index.json:1-88](../../server/distribution-site/download/runtimes/android/aurora-android-jre-index.json#L1-L48)
 
 ## 结论
 

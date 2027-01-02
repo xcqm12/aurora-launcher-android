@@ -22,13 +22,14 @@ Android 上直接 `dlopen libjvm.so` 起**进程内 JVM** 跑 Minecraft 26.4.1 �
 
 下面这些是**已经在真机上量出来**的（测试机：25102RKBEC，Adreno 840，Android 17，arm64-v8a，2608×1200，Minecraft 26.4.1，序列号 `ff56b154`）：
 
-- **进程内 JVM 跑通**：`dlopen libjvm.so` → `JNI_CreateJavaVM` → 反射调用 `net.minecraft.client.main.Main`。运行层按 Termux 口径的 `aarch64` / `arm` 索引下载官方 OpenJDK（sha512 校验后解到 `<数据目录>/android-runtime/jre<主版本>-<abi>/`），并按实例版本 JSON 挑 Java 大版本：26.4.1 要 25，老版本要 21。
+- **进程内 JVM 跑通**：`dlopen libjvm.so` → `JNI_CreateJavaVM` → 反射调用 `net.minecraft.client.main.Main`。运行层按 Termux 口径的 `aarch64` / `arm` 索引下载官方 OpenJDK（sha512 校验后解到 `<数据目录>/android-runtime/jre<主版本>-<abi>/`），并按实例版本 JSON 挑 Java 大版本：26.4.1 要 25、1.20.5–1.21.x 要 21、1.17–1.20.4 要 17——索引里 17 / 21 / 25 三档都是双 ABI（`aarch64` + `arm`）。
 - **十颗致命原生库点齐**：core / opengl / stb / vma / openal / freetype / shaderc / spirv-cross / jnidispatch / SDL3。清单是照 MC 自己的 `NativeLibrariesBootstrap` 用 `javap -c` 数出来的——`liblwjgl_vma.so` 就是这样多出来的第十颗，因为七个 loader 里只有 `tryLoadingVulkan()` 自带 catch，缺任何一颗都当场致命，所以预检放在创建 JVM 之前。
 - **窗口层成立**：自编 bionic 版 `libSDL3.so` + 原样 vendor 的 SDL 官方 Java 胶水，真机日志 `Created window using SDL video driver: android`。游戏 boot 跑在 SDL 的 `SDLThread` 上，`SDL_CreateWindow` / 上下文切换 / 渲染循环同线程——这是桌面端的形状。
 - **第一帧真的上屏了，而且真的玩到了**：整条链路跑到主菜单，再进第一人称世界——系统 Vulkan 可用（`Using graphics backend Vulkan … Adreno Vulkan Driver`）、swapchain 建成、全景在转、触摸有响应、`SDLThread` 持续高 CPU；进世界之后 `破坏` 按下去有反应、`背包` 打开的是生存物品栏，一轮里 `exited due to signal 11` 为 0。代价是启动器必须自己补做 26.x 的 asset 预取：26.x 用 LinkFS 把 `assets/objects` 挂成只读、游戏自己不下东西，所以由启动器按版本清单先下齐。
 - **默认档就是 HotSpot 的分层编译**：属性一个都没设的常规启动，回执 `java.vm.info=mixed mode`，F3 同一屏读到 **`79 fps` / `Server: Integrated @ 5.1/50.0 ms`**（这条链上每一步的读数与前后对照在[修复了哪些问题](#修复了哪些问题)）。
 - **横屏在真机上改对了**：钉死方向（清单 + `setOrientationBis` 都固定 landscape）只是第一层；第二层是本仓库自写的 Vulkan Surface 垫片，只拦 LWJGL 与 `SDL_Vulkan_LoadLibrary` 的取址入口，把 `currentTransform` 归一成 `IDENTITY`、`supportedTransforms` 收窄到只剩 `IDENTITY`，让游戏没有「需要预旋转」这个选项。
 - **触屏能玩**：屏上虚拟按键 + 鼠标指针 + 可自定义键鼠映射，**绘制与效果都在真机截图里确认过**；开合成台 / 背包时浮层会自己从摇杆档切到指针档，ESC 之后切回来。
+- **模组加载器：Fabric 与 Forge 都在真机上有画面了**。Fabric 26.4.1 / loader 0.20.1 走 `Created window using SDL video driver: android` 到主菜单；**Forge 26.4.1 / 68.0.4 走得更远**——主菜单写着 `Forge Beta 68.0.4 (2 mods loaded)`，新建世界 `Loading terrain…` 之后人真的进了世界（`Player joined the game`），安装产物 sha1 与宿主逐字节相同，全程 APK 里没有 exec 过 java。这一步差的是两件启动器侧的事：加载器版本 JSON 里的 `--add-modules` 一类模块参数在进程内 JVM 上本来一条都不生效（没有 `libjli`），以及 `main.invoke` 之前原生线程的 TCCL 是空的——详见[修复了哪些问题](#加载器版本-json-里的模块参数其实一条都没生效过因为我们没有-libjli)。**NeoForge 按未验记**（同一条通道，但它那份 JSON 里的 `--module-path` 我们明确不翻译），**OptiFine 官方最新只到 26.3** 且那一代还缺 bionic `libglfw.so`。运行层这边 8 / 17 / 21 / 25 四档都是双 ABI，`pick_entry_for` 按实例要求的 Java 主版本取「够用的里面最小那份」，所以 1.12.2 现在装到的是 Java 8 而不是被顶成 17。
 - **崩溃可见性**：这条路上一切可见性通道都被 ROM 掐着（crash buffer 空、无 dropbox、`run-as` 不可用、hs_err 默认落在 CWD `/`），所以自己在原生侧接信号（`sigaltstack` + `sigaction`），解析 `/proc/self/maps` 把现场还原成「哪颗 `.so` + 文件偏移」。判据是「交回原 handler 前后 pc 有没有被挪走」而不是「调用返回了没有」——HotSpot 的 safepoint 轮询与隐式空检查本来就是靠改现场恢复再正常返回的，旧判据把这类可恢复信号当成死局补一发 `_exit(139)`，round D 那 22 次「崩」其实是启动器杀的。
 
 同一轮还加了**低负载 `options.txt` 预设**：第一次启动时按《Minecraft》自己的写格式（`键:值`，读侧是 `Splitter.on(':').limit(2)`）补 20 项手机友好的值，其中 `inactivityFpsLimit:minimized` 是关键的一条——默认值 `afk` 会让游戏在 60 秒没有输入时把帧率上限压到 `min(framerateLimit, 30)`、600 秒压到 10，手机上「盯着屏幕看两秒就变幻灯片」就是它。预设**只补玩家没设过的键**，且靠一个 stamp 文件保证覆盖只发生一次；要关掉对照：`setprop debug.aurora.lowload 0`，要强制重来：`force`。
@@ -70,7 +71,7 @@ cargo check --offline --target aarch64-linux-android --lib
 cargo check --offline --target armv7-linux-androideabi --lib   # Windows 的 cargo check 默认根本不编译 cfg(target_os = "android")，32 位那遍才是门
 ```
 
-桌面端整仓 `cargo test --offline --lib` 是 **280 个用例，275 passed / 5 ignored**（2027-01-02 实跑，含 GLFW 闸门与加载器 JVM 参数这两批各 5 个用例）。把语义放在 Rust、几何与绘制放在 Kotlin，正是为了让这套映射逻辑能被 `cargo test` 覆盖到——事件结构 128 字节、各字段偏移、可打印键码规则、`SDL_BUTTON_MASK(X) = 1u << (X - 1)` 这些断言都在桌面测试里钉着。这一轮它确实抓到过一个真错：HID 使用表里字母是**按字母序**排的（A=4…Z=29），所以 Q=20、R=21、T=23，而按键盘物理位置猜出来的 16/17/19 会静默把「聊天」键发到别的键上——编译过、不报错、真机上就是不对。
+桌面端整仓 `cargo test --offline --lib` 是 **287 个用例，282 passed / 5 ignored**（2027-01-02 实跑，含 GLFW 闸门、加载器 JVM 参数与模块属性翻译、Java 8 运行层这三批各 3–5 个用例；比上一版少 1 条是删掉了 `launch.rs` 里那个连写两遍的 `#[test]`）。把语义放在 Rust、几何与绘制放在 Kotlin，正是为了让这套映射逻辑能被 `cargo test` 覆盖到——事件结构 128 字节、各字段偏移、可打印键码规则、`SDL_BUTTON_MASK(X) = 1u << (X - 1)` 这些断言都在桌面测试里钉着。这一轮它确实抓到过一个真错：HID 使用表里字母是**按字母序**排的（A=4…Z=29），所以 Q=20、R=21、T=23，而按键盘物理位置猜出来的 16/17/19 会静默把「聊天」键发到别的键上——编译过、不报错、真机上就是不对。
 
 真机这一侧只看两样东西：**日志原文**和**截图**。帧率一律以 F3 截图为准（`dumpsys gfxinfo` 量的是应用 UI 层，`T: 120 (mailbox) @120Hz` 是同步模式与刷新率，两个都不是帧率）。
 
@@ -132,7 +133,33 @@ MC 26.4 的 Vulkan 后端把 `currentExtent` 与 `currentTransform` 原样拿去
   写入版本清单：/data/user/0/com.aurora.launcher/instances/-----7876-1798820864/game/versions/26.4.1-forge-68.0.4/26.4.1-forge-68.0.4.json
   计划：mainClass net.minecraftforge.bootstrap.ForgeBootstrap · 要求 Java 25 · jar 107 条（缺 0）· natives 可解压 0 个（缺原生包 0）· 游戏参数 22 个 · 资源 已就绪 · natives 目录 /data/user/0/com.aurora.launcher/instances/-----7876-1798820864/game/natives/26.4.1-forge-68.0.4
   ```
-- **但这条还没到终点**：计划切到 Forge 之后**屏幕上没有画面**。死在 ⑥调用，链是 `InvocationTargetException ← ExceptionInInitializerError ← RuntimeException: ClassNotFoundException: jdk.nio.zipfs.ZipPath`——securejarhandler 的 `UnionFileSystem` 静态块要 JDK 的 zipfs 类。这一条单独记在[已知限制](#已知限制)，别和「安装器跑通了」混着说。
+- **当时到的是「装得上、起不来、屏幕上没有画面」**：计划切到 Forge 之后死在 ⑥调用，链是 `InvocationTargetException ← ExceptionInInitializerError ← RuntimeException: ClassNotFoundException: jdk.nio.zipfs.ZipPath`——securejarhandler 的 `UnionFileSystem` 静态块要 JDK 的 zipfs 类。这一条下一节给了根因和修法，**画面已经在那一轮真机拿到了**，别把两句混着读成「Forge 还起不来」。
+
+### 加载器版本 JSON 里的模块参数其实一条都没生效过（因为我们没有 `libjli`）
+
+- **症状**：Forge 26.4.1 的实例，`⑥调用` 稳定死在 `InvocationTargetException ← ExceptionInInitializerError ← RuntimeException: ClassNotFoundException: jdk.nio.zipfs.ZipPath`，而启动计划明明打印了 16 条加载器 JVM 参数，里面有 `--enable-native-access=ALL-UNNAMED` 和 `--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED`。往里灌 `-Djdk.module.addmods.0=jdk.zipfs` 之后 boot 层确实多出了 `jdk.zipfs`，那发 CNFE 却一动不动。
+- **根因（两层，都不是「模块不在镜像里」）**：
+  1. `--add-modules` / `--add-exports` / `--add-opens` / `--add-reads` / `--patch-module` / `--enable-native-access` / `--limit-modules` 全是**启动器** `libjli` 的选项，而 `libjli` 做的事只是把它们翻译成 system property 交给 `ModuleBootstrap` 读（JDK 25 源码：`jdk.module.addmods.` 645、`jdk.module.addreads.` 688、`jdk.module.addexports.` 726、`jdk.module.addopens.` 734、`jdk.module.enable.native.access.` 862、`jdk.module.patch.` 635、`jdk.module.limitmods` 669）。我们直接 dlopen `libjvm.so` 调 `JNI_CreateJavaVM`，中间没有这一层，再加上 `-XX:+IgnoreUnrecognizedVMOptions`，这些写法**连报错都不报**就没了——所以「加载器 JVM 参数 16 条」那行日志一直在谎报。
+  2. `jdk.nio.zipfs` 是**平台**模块。Forge 26.4 的模块层用 `Thread.currentThread().getContextClassLoader()` 当父加载器（`Bootstrap.java:112` 取值 → `:121` `defineModulesWithOneLoader(cfg, cl)`；同文件 `:88` 的注释写着「Use Platform so any modules that arn't explicitly asked for can be found/hot loaded」）。桌面主线程的 TCCL 天生是 `AppClassLoader`，父链平台层齐全；我们这条 `SDL_main` 是 `AttachCurrentThread` 出来的原生线程，**TCCL 是空的** → 层的 `jdk.internal.loader.Loader.parent == null` → 只能看 boot 层。
+- **修法**：`module_property_opts()` 自己做 `libjli` 那步翻译（`--flag=值` 与 `--flag 值` 都吃，按通道各自从 `.0` 递增索引），`--module-path` / `--upgrade-module-path` / `--module` 这三条是我们这条启动机器明确不走的路（`-cp` → `URLClassLoader` → 反射 main），遇到只报警 + 原样下发、不假装翻过；再加一步 `⑤.5 TCCL`，在 `main.invoke` 之前把上下文加载器换成我们那个带 107 个 jar 的 `URLClassLoader`，`debug.aurora.tccl=0` 留作对照。
+- **回执**（2027-01-02 真机，`f1-forge/slice9.log` 原样）：
+  ```
+  [aurora-boot] 模块注入：-Djdk.module.addmods.0=jdk.zipfs
+  [aurora-boot] JPMS 普查：boot 层模块 61 个，含 zip 的 [jdk.zipfs] / boot ✗（java.lang.ClassNotFoundException: jdk/nio/zipfs/ZipPath） / platform ✓ / system ✓ / 我们的 ✓
+  [aurora-boot] 堆栈 1/22 java.base/jdk.internal.loader.Loader.loadClass(Loader.java:510)
+  [aurora-boot] 堆栈 6/22 cpw.mods.securejarhandler/cpw.mods.util.ZipUtils.<clinit>(ZipUtils.java:35)
+  ```
+  这三行是判据本身：模块进了 boot 层（61 个，名单里有 `jdk.zipfs`），platform / system / 我们的加载器三种都看得见它，只有那个模块层 `Loader` 看不见——所以缺的是**父链**，不是镜像，也不是注入通道。
+- **TCCL 上真机之后的回执**（`0.7.5.13-modprops`，同一台 25102RKBEC，`f1-forge/tccl1.log`；装机 APK 与本地 md5 逐字节相同，五个 `debug.aurora.*` 先逐个 `getprop` 回读确认全空，所以跑的是出厂档）：
+  ```
+  [aurora-boot] 模块参数改写 2 条：-Djdk.module.enable.native.access.0=ALL-UNNAMED | -Djdk.module.addexports.0=java.base/jdk.internal.misc=ALL-UNNAMED
+  [aurora-boot] 模块注入：-Djdk.module.addmods.0=jdk.zipfs
+  [aurora-boot] TCCL：✓ 空 → 我们的加载器
+  [aurora-boot] 【进程内启动·已排队】已排队：classpath 107 条（缺 0 个库）、游戏参数 22 个、mainClass net.minecraftforge.bootstrap.ForgeBootstrap
+  [03:16:05] [Render thread/INFO] [mojang/Window]: Created window using SDL video driver: android
+  [03:18:16] [Server thread/INFO] [minecraft/MinecraftServer]: System chat: Player joined the game
+  ```
+  判据不是「日志没报错」，是屏幕：主菜单写着 `Forge Beta 68.0.4 (2 mods loaded)` / `Minecraft 26.4.1`，连续两张截图 md5 不同（在出活帧），新建世界 → `Loading terrain…` → 世界真的渲染出来、`Player joined the game`。栈帧里也留下了层名证据：`SECURE-BOOTSTRAP/authlib@13.0.85/...` 和 `net.minecraftforge.bootstrap@2.1.7/…Bootstrap.moduleMain(Bootstrap.java:188)`——那是 Forge 自己的模块层，不是启动器替它模拟的。同一轮 69 发 signal 11 全被目击者记账、`reverting to SIG_DFL` 计数 0，所以这批是可恢复缺页；`Services are unavailable` 是 MinecraftServices 发现那一侧的，属账号/网络，不影响进单人世界。**NeoForge 没在这条链上真机验过**，别读成「Forge 通了所以 NeoForge 也通了」。
 
 ### 其余几条一次性修掉的
 
@@ -141,6 +168,29 @@ MC 26.4 的 Vulkan 后端把 `currentExtent` 与 `currentTransform` 原样拿去
 - **32 位少扫了系统库目录**：armv7 也要带 `/system/lib` 与 `/vendor/lib`，且注释里不许写没核对过的 linker 说法（`31eae9f`）。
 - **盯两秒屏幕就变幻灯片**：`inactivityFpsLimit` 默认 `afk`，见上面那条低负载预设。
 - **安卓线与桌面线在外部服务侧分不开人**：`launcher_user_agent()` 原来固定输出 `AuroraLauncher/CARGO_PKG_VERSION`，四段小版本期间 `CARGO_PKG_VERSION` 停在大版本不动，登记说的是「版本号随发布更新」而实际发不出去，且两条线在 MCIM 镜像看来是同一个客户端。现在取 `build_version()`（CI 注入的 tag 全量版本，本地构建回落），安卓构建在斜杠后追加 `(Android; +安卓仓地址)`——斜杠前的名字仍是 `AuroraLauncher`，镜像按名字放行不受影响。口径已按代码实际写的补登记在 [mcim-rust-api issue #12](https://github.com/mcmod-info-mirror/mcim-rust-api/issues/12)：接镜像的只有 `/modrinth/v2/search`、`/curseforge/v1/mods/search` 与 `POST /translate/curseforge` 三个接口，项目详情、文件列表与 jar 本体都不经镜像。
+
+### 代码体检（Gitee CodeCheck）那 1843 条，按「改了」与「不该改」分开处理
+
+报告入口是安卓仓的 `codecheck/report?branch=main`（服务由华为云提供，2027-01-02 11:12 那次：代码问题数 1843、平均圈复杂度 3.76、重复率 26.2、有效代码行数 32,082；致命 1 / 严重 6 / 一般 504 / 提示 1332）。**参数设置里只有编译工具与 Maven/Gradle 命令，没有任何路径排除或规则集开关**——所以「把第三方目录从统计里剔掉」这个选项在这台服务上不存在，只能逐条判定。
+
+**已经改掉的（都是真缺陷或零风险机械项）**：
+
+- **Python 的 5 处死代码**：`build-mcmod-db.py` 里建了没用的 `lock_write`（顺带去掉了 `__import__("threading")` 这种写法）、`generate-promo-audio.py` 里没人读的 `t`、`generate-promo.py` 里整段算完就丢的 `poster_index` / `cursor` 循环、`cf-proxy.py` 里多余的 `import os` 和那次没人用的 `f.read()`。同一个文件里 `urllib.error.HTTPError` 是靠 `import urllib.request` 的副作用才能访问的，已补显式 `import urllib.error`——这条体检没报，但它本来就是个隐患。
+- **`jre-pack.py` 的「开了不关」**（严重级那条）：`tarfile.open(fileobj=…)` 没进 `with`，中途抛异常就一直占着临时 `BytesIO`；`index_for()` 那处也顺手改成一次读干净。
+- **Java 侧 28 个文件全部补了文件头**（MIT + 与仓库根 `LICENSE` 一致的说法），**67 处公开成员补了 javadoc**，**5 个未使用的 import 删掉**（`Direction` / `Item` / `Dist` 这几颗在三个 `XiaoqiEntity` 变体里都是历史遗留）。128 处「缺 javadoc」里有 55 处是 `@Override`——给重写方法写一句「重写了父类方法」纯属噪声，这批按约定不改。
+- **模组日志里的中文换成了英文**（10 处 `LOGGER.*`），日志是给人贴到 issue 里的，跨语言环境不该依赖终端编码。
+- **分发页内联脚本 634 处双引号转单引号、51 处单行 `if` 补花括号**，`<b>` → `<strong>` 共 68 处并同步改了 5 条 CSS 选择器（`.steps b` / `.note b` / `.viz .idle b` / `.drop b` / `.hint b`），`region-gate/src/index.js` 补版权头 + 21 处引号。**改完是在本机起了 HTTP 服务、用真浏览器逐条比对 computed style 验的**：`.steps strong` 改前后都是 `rgb(255,255,255) / 14.5px / 700`，`.drop strong` 仍是 `rgb(95,232,255) / 12.5px`，`#mini-player .mp-prog i` 一个字节没动，时钟在走、`获取歌单` 的 toast 照样弹出「先粘贴分享链接或口令文本」——中文字符串没被引号转换切坏。
+- **一处 Rust 侧的重复属性**：`launch.rs:3484` 连着写了两个 `#[test]`（`duplicate_macro_attributes` 警告），删掉一个——用例数因此从 283 变成 282。另一处是 `android_boot.rs` 的 JPMS 普查里那个只在安卓 target 才报的未使用 `JObject` import（函数签名用的是全限定名），也删了；改完三个闸门重跑：桌面 `277 passed / 0 failed / 5 ignored`，`aarch64-linux-android` 与 `armv7-linux-androideabi` 的 `cargo check --lib` 都 0 退出，剩下的 3 条 `never_used` 警告是桌面侧既有的，与这轮无关。
+
+**明确不改的，逐条给理由**：
+
+- **`src-tauri/gen/android/**/org/libsdl/app/*.java`（约 923 条，含唯一的 1 条致命和 2 条严重）**：那是 libsdl.org 的原样上游源码，改一处就再也 diff 不动、升版时冲突全落在我们身上；而 CodeCheck 没有排除目录这个开关。所以这三条按「上游原样保留」记，不偷偷改，也不假装修过。
+- **`var` → `let/const`（237 条）、函数表达式 → 箭头函数（83 条）**：这两页要在各种安卓 WebView 里打开，写 ES5 是有意的兼容下限；而且没有 AST 工具（这台机上 `npm` 取不到包）时用正则做作用域改写，风险直接落在一个正在用的下载页上。
+- **`print` → `logging`（41 条）、`sys.exit`（脚本里的退出码）**：这些是一次性 CLI 工具，输出就是给人看的，日志框架反而是负担。
+- **`return null`（60 条）与宽 `catch (Exception)`（54 条）**：改成 `Optional` 会动到模组的公开签名；模组侧的宽 catch 是刻意的——伙伴掉线不该把游戏带崩。
+- **Python 的 15 条超长行**：绝大多数是 `export-wiki.py` 模板里压成一行的 CSS，为凑列宽把它们拆开只会让那段样式更难读。
+
+`参数设置` 弹窗里能勾的只有 Java 编译工具、Python 开关和 HTML 开关——关掉 HTML 开关能让这 965 条消失，但那是把体检关掉，不是把代码改好，所以没动。
 
 ## 踩到了什么坑
 
@@ -168,6 +218,9 @@ MC 26.4 的 Vulkan 后端把 `currentExtent` 与 `currentTransform` 原样拿去
 - **三条状态通道少一条都是静默失败**（事件队列 / `SDL_GetKeyboardState` / `SDL_SetModState`），见上面那张表。
 - **判「有没有开界面」别问 MC**，问 SDL 的窗口位；而这台设备上真正变化的是 **relative mode（bit 16）**，`SDL_GetWindowMouseGrab`（bit 8）一直是 0。第一版只看后者，所以自动换档整个不生效。
 - **F3 调试屏不算「开界面」**——它不放开鼠标抓取，这是核对过的行为，不是漏判。
+- **`--add-exports` 这类模块参数在进程内 JVM 上不会报错，只会不生效**：它们是 `libjli` 的选项，本质只是写 system property（`jdk.module.addexports.N=…`），而 `-XX:+IgnoreUnrecognizedVMOptions` 把我们递不过去的东西全吞了。所以「日志里打印了 16 条参数」不等于「JVM 收到了 16 条」——判据只能是 `-Xlog:module` 那种侧信道（在这条链上也不通，见上面可观测性那组）或者自己翻成属性再打回执。
+- **原生线程 attach 出来的 TCCL 是空的**，而 JDK 里「TCCL 为空」与「TCCL 就是 bootstrap」在模块层的父链上会走向同一个结果：看不见平台模块。桌面永远不会踩，因为主线程天然有 `AppClassLoader`；`SDL_main` 会。
+- **`Class.forName` 用的是调用方的加载器，不是你的加载器**：securejarhandler 静态块里那句 `Class.forName("jdk.nio.zipfs.ZipPath")` 抛 CNFE 时栈顶是 `jdk.internal.loader.Loader.loadClass`，而同轮普查里 `我们的 ✓`——同一个 JVM、同一个类，看得见看不见的差别只在**谁去取**。所以可见性必须按加载器逐个量，量一次不算数。
 
 **构建与发布**
 
@@ -238,8 +291,8 @@ cd src-tauri\gen\android
 - **安卓启动链**（桌面端不存在对应物）：
   | 文件 | 行数 | 自研点 |
   | --- | --- | --- |
-  | `src-tauri/src/android_runtime.rs` | 1,477 | 设备能力探针（SELinux / W^X / ABI / API level / dlopen 真实行为）、JRE 组件包下载与校验、dlopen 预检的不动点迭代 |
-  | `src-tauri/src/android_boot.rs` | 2,033 | `dlopen libjvm.so` + `JNI_CreateJavaVM`（含 `sys_props` 全量下发、LWJGL 属性层、Vulkan 垫片的装载与回退、内置 `launchMechanism=FORK`、低负载 `options.txt` 预设、JIT 档位） |
+  | `src-tauri/src/android_runtime.rs` | 1,547 | 设备能力探针（SELinux / W^X / ABI / API level / dlopen 真实行为）、JRE 组件包下载与校验、dlopen 预检的不动点迭代、把 `--add-modules` 那类通道写成 `ModuleBootstrap` 真正读的 `-Djdk.module.*` 属性 |
+  | `src-tauri/src/android_boot.rs` | 2,304 | `dlopen libjvm.so` + `JNI_CreateJavaVM`（含 `sys_props` 全量下发、LWJGL 属性层、Vulkan 垫片的装载与回退、内置 `launchMechanism=FORK`、低负载 `options.txt` 预设、JIT 档位、**加载器模块参数 → system property 的翻译器**、`main` 之前挂 TCCL、③.5 JPMS 普查与逐帧栈打印） |
   | `src-tauri/src/android_crash_witness.rs` | 1,302 | 原生侧崩溃目击者：寄存器读取按架构分（aarch64 `mcontext_t` vs armv7 `sigcontext`），把崩溃点还原成「哪颗 `.so` + 文件偏移」并原样串接上一个 handler，另含 `aurora-sigwatch` 处置看守线程 |
   | `src-tauri/src/handoff.rs` | 786 | `.mrpack` 导出、`content://` 转发、`ACTION_VIEW` 交接给外部运行层 |
   | `src-tauri/src/android_renderer.rs` | 726 | 六个渲染档位的数据表与回退顺序（Mesa Zink / Turnip / llvmpipe / ANGLE / GL4ES） |
@@ -247,7 +300,7 @@ cd src-tauri\gen\android
   | `src-tauri/src/android_sdl.rs` | 158 | `SDL_main` 的落点，游戏 boot 跑在 SDL 的 SDLThread 上 |
   | `SdlMinecraftActivity.kt` | 197 | 只填 SDL 的四个钩子（库顺序、入口函数名、Surface 由父类建、方向钉死）+ 16 个 JNI 声明与注入层挂载 |
 - **加载器安装跑在进程内 JVM 里**：`loaders.rs` 的 `install_with_inproc_java`——把 Forge / NeoForge 安装器的 processor 主类加载进已经起来的 JVM、逐步骤反射调用，跑完按 profile `outputs` 声明的 sha1 校验产物，全程不 exec Java。上游没有可抄的等价物：官方安装器要外部 `java -jar`，安卓那几家（FCL / Zalith / Amethyst）走的是内嵌外部运行层，本仓库既不搬它们的代码也不内嵌它们的产物（界线见[来源与许可](#来源与许可)）。配套的 **③.5 JPMS 普查** 与 **异常栈逐帧另起行打印** 也是为这一步现写的（在 `android_boot.rs`）。
-- **前端与后端**：`src-tauri/src/` 30 个文件 / **41,070 行**，桌面 `cargo test` 全绿才出包（275 passed / 5 ignored，其中包含安卓线的映射与启动链测试）。界面是 React 19 自写，无 UI 框架。
+- **前端与后端**：`src-tauri/src/` 30 个文件 / **41,413 行**，桌面 `cargo test` 全绿才出包（282 passed / 5 ignored，其中包含安卓线的映射与启动链测试）。界面是 React 19 自写，无 UI 框架。
 - **构建脚本**：`scripts/` 下的原生层打包与运行层索引脚本（`lwjgl-core-pack.sh` / `libffi-pack.sh` / `vma-pack.sh` / `flite-stub-pack.sh` / `vk-surface-pack.sh` / `android-natives-pack.sh` / `jre-pack.py`），每颗产出后自带符号与依赖自检。
 - **文档**：`docs/wiki/` 101 篇实现文档，其中安卓那条链单独一页（见[文档与 Wiki](#文档与-wiki)）。
 
@@ -267,10 +320,10 @@ cd src-tauri\gen\android
 - 横屏是「钉死」而不是「跟随」：手机倒过来拿时画面不会跟过去——这与 swapchain 真的能重建之前能做到的上限一致。
 - Vulkan Surface 垫片里除了 transform 那部分之外还有 extent 重写，**已经用一轮三档 A/B 钉死必需的是哪一半**：同一个包（对照包 `111676b2…1fb4`，`.text` 与导出符号与出厂那份逐字节相同）用设备属性 `debug.aurora.vksurf` 现场切 `off` / `xform` / `full`。`off` 一个字段都不动 → 画面整层转 90° 再压扁，游戏层带着 `toDisplayTransform={ scale x=2.1733 y=0.4601 }`；`xform` 只钉 transform → 主菜单正了且这一行不再出现；`full` 再加 extent 交换 → 与 `xform` 首帧 RGB 均值差 0.1 以内。所以**必需的是 transform 那半，extent 交换不必要**，出厂默认就是 `MODE_XFORM`。没算干净的两笔也写在主文档里：`geom()` 的 grep 窗口太窄没截到 `geomBufferSize`，`vkCreateSwapchainKHR` 仍然没包。
 - **26.3 及以前那一代进不去，缺的是两样不是一样**：那版 JSON 用 `org.lwjgl:lwjgl-glfw`，Java 侧一定要 dlopen 到一颗 bionic 的 `libglfw.so`（本仓库至今没有——全树 `libglfw*` 实测零命中；MC 1.19.2 的字节码引用了 48 个 `glfw*` 入口点，LWJGL 3.3.1 的 `GLFW` 类还要一次性填 37 个函数指针字段），而它建上下文要的是**桌面 GL** 入口点——这颗 GPU 在 EGL 上请求桌面 GL 3.3 core 直接回 `EGL_BAD_ATTRIBUTE`，只有 glvnd+Mesa（zink / turnip / llvmpipe）或 gl4es 这类翻译层顶得住，ANGLE 与系统 GLES 都不行。卡的**不是** Java：索引里 `21.0.13.1` 双 ABI 早就在，`installed_java_home` 按 `major >= required` 挑最小那份。现在启动链会先探再报：探到 glfw 就下发 `org.lwjgl.glfw.libname`（值是真正 dlopen 成功那一个，不是候选表里第一个），缺哪样就把「查过哪几个位置 / 这一档只发 GLES」原样写进拒绝理由，不再让游戏抛一份看不懂的 `UnsatisfiedLinkError`。
-- **加载器实例（Fabric / Forge / NeoForge / OptiFine）在安卓上各差不同的东西，别混着说**。这轮补的是共同的那一块：`AndroidPlan.jvm_args` 把版本 JSON `arguments.jvm` 折成进程内 JVM 的 `JavaVMOption`（`-cp` 换成 `URLClassLoader` + `-Djava.class.path`——`fabric-loader-0.20.1.jar` 的 `Knot.class` 常量池里确实读这个属性；`-Xmx`/`-Xms` 挡掉不让版本 JSON 抬高堆上限；`-p`/`--add-opens` 这类带值旗标折成 `=` 一条；值里带空格的 `-DFabricMcEmu= net.minecraft...` 整串留着）。按实测：**Fabric 是唯一现在就有版本可装的**——`meta.fabricmc.net` 对 26.4.1 回 200，loader 0.20.1 stable，7 个纯 Java 库 0 个 natives，3 条 JVM 参数无 JPMS，而 `install_fabric_profile` 本来就不需要 Java；**Forge / NeoForge 那两道已经过了第一道**：安装器不再需要 exec Java——processor 直接跑在进程内 JVM 里，26.4.1 / 68.0.4 的产物 sha1 与宿主逐字节相同（`f665d229…`，见[修复了哪些问题](#修复了哪些问题)），版本清单和 `launch_version_id` 都写进去了，启动计划那行也真的换成 `net.minecraftforge.bootstrap.ForgeBootstrap`。**卡住的是第二道，在 JPMS 不在安装器**：securejarhandler 的 `UnionFileSystem` 静态块 `Class.forName("jdk.nio.zipfs.ZipPath")` 抛 CNFE，所以 Forge 实例今天的诚实话是**装得上、起不来、屏幕上没有画面**。另：本机那两份 Forge / NeoForge JSON 是 1.16.5 / 1.20.1，属 GLFW 那一代，卡的是原生层不是安装器；**OptiFine 最新只到 26.3**（BMCLAPI `optifine/versionList` 511 条实测），同样卡在 glfw 闸门。`-javaagent` 在 `JNI_CreateJavaVM` 下挂不挂得上还没验过，遇到就在计划里明说。
+- **加载器实例（Fabric / Forge / NeoForge / OptiFine）在安卓上各差不同的东西，别混着说**。这轮补的是共同的那一块：`AndroidPlan.jvm_args` 把版本 JSON `arguments.jvm` 折成进程内 JVM 的 `JavaVMOption`（`-cp` 换成 `URLClassLoader` + `-Djava.class.path`——`fabric-loader-0.20.1.jar` 的 `Knot.class` 常量池里确实读这个属性；`-Xmx`/`-Xms` 挡掉不让版本 JSON 抬高堆上限；`-p`/`--add-opens` 这类带值旗标折成 `=` 一条；值里带空格的 `-DFabricMcEmu= net.minecraft...` 整串留着）。按实测：**Fabric 是唯一现在就有版本可装的**——`meta.fabricmc.net` 对 26.4.1 回 200，loader 0.20.1 stable，7 个纯 Java 库 0 个 natives，3 条 JVM 参数无 JPMS，而 `install_fabric_profile` 本来就不需要 Java；**Forge / NeoForge 那两道已经过了第一道**：安装器不再需要 exec Java——processor 直接跑在进程内 JVM 里，26.4.1 / 68.0.4 的产物 sha1 与宿主逐字节相同（`f665d229…`，见[修复了哪些问题](#修复了哪些问题)），版本清单和 `launch_version_id` 都写进去了，启动计划那行也真的换成 `net.minecraftforge.bootstrap.ForgeBootstrap`。**第二道也过了，在 JPMS 不在安装器**：securejarhandler 的 `UnionFileSystem` 静态块那句 `Class.forName("jdk.nio.zipfs.ZipPath")` 之前抛 CNFE，原因是 Forge 的模块层拿 TCCL 当父加载器而我们那条原生线程的 TCCL 是空的；`module_property_opts()` + `⑤.5 TCCL` 之后，26.4.1 / 68.0.4 在真机从主菜单一路进到世界里（见上面那节回执与[安卓适配](#安卓适配)口径），所以 Forge 今天的诚实话是**装得上、起得来、屏幕上有画面、进过世界**。**NeoForge 仍按未验记**——同一条通道，没在真机上跑过它的安装器和启动。另：本机那两份 Forge / NeoForge JSON 是 1.16.5 / 1.20.1，属 GLFW 那一代，卡的是原生层不是安装器；**OptiFine 最新只到 26.3**（BMCLAPI `optifine/versionList` 511 条实测），同样卡在 glfw 闸门。`-javaagent` 在 `JNI_CreateJavaVM` 下挂不挂得上还没验过，遇到就在计划里明说。
 - **test23 真机回执：Fabric 0.20.1 在这台手机上装成了、加载器的 16 条 JVM 参数也确实进了进程内 JVM，但没有画面**。装是走真 UI 装上的（`已安装 fabric 0.20.1，版本 fabric-loader-0.20.1-26.4.1`，全程不 exec Java）；起则在十库预检就判死——`包不完整：缺 libjnidispatch.so`，往回倒有两根因都在启动器这边：① 进程内启动整条链绕开了 `launch::prepare()`，而安卓装加载器只落清单 + profile 自己的 7 个库，原版的 67 个库（gson / oshi / azure-json…）一个都没下，真机回执是 `jar 8 条（缺 67）`；② 组件包那颗 4.5 MB 的 zip 只有一个活源，却被共用的 45 s 整体超时掐断（同一台手机 `curl` 拉它用 120 s / 37,951 B/s），而 `fetch_first` 只报最后一条错，真机看到的是拆仓后早已 404 的 Gitee 仓库副本。t24 补的就是这两条（`prefetch_missing_libraries` + 慢源专用 600 s 客户端 + 每个候选都报 + 只留活源）。顺带一条被真机否掉的注释：原版 26.4.1 自己就带 12 条 `arguments.jvm`，「原版实例是空的」不成立。另：同实例 5404 个资源对象共 485 MB 用 6 分 28 秒下完——慢的只有我们自己那台分发站，实例目录隔离导致每个实例重来一遍才是更大的那笔。
 - **t24 真机回执：Fabric 26.4.1 的主菜单第一次上屏，进世界仍未验**。同一台机、同一个实例，test23 那两根因补完之后：`Created window using SDL video driver: android`、`Using graphics backend Vulkan, using drivers: 1.4.295 Qualcomm Technologies Inc. Adreno …`、`运行时回执：java.vm.info=mixed mode`（JIT 是开着的），一轮里 20 发 signal 11 全被崩溃目击者记了账而游戏活着，最后那次退出是脚本 `force-stop`、不是崩。补库那两条回执原样：`补库：需要检查/下载 1 个文件` → `补库：补齐 1 个文件（下载源 official）`——67 颗是在「安装触发的系统自动重启那一遍」里下掉的（那一遍从 50/67 被打断），脚本重启的那一遍只补了剩下 1 颗；这恰好证明 prefetch 对半截状态是幂等自愈的。
-- **1.7.10 / 1.12.2 / 1.16.5 这些低版本还差运行层，不是差启动器**：Minecraft 1.17–1.20.4 要 Java 17、1.12.2 及更早要 Java 8，而安卓运行层索引 `aurora-android-jre-index.json` 里现在只有 **21 与 25**（`installed_java_home` 按 `major >= required` 挑最小那份，所以「只要索引里有 21」并不等于老版本能跑——1.7.10 在 Java 9+ 上会被 LaunchWrapper / `sun.misc` 反射那一套直接打断）。重打包脚本本身是按版本参数化的（`AURORA_JDK=openjdk-17`），Java 17 这一档只是把 Termux 的 deb 走一遍既有流程；**Java 8 的 bionic 构建得先找到能合法再分发的来源**，这一档目前既不在索引里也没有确认过的上游产物，所以低版本这条线要说成「未开始」，不能说成「差一点」。
+- **1.12.2 及更早缺的那道门挪了位置：运行层已经补上，卡点改到 LWJGL 2 自带的原生层**。安卓运行层索引 `aurora-android-jre-index.json` 现在是 **8 / 17 / 21 / 25 四档双 ABI**（Java 17 一条 2027-01-02 才补上：`17/aarch64` 53,469,265 B、`17/arm` 50,927,371 B，各 140 个文件，Termux openjdk `17.0.21.1` 走既有 `AURORA_JDK=openjdk-17` 重打包流程）。**Java 8 这一档不是同一条来源**：Termux 仓库里根本没有 `openjdk-8`，早先按 Pojav 那个`jre8-arm64-20220811-release.tar.xz` 下载拆开核过，`lib/` 里全是 `libnet.dylib` / `libnio.dylib` 这种 Mach-O、一颗 `.so` 都没有（同名包的另一批产物），所以当时写成「没有可靠来源」。现在吃的是 Amethyst 那条线（`AngelAuraMC/angelauramc-openjdk-build` 的 `download_jre8` 资产），`JAVA_VERSION=1.8.0_482`、双 ABI 各 34 颗 `.so`，用 `scripts/jre8-pack.py` 打成 `8/aarch64` 40,130,248 B（sha256 `4729c06d…f011c92`）与 `8/arm` 38,760,336 B（sha256 `75ffccbc…41807c5`），各 124 个文件、已经挂在分发站并支持 Range。打包闸门是纯字节的三道：ELF 类与 `e_machine`、**从 PT_DYNAMIC 真解析出来的 DT_NEEDED 名单**（不是全文扫串——第一版按子串扫，被 `libjvm.so` 里那句条件 `dlopen` 的 `librt.so.1` 误判成 glibc 版）、`bin/java` 的 PT_INTERP 必须是 `/system/bin/linker[64]`；实测两档的依赖并集只有 13 个裸 soname（`libc.so libdl.so libm.so libjvm.so libjava.so libjli.so libverify.so libnet.so libnio.so libawt.so libawt_headless.so libfreetype.so libtinyiconv.so`），一个 `GLIBC_*` 符号版本节点都没有。JDK 8 的布局也**没有拍平**成 Termux 那种 `java/lib/server/libjvm.so`：HotSpot 8 用 `os::get_library_location()` 从 libjvm.so 自己的路径反推 `java.home`，再按 `<java.home>/lib/<OS_ARCH>/` 找 `libjava.so`、`libverify.so`，所以包保持 `java/lib/aarch64/{server,client}/libjvm.so` 原样，改由启动器去找（`JVM_LIB_CANDIDATES` + `NATIVE_DIRS/NATIVE_SUBDIRS`，两代布局共用一条 dlopen 路径；32 位那档 JDK 写的是 `OS_ARCH=aarch32`，架构核对里它和我们的 `arm` 是同一档）。**但这不等于 1.12.2 能玩了**：那一代的窗口与输入层是 LWJGL 2 自带的，而它们是 glibc 编的——把 MC 自己的版本 JSON 里那些 `natives-linux` 拉下来真解析了一遍（`libraries.minecraft.net`，578,680 / 10,362 / 7,833 B 三个 jar）：`liblwjgl64.so` 的 DT_NEEDED 是 `libc.so.6 libm.so.6 libpthread.so.0 libX11.so.6 libXext.so.6 libXcursor.so.1 libXrandr.so.2 libXxf86vm.so.1 libjawt.so`，`libopenal64.so` 再加 `librt.so.1 libdl.so.2`，`libjinput-linux64.so` 要 `libc.so.6`。这套名字在 bionic 上一颗都没有，更别提它还要连 X11（`libfliteWrapper.so` 那边连的是 `libasound.so.2`）；而且这几颗的 ELF 头实测 `e_machine=62/3`，**只有 x86 与 x86_64**，arm64 上连架构都对不上。它们也不读 GLFW，所以走不到我们那套 LWJGL 3 的渲染档位表上。所以 1.7.10–1.12.2 今天仍按**未支持**记，真机也一次都没跑过——补上 Java 8 只是把「JVM 都起不来」这一层拆掉，原生层那一层还在。
 - 键帽右上角那颗角标的**显示效果**在真机游戏里还没单独复核过（自动切指针那条已经复核，见上面）——按本仓库的口径，没上屏验证过的东西一律写成「已实现」，不写成「已可用」。
 - 要真玩整合包，当前推荐路线仍是「`.mrpack` → 手机上的 FCL / Zalith / Amethyst」，启动器负责导出与交接。
 

@@ -12,10 +12,11 @@
 3. [核心组件](#核心组件)
 4. [架构总览](#架构总览)
 5. [详细组件分析](#详细组件分析)
-6. [依赖关系分析](#依赖关系分析)
-7. [性能考量](#性能考量)
-8. [故障排查指南](#故障排查指南)
-9. [结论](#结论)
+6. [安卓线：安装器跑在进程内 JVM 里](#安卓线安装器跑在进程内-jvm-里)
+7. [依赖关系分析](#依赖关系分析)
+8. [性能考量](#性能考量)
+9. [故障排查指南](#故障排查指南)
+10. [结论](#结论)
 
 ## 简介
 
@@ -381,6 +382,105 @@ flowchart TD
 **小节来源**
 - [loaders.rs:700-780](file://src-tauri/src/loaders.rs#L700-L780)
 - [loaders.rs:1270-1307](file://src-tauri/src/loaders.rs#L1270-L1307)
+
+## 安卓线：安装器跑在进程内 JVM 里
+
+桌面这一侧是 `find_java(..., 8)` 起一个外部 `java -jar` 跑官方安装器。APK 里这条走不通：机器上没有可 exec 的系统 Java，而 `posix_spawn` 那一步（bionic 是 vfork 语义，父子共用同一张信号表）会把**父进程**的 `SIGSEGV` 处置打回 `SIG_DFL`——这笔账记在安卓仓 README 的「一开 JIT 就段错误」里。所以安卓线换成：**把安装器的 processor 主类加载进已经跑起来的进程内 JVM，逐步骤反射调用**，跑完按 profile 的 `outputs` 声明校验产物。
+
+| 事项 | 桌面 | 安卓 |
+| --- | --- | --- |
+| 谁跑安装器 | 外部 `java -jar`（见上文 `find_java(..., 8)`） | 进程内 JVM 反射调用 processor（[loaders.rs:833](file://src-tauri/src/loaders.rs#L833)） |
+| 「装完了」的判据 | 安装器退出码 + 版本 JSON 在不在 | 逐条 `outputs` 的 sha1 比对（[loaders.rs:989](file://src-tauri/src/loaders.rs#L989)），过了才写 `launch_version_id`（[loaders.rs:1620](file://src-tauri/src/loaders.rs#L1620)） |
+| 版本清单缺的库 | 安装器自己下 | `prefetch_missing_libraries`（[launch.rs:1481](file://src-tauri/src/launch.rs#L1481)）先补齐再启动 |
+
+```mermaid
+sequenceDiagram
+    participant UI as 界面（安装包 → Forge）
+    participant L as loaders::install
+    participant P as 进程内 JVM
+    participant FS as 实例目录
+    UI->>L: 安装到实例（版本 26.4.1 / 68.0.4）
+    L->>FS: 落安装器 jar + libraries（缺库先 prefetch）
+    L->>P: 反射调 processor 主类，逐步骤替换 token
+    P-->>L: 步骤返回 + 耗时（耗时只当参考）
+    L->>FS: 读产物算 sha1（file_sha1 流式）
+    alt sha1 == profile.outputs 期望值
+        L->>FS: 写入 versions/<id>-forge-<x>.json
+        L->>L: 写 launch_version_id → 启动计划切到 ForgeBootstrap
+    else 不等 / 读不出来
+        L-->>UI: 产物校验 ✗（logcat + 安装日志都留一行）
+        Note over L: 不写 launch_version_id —— 这条静默回落原版的路还没修
+    end
+```
+
+### 2027-01-02 修掉的一笔：期望哈希带上了 JSON 引号
+
+**症状**——真机上 Forge 68.0.4 给 26.4.1 打补丁那一步跑完了（1351 条补丁、产物 85,473,380 B），界面却只留一句 `产物校验 ✗`；再点进程内启动，起的还是原版。**根因**两笔：
+
+1. 期望哈希取的是 `sha_token.to_string()`，serde_json 的 `Value::to_string()` 输出**序列化结果**，`"{PATCHED_SHA}"` 于是带着首尾那对字面 `"` 进替换，比对的是 `"f665d229…"` 与 `f665d229…`——永远不等。修法：取字符串值本身（`as_str`），首尾单/双引号一起裁。
+2. 校验失败后 `launch_version_id` 不写，启动链**静默回落原版**，没有任何一处说「这次起的是原版不是 Forge」。这一条仍待补一句明确拒绝。
+
+顺带删掉一条被真机否掉的推断：原先写「耗时个位数秒说明工具没走完写盘」，而真机 4.4 s 就跑完了这 1351 条补丁、产物逐字节正确——耗时只当参考，判据只有哈希。
+
+**回执**（真机 logcat 原文，2027-01-02）：
+
+```
+产物校验 ✓ forge-26.4.1-68.0.4-client.jar sha1 f665d229b83c07c8dea0ea784d7de6c609c7ce2d
+写入版本清单：/data/user/0/com.aurora.launcher/instances/-----7876-1798820864/game/versions/26.4.1-forge-68.0.4/26.4.1-forge-68.0.4.json
+计划：mainClass net.minecraftforge.bootstrap.ForgeBootstrap · 要求 Java 25 · jar 107 条（缺 0）· natives 可解压 0 个（缺原生包 0）· 游戏参数 22 个 · 资源 已就绪 · natives 目录 /data/user/0/com.aurora.launcher/instances/-----7876-1798820864/game/natives/26.4.1-forge-68.0.4
+```
+
+### 这道门当时还没过去（下面按当时的现场记，别和「安装器跑通了」混着说）
+
+装完之后**屏幕上没有画面**。⑥调用抛的是：
+
+```
+【Java 链】… → ③类加载器 ✓ 107 个 jar → ④主类 另有其人 ✓（我们的加载器：false） → ⑤main 方法 ✓ → ⑥调用 ✗
+java.lang.reflect.InvocationTargetException ← java.lang.reflect.InvocationTargetException
+  ← java.lang.ExceptionInInitializerError ← java.lang.RuntimeException:
+  java.lang.ClassNotFoundException: jdk.nio.zipfs.ZipPath
+```
+
+即 securejarhandler 的 `UnionFileSystem` 静态块要 JDK 的 zipfs 类。三种解释已经做过实验排掉：模块不在镜像里（`--add-modules=<不存在>` 是启动期 fatal 的，注入 `--add-modules=jdk.zipfs` 没 fatal）、注入通道没生效（同轮 `JVM 档位：[-Xlog:module=info] 来源=属性` 与 `java.vm.info` 都跟着变）、`-D` 属性没下发。剩下来第四种假设是：`--add-modules` 这类写法归启动器 `libjli` 解析，而 `JNI_CreateJavaVM` 只吃 JVM 级选项，这里又开着 `ignore_unrecognized = 1`，所以注入会被静默丢掉。
+
+**这第四种已经证实，而且它只是上半身**（2027-01-02 真机普查回执）：
+
+```
+[aurora-boot] 模块注入：-Djdk.module.addmods.0=jdk.zipfs
+[aurora-boot] JPMS 普查：boot 层模块 61 个，含 zip 的 [jdk.zipfs] / boot ✗（java.lang.ClassNotFoundException: jdk/nio/zipfs/ZipPath） / platform ✓ / system ✓ / 我们的 ✓
+[aurora-boot] 堆栈 1/22 java.base/jdk.internal.loader.Loader.loadClass(Loader.java:510)
+[aurora-boot] 堆栈 6/22 cpw.mods.securejarhandler/cpw.mods.util.ZipUtils.<clinit>(ZipUtils.java:35)
+[aurora-boot] 堆栈 13/22 net.minecraftforge.bootstrap@2.1.7/net.minecraftforge.bootstrap.Bootstrap.secureJar(Bootstrap.java:242)
+```
+
+- **`--add-modules` 一类的模块参数在我们这条链上从来就是空转的**：它们是启动器 `libjli` 的选项，而 `libjli` 的全部工作就是把它们记成 system property 交给 `ModuleBootstrap` 读（JDK 25：`jdk.module.addmods.` 645、`jdk.module.addreads.` 688、`jdk.module.addexports.` 726、`jdk.module.addopens.` 734、`jdk.module.enable.native.access.` 862、`jdk.module.patch.` 635、`jdk.module.limitmods` 669；索引从 `.0` 起，右值按逗号分）。我们 dlopen `libjvm.so` 直接调 `JNI_CreateJavaVM`，中间没有 `libjli`，`-XX:+IgnoreUnrecognizedVMOptions` 又把这些写法静默吞掉——所以计划里那 16 条参数中的 `--enable-native-access=ALL-UNNAMED` 与 `--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED` 一条都没进过 VM。现在由 `module_property_opts()`（[android_boot.rs:1183](file://src-tauri/src/android_boot.rs#L1183)）自己翻译，回执 `[aurora-boot] 模块参数改写 N 条：…`；`--module-path` / `--upgrade-module-path` / `--module` 这条启动机器不走（走 `-cp` → `URLClassLoader` → 反射 main），遇到只报警 + 原样下发，不假装翻过。属性版注入见 `addmods_opts()`（[android_runtime.rs:863](file://src-tauri/src/android_runtime.rs#L863)），`debug.aurora.addmods=none` 是对照。
+- **普查把「模块不在」与「看不见」分开了**：`jdk.zipfs` 进了 boot 层（61 个模块，名单里有它），platform / system / 我们的 `URLClassLoader` 三种加载器都 `Class.forName` 得到它，唯独 Forge 那个模块层的 `jdk.internal.loader.Loader` 拿不到——所以缺的是**父链**，不是镜像、也不是注入通道。
+- **父链为什么断**：Forge 26.4 用 TCCL 当模块层的父加载器（`Bootstrap.java:112` 取 `Thread.currentThread().getContextClassLoader()` → `:121` `ModuleLayer.boot().defineModulesWithOneLoader(cfg, cl)`；同文件 `:88` 注释「Use Platform so any modules that arn't explicitly asked for can be found/hot loaded」、`:163` 注释「Use the current classloader as the parent, if set, so that we don't get things from the bootstrap loader」）。桌面主线程的 TCCL 天生是 `AppClassLoader`（父链平台层齐全）；我们这条 `SDL_main` 是 `AttachCurrentThread` 出来的原生线程，TCCL 为空 → 层的 `Loader.parent == null` → 只看得到 boot 层，而 `jdk.zipfs` 恰好是**平台**模块。修法是 `main.invoke` 之前挂上我们自己的加载器（[android_boot.rs:1099](file://src-tauri/src/android_boot.rs#L1099)，调用点 [android_boot.rs:818](file://src-tauri/src/android_boot.rs#L818)，回执 `⑤.5 TCCL ✓ 空 → 我们的加载器`，`debug.aurora.tccl=0` 留对照）。
+
+**这一条已经在真机过了，Forge 26.4.1 第一次有画面并进了世界**（`0.7.5.13-modprops` / 25102RKBEC，`f1-forge/tccl1.log`；装机 APK 与本地逐字节 md5 相同，`debug.aurora.*` 先逐个 `getprop` 回读确认全空，跑的是出厂档）：
+
+```
+[aurora-boot] 模块参数改写 2 条：-Djdk.module.enable.native.access.0=ALL-UNNAMED | -Djdk.module.addexports.0=java.base/jdk.internal.misc=ALL-UNNAMED
+[aurora-boot] 模块注入：-Djdk.module.addmods.0=jdk.zipfs
+[aurora-boot] TCCL：✓ 空 → 我们的加载器
+[aurora-boot] 【进程内启动·已排队】已排队：classpath 107 条（缺 0 个库）、游戏参数 22 个、mainClass net.minecraftforge.bootstrap.ForgeBootstrap
+[03:16:01] [Thread-0/INFO] [cp.mo.mo.Launcher/MODLAUNCHER]: ModLauncher 10.2.6 starting: java version 25.0.5.1 by Termux; OS Linux arch aarch64
+[03:16:05] [Render thread/INFO] [mojang/Window]: Created window using SDL video driver: android
+[03:16:06] [Render thread/INFO] [minecraft/ReloadableResourceManager]: Reloading ResourceManager: vanilla, vanilla, mod:forge
+[03:18:16] [Server thread/INFO] [minecraft/MinecraftServer]: System chat: Player joined the game
+```
+
+- **判据是屏幕不是日志**：四张截图分别是主菜单「Forge Beta 68.0.4 (2 mods loaded) / Minecraft 26.4.1」、连续两张 md5 不同（在出活帧）、新建世界界面、`Loading terrain…` 之后世界真的渲染出来。
+- **父链真的建起来了**：栈帧里带层名 `SECURE-BOOTSTRAP/authlib@13.0.85/…` 与 `net.minecraftforge.bootstrap@2.1.7/net.minecraftforge.bootstrap.Bootstrap.moduleMain(Bootstrap.java:188)`，那是 Forge 自己的模块层；同一轮 `ExceptionInInitializerError` 不再出现。
+- **两笔残留说清楚**：69 发 signal 11 全被目击者记账且 `reverting to SIG_DFL` 计数 0（可恢复缺页，不是崩）；`Services are unavailable` 来自 MinecraftServices 发现，属账号/网络侧，不影响进单人世界。
+- **NeoForge 没验**：走的是同一条 `module_property_opts` + TCCL 通道，但它的安装器与启动都没在这台机上跑过，按未验记，不从 Forge 推。
+
+取证工具本身也是这一轮加的，两件都只印证据：
+
+- **③.5 JPMS 普查**（[android_boot.rs:964](file://src-tauri/src/android_boot.rs#L964)）：boot 层模块总数 + 名字含 `zip` 的模块 + `jdk.nio.zipfs.ZipPath` 在 boot / platform / system / 我们的 `URLClassLoader` 四种加载器下的可见性。「模块在不在」和「这个加载器看不看得见」是两件事，必须分开量。
+- **栈帧逐帧另起行**（[android_boot.rs:1340](file://src-tauri/src/android_boot.rs#L1340)）：原来只取前 5 帧又塞在同一行里，logcat 单行约 4 KB 截断，正好把 `Caused by` 之后第 2～6 帧——也就是该改代码的那几帧——吃掉。取因果链的循环也从 4 提到 8，因为 Forge 那串恰好是 5 层，卡在根因前一格。
+
+另有一笔独立的操作提示：一个进程只能有一个 JVM，**装完加载器不把启动器划掉重开就直接启动**，复用的是安装期间那个 VM，里面没有 `-Duser.dir`，表现为 `AccessDeniedException: /`（安卓应用进程的 CWD 是 `/`）。
 
 ## 依赖关系分析
 

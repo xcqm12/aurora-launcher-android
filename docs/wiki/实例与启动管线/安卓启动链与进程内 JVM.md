@@ -24,32 +24,33 @@
 1. [引言](#引言)
 2. [项目结构](#项目结构)
 3. [核心组件](#核心组件)
-4. [渲染档位预设](#渲染档位预设)
-5. [架构总览](#架构总览)
-6. [详细组件分析](#详细组件分析)
-7. [依赖关系分析](#依赖关系分析)
-8. [性能与风险](#性能与风险)
-9. [故障排查指南](#故障排查指南)
-10. [真机证据与路线定调](#真机证据与路线定调)
-11. [64 位真机跑到的位置（2026-12-31）](#64-位真机跑到的位置2026-12-31)
-12. [JNA 这一关：官方有 bionic 产物，但 JNA 的检测走不到它](#jna-这一关官方有-bionic-产物但-jna-的检测走不到它)
-13. [还差几颗：MC 26.4.1 的原生层清单](#还差几颗mc-2641-的原生层清单)
-14. [窗口层自研设计（SDL 路线的量与不量）](#窗口层自研设计sdl-路线的量与不量)
-15. [JVM 起来之后：LWJGL 属性层的三堵墙](#jvm-起来之后lwjgl-属性层的三堵墙)
-16. [S1 窗口层落地：整包 vendor SDL 官方 Java 胶水](#s1-窗口层落地整包-vendor-sdl-官方-java-胶水)
-17. [libffi 之墙：回调机制在安卓上没有实现](#libffi-之墙回调机制在安卓上没有实现)
-18. [test11 真机：libffi 过了，墙挪到 GL 后端](#test11-真机libffi-过了墙挪到-gl-后端)
-19. [test12 真机：Vulkan loader 认到了，最后一颗是 vma](#test12-真机vulkan-loader-认到了最后一颗是-vma)
-20. [test13 真机：十颗齐了，窗口开出来，进程死在 flite 上](#test13-真机十颗齐了窗口开出来进程死在-flite-上)
-21. [test14 真机：flite 桩命中，narrator 回到 Java 兜底，墙挪到资源重载](#test14-真机flite-桩命中narrator-回到-java-兜底墙挪到资源重载)
-22. [test15 真机：崩溃报告落不下来，HotSpot 的 handler 根本没装](#test15-真机崩溃报告落不下来hotspot-的-handler-根本没装)
-23. [test16 真机：目击者把现场打全了——死在匿名可执行页里，而 HotSpot 的 handler 认不下它](#test16-真机目击者把现场打全了死在匿名可执行页里而-hotspot-的-handler-认不下它)
-24. [test17 真机：一轮一条命令，现场反汇编把这段代码的语义读出来了](#test17-真机一轮一条命令现场反汇编把这段代码的语义读出来了)
-25. [test18 真机：解释模式一轮把崩溃整发消掉，墙挪到资源对象](#test18-真机解释模式一轮把崩溃整发消掉墙挪到资源对象)
-26. [test19 真机：第一帧上屏了](#test19-真机第一帧上屏了)
-27. [原生层组件包与十库预检](#原生层组件包与十库预检)
-28. [纯自研线与衍生产品不混用](#纯自研线与衍生产品不混用)
-29. [结论](#结论)
+4. [自带运行层：四档 Java 与两种包形状](#自带运行层四档-java-与两种包形状)
+5. [渲染档位预设](#渲染档位预设)
+6. [架构总览](#架构总览)
+7. [详细组件分析](#详细组件分析)
+8. [依赖关系分析](#依赖关系分析)
+9. [性能与风险](#性能与风险)
+10. [故障排查指南](#故障排查指南)
+11. [真机证据与路线定调](#真机证据与路线定调)
+12. [64 位真机跑到的位置（2026-12-31）](#64-位真机跑到的位置2026-12-31)
+13. [JNA 这一关：官方有 bionic 产物，但 JNA 的检测走不到它](#jna-这一关官方有-bionic-产物但-jna-的检测走不到它)
+14. [还差几颗：MC 26.4.1 的原生层清单](#还差几颗mc-2641-的原生层清单)
+15. [窗口层自研设计（SDL 路线的量与不量）](#窗口层自研设计sdl-路线的量与不量)
+16. [JVM 起来之后：LWJGL 属性层的三堵墙](#jvm-起来之后lwjgl-属性层的三堵墙)
+17. [S1 窗口层落地：整包 vendor SDL 官方 Java 胶水](#s1-窗口层落地整包-vendor-sdl-官方-java-胶水)
+18. [libffi 之墙：回调机制在安卓上没有实现](#libffi-之墙回调机制在安卓上没有实现)
+19. [test11 真机：libffi 过了，墙挪到 GL 后端](#test11-真机libffi-过了墙挪到-gl-后端)
+20. [test12 真机：Vulkan loader 认到了，最后一颗是 vma](#test12-真机vulkan-loader-认到了最后一颗是-vma)
+21. [test13 真机：十颗齐了，窗口开出来，进程死在 flite 上](#test13-真机十颗齐了窗口开出来进程死在-flite-上)
+22. [test14 真机：flite 桩命中，narrator 回到 Java 兜底，墙挪到资源重载](#test14-真机flite-桩命中narrator-回到-java-兜底墙挪到资源重载)
+23. [test15 真机：崩溃报告落不下来，HotSpot 的 handler 根本没装](#test15-真机崩溃报告落不下来hotspot-的-handler-根本没装)
+24. [test16 真机：目击者把现场打全了——死在匿名可执行页里，而 HotSpot 的 handler 认不下它](#test16-真机目击者把现场打全了死在匿名可执行页里而-hotspot-的-handler-认不下它)
+25. [test17 真机：一轮一条命令，现场反汇编把这段代码的语义读出来了](#test17-真机一轮一条命令现场反汇编把这段代码的语义读出来了)
+26. [test18 真机：解释模式一轮把崩溃整发消掉，墙挪到资源对象](#test18-真机解释模式一轮把崩溃整发消掉墙挪到资源对象)
+27. [test19 真机：第一帧上屏了](#test19-真机第一帧上屏了)
+28. [原生层组件包与十库预检](#原生层组件包与十库预检)
+29. [纯自研线与衍生产品不混用](#纯自研线与衍生产品不混用)
+30. [结论](#结论)
 
 ## 引言
 
@@ -313,6 +314,75 @@ GPU 线索优先读 `/sys/class/kgsl/kgsl-3d0/gpu_model` 或 mali 路径；都�
 - [device.rs:1-140](../../src-tauri/src/device.rs#L1-L140)
 - [device.rs:140-260](../../src-tauri/src/device.rs#L140-L260)
 - [device.rs:260-456](../../src-tauri/src/device.rs#L260-L456)
+
+## 自带运行层：四档 Java 与两种包形状
+
+`src-tauri/src/android_runtime.rs` 管的是「APK 自己带一份 JDK，dlopen 起来当进程内 JVM」。索引在
+`server/distribution-site/download/runtimes/android/aurora-android-jre-index.json`，现在有四档、每档双 ABI：
+
+| Java | 来源 | 包内布局 | 说明 |
+| --- | --- | --- | --- |
+| 25 / 21 / 17 | Termux openjdk 重打包（`scripts/jre-pack.py`） | `java/lib/server/libjvm.so` + 兄弟目录 `libs/` | RUNPATH 改成 `$ORIGIN`，`libs/` 里是 `libz.so.1` / `libc++_shared.so` / `libandroid-spawn.so` |
+| 8 | Amethyst 一线的 bionic OpenJDK 8 移植（`scripts/jre8-pack.py`） | `java/lib/<OS_ARCH>/{server,client}/libjvm.so` + `java/lib/<OS_ARCH>/jli/libjli.so` + `java/lib/rt.jar` | 没有 `libs/`，也没有 jimage；boot class path 全靠 `rt.jar` |
+
+### 为什么 8 不拍平成 Termux 那种形状
+
+HotSpot 8 用 `os::get_library_location()` 从 libjvm.so **自己的路径**反推 `java.home`，再按
+`<java.home>/lib/<OS_ARCH>/` 去找 `libjava.so`、`libverify.so` 这些启动期原生库。把目录挪平确实能少改一处
+App 代码，但换来的是一个只在真机上才暴露的「JVM 起来了、一半原生库找不到」的坑，所以选择让 App 侧去找布局。
+同理，32 位那档 JDK 的 `release` 写的是 `OS_ARCH="aarch32"`，而我们的索引按安卓 ABI 写 `arm`——
+`os_arch_matches()` 必须认这两个写法是同一档，否则 armv7 的 Java 8 包会被判成「架构不符」。
+
+### 找库的三张表
+
+- `JVM_LIB_CANDIDATES`：顺序是 `lib/server` → `lib/aarch64/{server,client}` → `lib/aarch32/{client,server}`。
+  两种形状同时存在时吃扁平那份，这样 17/21/25 的老路径一字不变；找不到就把查过的位置逐个吐进错误里，
+  因为「文件在、只是目录差一层」和「这颗库根本没进包」是两条不同的下一步。
+- `NATIVE_DIRS × NATIVE_SUBDIRS`：给 `libjava.so` / `libjli.so` 用，覆盖 `lib`、`lib/aarch64`、`lib/aarch32`
+  各自再乘 `{"", jli, server, client}`，回执里同样列出查过哪些路径。
+- `BOOT_JARS`：只有当 `lib/server/libjvm.so` 不存在（也就是 vendor 形状）时才要求 `lib/rt.jar`。
+
+`verify_layout()` 里 `libs/{libz.so.1, libandroid-spawn.so, libc++_shared.so}` 那三条也改成**只在真有兄弟 `libs/`
+目录时**才检查——Java 8 那档没有这个目录，按老口径它永远过不了闸门。`LD_LIBRARY_PATH` 从 `<java.home>/lib` 打头，
+再拼 jvm 所在目录、`libjava.so` 所在目录和 `libs/`；`java_home_to_libs()` 同样把 `<java.home>/lib` 列在第一个位置，
+不再当唯一入口。
+
+### 打包闸门是纯字节的三道
+
+`scripts/jre8-pack.py` 不依赖 readelf，所以能在任何一台机器上跑，判不过就直接失败退出：
+
+1. ELF 类与 `e_machine`（`ELFCLASS64`+183 / `ELFCLASS32`+40）；
+2. **从 PT_DYNAMIC 真解析出来的 DT_NEEDED 名单**里不许出现 glibc 那一套带 ABI 号的 soname
+   （`libc.so.6` / `libpthread.so.0` / `librt.so.1` / `ld-linux-*`…），且必须有 bionic 的裸 `libc.so`；
+   解析不出依赖表就失败，不放行看不清的包；
+3. `bin/java` 的 PT_INTERP 必须是 `/system/bin/linker` 或 `/system/bin/linker64`。
+
+第 2 条是改出来的：最初按整块字节扫子串，结果 `lib/aarch64/server/libjvm.so` 被报成「有 glibc 痕迹
+`librt.so.1`」，而 `readelf -d` 显示它压根没依赖那颗库——那串只是代码里条件 `dlopen` 用的字符串常量。
+`/system/bin/linker64\x00` 这种前缀关系也一样：`/system/bin/linker` 是它的子串，判据要按整条字符串比。
+另外这批产物是对着 AOSP bionic 编的、不是 NDK，所以包里**没有 `.note.android.ident`**，那条不能当判据。
+
+实测两档的依赖并集都是同 13 个裸 soname：`libc.so libdl.so libm.so libjvm.so libjava.so libjli.so
+libverify.so libnet.so libnio.so libawt.so libawt_headless.so libfreetype.so libtinyiconv.so`，
+`GLIBC_*` 符号版本节点为零。
+
+### 「安装运行层」按实例要求挑档，而不是一律最新
+
+`install()` 以前拿的是 `pick_entry(..., required = 0)`，也就是「有最新的就下最新的」——所以 1.12.2 的实例
+点这个按钮会白下 60 MiB 的 Java 25。现在命令多一个可选 `instance_id`：Rust 侧用
+`required_java_from_versions()` 读该实例版本 JSON 的 `javaVersion.majorVersion`，沿 `inheritsFrom` 往上找
+（加载器那条常常不重复写这个字段），再交给 `pick_entry_for()`；读不出来返回 0，退回老行为。
+为什么不建 `LaunchContext`：这个按钮的意义就是「在启动之前把对的运行层装上」，而上下文会顺带做账号、资源、
+natives 那一整套准备，装个 JRE 不该依赖它们。
+
+### Java 8 到位不等于 1.12.2 能跑
+
+那一代的窗口与输入层是 LWJGL 2 自带的。按 MC 自己的版本 JSON 把 `natives-linux` 拉下来解析：
+`liblwjgl64.so` 的 DT_NEEDED 是 `libc.so.6 libm.so.6 libpthread.so.0 libX11.so.6 libXext.so.6 libXcursor.so.1
+libXrandr.so.2 libXxf86vm.so.1 libjawt.so`，`libopenal64.so` 再加 `librt.so.1 libdl.so.2`，
+`libjinput-linux64.so` 要 `libc.so.6`，`libfliteWrapper.so` 连的是 `libasound.so.2`；而且这几颗的 ELF 头
+实测 `e_machine=62/3`——只有 x86 与 x86_64。所以 1.7.10–1.12.2 这条线卡的是原生层，不是 JVM；
+Java 8 运行层目前只有静态闸门与分发回执，**没有真机画面**。
 
 ## 渲染档位预设
 
