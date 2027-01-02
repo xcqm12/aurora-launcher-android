@@ -7260,8 +7260,9 @@ async fn android_runtime_status(
 #[tauri::command]
 async fn android_runtime_install(
     app: tauri::AppHandle,
+    instance_id: Option<String>,
 ) -> Result<android_runtime::RuntimeStatus, String> {
-    android_runtime::install(&app).await
+    android_runtime::install(&app, instance_id.as_deref()).await
 }
 
 #[tauri::command]

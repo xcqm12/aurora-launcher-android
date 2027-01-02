@@ -2613,7 +2613,7 @@ function CompatPanel({
     setRuntimeBusy("install");
     setRuntimeProgress(null);
     try {
-      setRuntime(await api.androidRuntimeInstall());
+      setRuntime(await api.androidRuntimeInstall(instanceId));
       onNotice("自带运行层已安装");
     } catch (error) {
       onNotice(String(error));

@@ -669,7 +669,8 @@ export const api = {
   handoffShareFile: (path: string) => invoke<HandoffResult>("handoff_share_file", { path }),
   deviceProbe: () => invoke<DeviceProbe>("device_probe"),
   androidRuntimeStatus: () => invoke<AndroidRuntimeStatus>("android_runtime_status"),
-  androidRuntimeInstall: () => invoke<AndroidRuntimeStatus>("android_runtime_install"),
+  androidRuntimeInstall: (instanceId?: string) =>
+    invoke<AndroidRuntimeStatus>("android_runtime_install", { instanceId }),
   androidRuntimeSelftest: () => invoke<AndroidBootReport>("android_runtime_selftest"),
   androidGlProbe: () => invoke<string>("android_gl_probe"),
   androidGlStatus: () => invoke<string>("android_gl_status"),

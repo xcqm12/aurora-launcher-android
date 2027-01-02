@@ -1,9 +1,29 @@
 {
   "schema": 1,
-  "generated": "2026-12-31",
+  "generated": "2027-01-02",
   "base": "https://aurora.qlm.org.cn/download/runtimes/android/",
-  "note": "Termux openjdk 重打包（java 21 / 25 各一份），RUNPATH 已改成 $ORIGIN 相对路径；App 侧只需 dlopen libjvm.so/libjli.so，按实例要求的 Java 主版本挑条目。",
+  "note": "Termux openjdk 重打包（java 17 / 21 / 25，RUNPATH 改成 $ORIGIN 的扁平布局 java/lib/server/libjvm.so）+ Amethyst 的 bionic OpenJDK 8 移植（java 8，保持 JDK 原生的 java/lib/<OS_ARCH>/{server,client}/libjvm.so 布局并带 lib/rt.jar），都是 aarch64 / arm 双 ABI。App 侧按实例要求的 Java 主版本挑条目，两种布局都认；32 位那档 JDK 写的是 OS_ARCH=aarch32，架构核对按同一档处理。Java 8 有包不等于 1.12.2 就能跑：那一代的窗口层是 LWJGL 2 自带的，Linux 原生库是 glibc 编的，仍要启动器侧有对应的 bionic 档位。",
   "entries": [
+    {
+      "abi": "aarch64",
+      "java": 17,
+      "javaVersion": "17.0.21.1",
+      "zip": "aurora-android-jre-17-aarch64.zip",
+      "bytes": 53469265,
+      "sha256": "1d3a2931588625c6c68eeab52b9e850c03ff81a529b89ad9d519242862b08196",
+      "sha512": "006c5cb37982c56138887b01a041cbe4f74da66dc869806950ee7b2c177faf95d39ffe7dc71bf418178f30c3c5b46dc3d91dd084e789f2afde58527a63ec66a4",
+      "files": 140
+    },
+    {
+      "abi": "arm",
+      "java": 17,
+      "javaVersion": "17.0.21.1",
+      "zip": "aurora-android-jre-17-arm.zip",
+      "bytes": 50927371,
+      "sha256": "bf1735f96b2d33fa178415254f624979d73acf2b84eae6a224aef0deba5cd644",
+      "sha512": "58ee61c57f9d9d43ee636c5d407b1132bbe95c84eaa413b18e35f29a4d21a1194518ac50d01bc3f6f0071d0d81dbffa62358ec6be69c98a87a9862bc6030b4f4",
+      "files": 140
+    },
     {
       "abi": "aarch64",
       "java": 21,
@@ -43,6 +63,26 @@
       "sha256": "9f20634582184a6c108ce72b76d6dd46299163e8db14a7bb590fc3262ead2fd8",
       "sha512": "d51feb9d882adf3102cc75a09f1856698ef39c9af254769168fd4b2c62301ceb26884df8e45da51cabda66d781fa4ee8a77da8e6116bbb935a41f5e8071689fb",
       "files": 153
+    },
+    {
+      "abi": "aarch64",
+      "java": 8,
+      "javaVersion": "1.8.0_482",
+      "zip": "aurora-android-jre-8-aarch64.zip",
+      "bytes": 40130248,
+      "sha256": "4729c06deb7ed0de5030209c0ded12fb517e67927a18183f1906cc322f011c92",
+      "sha512": "79b9d4072eecedd6b20ed23d8b70d7e31b4114bbd0854204a0d917d24d10f6e4660fc43136896c7c76d28907084894ff85cd749c5e8e3424ce33f46dd9bda889",
+      "files": 124
+    },
+    {
+      "abi": "arm",
+      "java": 8,
+      "javaVersion": "1.8.0_482",
+      "zip": "aurora-android-jre-8-arm.zip",
+      "bytes": 38760336,
+      "sha256": "75ffccbca9d90ef91febd8256ce7d86b9bb27a9c40ee306e0c3b9bc8841807c5",
+      "sha512": "65aeca43910ffe7f97c398b99de02e51817d94050ebd6ef4323d35a152b9cfef0340391cce3badb4d28b6c2c9022477c0ba09e91976ff01367f8b06de49fa39e",
+      "files": 124
     }
   ]
 }

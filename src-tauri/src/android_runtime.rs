@@ -151,10 +151,6 @@ fn install_dir(root: &Path, entry: &IndexEntry) -> PathBuf {
     root.join(format!("jre{}-{}", entry.java, entry.abi))
 }
 
-fn pick_entry(index: &IndexFile, abi: &str) -> Option<IndexEntry> {
-    pick_entry_for(index, abi, 0)
-}
-
 /// 按版本要求挑一条索引记录。
 ///
 /// 为什么不再无脑取最大：索引里从现在起同时有 Java 21 和 25（MC 26.4.1 要 25，老版本要 21），
@@ -272,28 +268,120 @@ fn file_name_of(path: &Path) -> String {
         .unwrap_or_else(|| "aurora".to_string())
 }
 
+/// `libjvm.so` 相对 `java_home` 的候选位置，按优先级排好，第一个存在的就是要 dlopen 的那个。
+///
+/// 两代包两种布局：Termux 重打包的 17 / 21 / 25 是 `lib/server/`；Java 8 那批上游安卓移植
+/// 产物保留 vendor 的 `lib/<OS_ARCH>/{server,client}/`（32 位只有 client VM）。Java 8 刻意
+/// 不拍平成 Termux 的形状：JDK 8 的 HotSpot 用 `os::get_library_location()` 从 libjvm.so
+/// 自己所在的路径反推 `java.home`，再按 `<java.home>/lib/<OS_ARCH>/` 去找 `libjava.so`、
+/// `libverify.so` 这些启动期原生库——目录挪平确实少改一处 App 代码，但换来的是只在真机上
+/// 暴露的「JVM 起来了、启动期原生库少一半」。
+const JVM_LIB_CANDIDATES: &[&str] = &[
+    "lib/server/libjvm.so",
+    "lib/aarch64/server/libjvm.so",
+    "lib/aarch64/client/libjvm.so",
+    "lib/aarch32/client/libjvm.so",
+    "lib/aarch32/server/libjvm.so",
+];
+
+/// 原生库所在的目录候选（`libjava.so` / `libz.so` 都在这些里面）。
+const NATIVE_DIRS: &[&str] = &["lib", "lib/aarch64", "lib/aarch32"];
+
+/// 上面每层还要多看的子目录：JDK 8 把 `libjli.so` 放在 `lib/<OS_ARCH>/jli/`、`libjvm.so`
+/// 放在 `lib/<OS_ARCH>/{server,client}/`，而 Termux 那代是 `lib/` 与 `lib/server/`。
+const NATIVE_SUBDIRS: &[&str] = &["", "jli", "server", "client"];
+
+/// JDK 8 的 boot class path 只有 `rt.jar`（没有 jimage），少了它 JVM 能起来但一个类都加载不了。
+const BOOT_JARS: &[&str] = &["lib/rt.jar"];
+
+/// 按候选顺序找第一个真实存在的文件；全都没有时返回 `None`，由调用方把查过的位置报出去。
+fn find_first(java_home: &Path, candidates: &[&str]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .map(|rel| java_home.join(rel))
+        .find(|path| path.is_file())
+}
+
+fn jvm_lib(java_home: &Path) -> Option<PathBuf> {
+    find_first(java_home, JVM_LIB_CANDIDATES)
+}
+
+/// 在某档 JDK 里找一个原生库，返回它真正所在的目录（用来拼 `LD_LIBRARY_PATH`）。
+fn native_dir(java_home: &Path, file_name: &str) -> Option<PathBuf> {
+    NATIVE_DIRS
+        .iter()
+        .flat_map(|dir| NATIVE_SUBDIRS.iter().map(move |sub| (dir, sub)))
+        .map(|(dir, sub)| java_home.join(dir).join(sub))
+        .filter(|dir| dir.join(file_name).is_file())
+        .next()
+}
+
+/// 报错时把「原生库到底查过哪些地方」摊成一行人读得懂的清单。
+fn native_probe_note(file_name: &str) -> String {
+    let mut out = Vec::new();
+    for dir in NATIVE_DIRS {
+        for sub in NATIVE_SUBDIRS {
+            out.push(if sub.is_empty() {
+                format!("{dir}/{file_name}")
+            } else {
+                format!("{dir}/{sub}/{file_name}")
+            });
+        }
+    }
+    out.join(", ")
+}
+
+/// 把候选列表写成给人看的一行，报错时要能自证「查过哪些地方」。
+fn joined(candidates: &[&str]) -> String {
+    candidates.join(", ")
+}
+
 /// 装完必须核对关键文件：链接期少一个 `.so` 是自检里最难读的那种失败，
 /// 不如在安装阶段就报"包不完整"。
 fn verify_layout(dir: &Path) -> Result<(), String> {
-    for rel in [
-        "java/release",
-        "java/lib/libjli.so",
-        "java/lib/libjava.so",
-        "java/lib/server/libjvm.so",
-        "libs/libz.so.1",
-        "libs/libandroid-spawn.so",
-        "libs/libc++_shared.so",
-    ] {
-        let path = dir.join(rel);
-        if !path.is_file() {
-            return Err(format!("解包后缺少 {rel}"));
+    let java_home = dir.join("java");
+    if !java_home.join("release").is_file() {
+        return Err("解包后缺少 java/release".to_string());
+    }
+    if jvm_lib(&java_home).is_none() {
+        return Err(format!(
+            "解包后找不到 libjvm.so（查过：{}）",
+            joined(JVM_LIB_CANDIDATES)
+        ));
+    }
+    for name in ["libjava.so", "libjli.so"] {
+        if native_dir(&java_home, name).is_none() {
+            return Err(format!(
+                "解包后缺少 {name}（查过：{}）",
+                native_probe_note(name)
+            ));
         }
+    }
+    // Termux 那代的依赖库单独收在 `libs/`（libc++ / libandroid-spawn / libz），Java 8 那代
+    // 只依赖 bionic 自带的 libc/libm/libdl，所以这一项按「包里有 `libs/` 才要求」判。
+    let libs = dir.join("libs");
+    if libs.is_dir() {
+        for rel in ["libz.so.1", "libandroid-spawn.so", "libc++_shared.so"] {
+            if !libs.join(rel).is_file() {
+                return Err(format!("解包后缺少 libs/{rel}"));
+            }
+        }
+    }
+    // JDK 8 那代的 boot class path 只有 rt.jar（没有 jimage），而它的标志正是「libjvm 不在
+    // `lib/server/` 而在 `lib/<OS_ARCH>/`」——同一批包必然同时满足两条，所以按这个分支要求。
+    if !java_home.join("lib/server/libjvm.so").is_file()
+        && !java_home.join(BOOT_JARS[0]).is_file()
+    {
+        return Err(format!(
+            "解包后缺少 {}（Java 8 的 boot class path 全靠它）",
+            BOOT_JARS[0]
+        ));
     }
     // 架构放错包时 dlopen 只会说 "invalid ELF header"，看起来像文件损坏，
     // 重装三次也修不好——这里读 release 里的 OS_ARCH 直接点名。
-    if let Some(os_arch) = release_os_arch(&dir.join("java/release")) {
+    if let Some(os_arch) = release_os_arch(&java_home.join("release")) {
         if let Some(local) = abi_key() {
-            if os_arch != local {
+            if !os_arch_matches(&os_arch, local) {
                 return Err(format!(
                     "运行层包架构不符：包里是 OS_ARCH={os_arch}，本机需要 {local}"
                 ));
@@ -301,6 +389,15 @@ fn verify_layout(dir: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// `release` 里的 `OS_ARCH` 与我们的 abi 键是不是同一档。
+///
+/// 只有 32 位这一档两边叫法不同：我们按安卓 ABI 叫 `arm`，JDK 8 的 release 按 HotSpot 的
+/// 口径写 `aarch32`（Termux 那代则直接写 `arm`）。不认这个别名，armv7 的 Java 8 包会被
+/// 当场判成「架构不符」，而这台机器其实是对的。
+fn os_arch_matches(os_arch: &str, abi: &str) -> bool {
+    os_arch == abi || (abi == "arm" && os_arch == "aarch32")
 }
 
 /// JDK 的 `release` 文件是 `KEY="value"` 行，取其中一个键。
@@ -356,7 +453,7 @@ fn installed_runtimes(root: &Path, abi: &str) -> Vec<(u32, PathBuf)> {
         }
         let java_home = item.path().join("java");
         let release = java_home.join("release");
-        if !java_home.join("lib/server/libjvm.so").is_file() {
+        if jvm_lib(&java_home).is_none() {
             continue;
         }
         let dir_major = name[3..name.len() - abi.len()].trim_matches('-').parse::<u32>();
@@ -367,7 +464,8 @@ fn installed_runtimes(root: &Path, abi: &str) -> Vec<(u32, PathBuf)> {
         };
         if let Some(major) = major {
             out.push((major, java_home));
-        }    }
+        }
+    }
     out.sort_by_key(|(major, _)| *major);
     out.dedup_by_key(|(major, _)| *major);
     out
@@ -468,13 +566,99 @@ pub(crate) async fn status(app: &tauri::AppHandle) -> Result<RuntimeStatus, Stri
     })
 }
 
-pub(crate) async fn install(app: &tauri::AppHandle) -> Result<RuntimeStatus, String> {
+/// 实例要哪一版 Java：只读版本 JSON 的 `javaVersion.majorVersion`，跟着 `inheritsFrom` 往上找。
+///
+/// 为什么不建启动上下文：这个按钮的作用就是「在启动之前把对的运行层装上」，而 `LaunchContext`
+/// 会去做账号、资源、 natives 那一整套准备工作，装个 JRE 不该依赖它们。读不出来就返回 0，
+/// 含义是「没有版本要求」，退回索引里最新那档——和这个按钮改版之前的行为一致。
+pub(crate) fn required_java_for_instance(app: &tauri::AppHandle, instance_id: &str) -> u32 {
+    let Ok(instances) = crate::read_instances(app) else {
+        return 0;
+    };
+    let Some(instance) = instances.into_iter().find(|item| item.id == instance_id) else {
+        return 0;
+    };
+    let settings = crate::read_settings(app);
+    let game_dir = std::path::PathBuf::from(&instance.directory).join("game");
+    let shared_root = if settings.shared_game_dir.trim().is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(settings.shared_game_dir.trim()))
+    };
+    let start = instance
+        .launch_version_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&instance.minecraft_version)
+        .to_string();
+    required_java_from_versions(&game_dir, shared_root.as_deref(), &start)
+}
+
+/// 沿 `inheritsFrom` 往上找第一个写了 `javaVersion.majorVersion` 的版本 JSON。
+///
+/// 加载器版本 JSON（Forge/OptiFine 那类）常常不重复写 `javaVersion`，只靠继承原版那条，
+/// 所以这里必须走链条；`launch_version_id` 为空时传进来的就是原版 id，一步命中。
+fn required_java_from_versions(
+    game_dir: &Path,
+    shared_root: Option<&Path>,
+    start_id: &str,
+) -> u32 {
+    let mut id = start_id.to_string();
+    for _ in 0..8 {
+        let candidates = [
+            game_dir.join("versions").join(&id).join(format!("{id}.json")),
+            shared_root
+                .as_ref()
+                .map(|root| root.join("versions").join(&id).join(format!("{id}.json")))
+                .unwrap_or_default(),
+        ];
+        let Some(text) = candidates
+            .iter()
+            .find(|path| path.is_file())
+            .and_then(|path| fs::read_to_string(path).ok())
+        else {
+            return 0;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return 0;
+        };
+        if let Some(major) = value
+            .get("javaVersion")
+            .and_then(|java| java.get("majorVersion"))
+            .and_then(|major| major.as_u64())
+        {
+            return major as u32;
+        }
+        match value.get("inheritsFrom").and_then(|v| v.as_str()) {
+            Some(parent) if !parent.is_empty() => id = parent.to_string(),
+            _ => return 0,
+        }
+    }
+    0
+}
+
+/// `required == 0` 时取索引里最新那档；给了实例 id 就按那个实例的版本要求挑，
+/// 这样 1.12.2（Java 8）点「安装运行层」不会白下 60 MiB 的 25。
+pub(crate) async fn install(
+    app: &tauri::AppHandle,
+    instance_id: Option<&str>,
+) -> Result<RuntimeStatus, String> {
     if !cfg!(target_os = "android") {
         return Err("自带运行层只在安卓端安装。".to_string());
     }
     let abi = abi_key().ok_or("当前 CPU 架构没有自带的安卓运行层包")?;
     let index = fetch_index(app).await?;
-    let entry = pick_entry(&index, abi).ok_or_else(|| format!("索引里没有 {abi} 的运行层"))?;
+    let required = instance_id
+        .map(|id| required_java_for_instance(app, id))
+        .unwrap_or(0);
+    let entry = pick_entry_for(&index, abi, required)
+        .ok_or_else(|| format!("索引里没有 {abi} 的运行层"))?;
+    let picked_note = if required > 0 && entry.java > required {
+        format!("索引里没有 Java {required}，退回 Java {}", entry.java)
+    } else {
+        String::new()
+    };
     let root = runtime_root(app)?;
     fs::create_dir_all(&root).map_err(|error| error.to_string())?;
     let dir = install_dir(&root, &entry);
@@ -503,7 +687,8 @@ pub(crate) async fn install(app: &tauri::AppHandle) -> Result<RuntimeStatus, Str
     .await
     .map_err(|error| format!("下载运行层失败：{error}"))?;
 
-    // 换版本时先清旧目录，免得两个 jreXX 叠在一起把 data 分区吃掉。
+    // 只重建**这一档**的目录：不同 Java 主版本要能并存（26.4.1 要 25、1.12.2 要 8），
+    // 但同一档重复点安装时必须先删干净，否则上一半解包失败留下的残 file 会混进新布局。
     if dir.exists() {
         let _ = fs::remove_dir_all(&dir);
     }
@@ -516,8 +701,13 @@ pub(crate) async fn install(app: &tauri::AppHandle) -> Result<RuntimeStatus, Str
     .map_err(|error| error.to_string())?;
     let _ = fs::remove_file(&zip_path);
     let mut out = status(app).await?;
+    let fallback = if picked_note.is_empty() {
+        String::new()
+    } else {
+        format!("（{picked_note}）")
+    };
     out.message = format!(
-        "已安装：解出 {written} 个文件，Java {}。本进程已经起过 JVM 的话，要把启动器从最近任务里\
+        "已安装：解出 {written} 个文件，Java {}{fallback}。本进程已经起过 JVM 的话，要把启动器从最近任务里\
          划掉重开才会换成这一份——一个进程只能有一个 JVM。",
         entry.java_version
     );
@@ -717,11 +907,14 @@ fn build_jvm(java_home: &Path, extra_opts: &[String]) -> Result<JniHandle, Strin
         .parent()
         .map(|p| p.join("libs"))
         .unwrap_or_else(|| java_home.join("libs"));
+    // libjli 在两代布局里位置不同（Termux：`lib/`，Java 8：`lib/<OS_ARCH>/jli/`），
+    // 找不到就跳过——它只是「让 libjvm 的 DT_NEEDED 复用同一份」的优化，不是必需项。
+    let jli = native_dir(java_home, "libjli.so").map(|dir| dir.join("libjli.so"));
     let mut preload_note = String::new();
     for pre in [
         libs_dir.join("libc++_shared.so"),
         libs_dir.join("libandroid-spawn.so"),
-        java_home.join("lib/libjli.so"),
+        jli.unwrap_or_else(|| java_home.join("lib/libjli.so")),
     ] {
         if !pre.is_file() {
             continue;
@@ -734,11 +927,19 @@ fn build_jvm(java_home: &Path, extra_opts: &[String]) -> Result<JniHandle, Strin
             preload_note.push_str(&format!("；预加载 {name} 失败：{detail}"));
         }
     }
-    let libjvm = java_home.join("lib/server/libjvm.so");
+    let libjvm = match jvm_lib(java_home) {
+        Some(path) => path,
+        None => {
+            return Err(format!(
+                "找不到 libjvm.so（查过：{}）",
+                joined(JVM_LIB_CANDIDATES)
+            ));
+        }
+    };
     let handle = match open_lib(&libjvm) {
         Ok(handle) => handle,
         Err(detail) => {
-            return Err(format!("dlopen libjvm.so 失败：{detail}{preload_note}"));
+            return Err(format!("dlopen {} 失败：{detail}{preload_note}", libjvm.display()));
         }
     };
     let create = match unsafe { lookup_create(handle) } {
@@ -746,18 +947,25 @@ fn build_jvm(java_home: &Path, extra_opts: &[String]) -> Result<JniHandle, Strin
         Err(detail) => return Err(format!("libjvm.so 里没有 JNI_CreateJavaVM：{detail}")),
     };
     set_env("JAVA_HOME", &java_home.to_string_lossy());
-    set_env(
-        "LD_LIBRARY_PATH",
-        &format!(
-            "{}:{}:{}",
-            java_home.join("lib").to_string_lossy(),
-            java_home.join("lib/server").to_string_lossy(),
-            java_home
-                .parent()
-                .map(|p| p.join("libs").to_string_lossy().to_string())
-                .unwrap_or_default()
-        ),
-    );
+    // 搜索路径要同时盖住两代布局：`lib/`、libjvm 自己所在的目录、以及原生库那层
+    // （Java 8 是 `lib/aarch64/`，Termux 是 `lib/`），再加我们自带的依赖库 `libs/`。
+    let mut search = vec![
+        java_home.join("lib").to_string_lossy().to_string(),
+        libjvm
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default(),
+    ];
+    if let Some(dir) = native_dir(java_home, "libjava.so") {
+        let value = dir.to_string_lossy().to_string();
+        if !search.contains(&value) {
+            search.push(value);
+        }
+    }
+    if let Some(parent) = java_home.parent() {
+        search.push(parent.join("libs").to_string_lossy().to_string());
+    }
+    set_env("LD_LIBRARY_PATH", &search.join(":"));
     let home = java_home.to_string_lossy().to_string();
     let mut options: Vec<CStringHolder> = Vec::new();
     for opt in default_opts(&home, extra_opts) {
@@ -838,9 +1046,59 @@ pub(crate) fn default_opts(java_home: &str, extra_opts: &[String]) -> Vec<String
             .map(|n| n.get() as u32)
             .unwrap_or(0),
     ));
+    out.extend(addmods_opts());
     out.extend(extra_opts.iter().cloned());
     out
 }
+
+/// `--add-modules` 在这条路上唯一的生效写法：`-Djdk.module.addmods.N=模块名`（逗号分隔）。
+///
+/// 为什么不是直接下发 `--add-modules=jdk.zipfs`：那个选项是启动器 `libjli` 解析的，它做的事
+/// 就是把它翻译成同名前缀的 system property 再交给 `JNI_CreateJavaVM`（`ModuleBootstrap.addModules()`
+/// 读 `jdk.module.addmods.` 前缀，见 JDK 25 `java.base/jdk/internal/module/ModuleBootstrap.java`
+/// 第 183、644 行）。我们是直接 dlopen `libjvm.so` 调 `JNI_CreateJavaVM`，中间没有 `libjli`，
+/// 所以那两轮往 `debug.aurora.jvmopts` 里塞 `--add-modules` 的尝试等于没下发。
+///
+/// 为什么必须有它：Forge / NeoForge 的 securejarhandler 在 `UnionFileSystem` 静态块里
+/// `Class.forName("jdk.nio.zipfs.ZipPath")`，真机回执 `RuntimeException: ClassNotFoundException`。
+/// 那颗模块**在包里**（`jimage list` 数出来 69 个模块，含 `jdk.zipfs`），缺的只是把它列进 root set；
+/// 而一旦 root set 由我们指定，`ModuleBootstrap.boot2()` 就不再走「预生成的配置」那条捷径
+/// （第 221 行要求 `addModules.isEmpty()`），会真做一次完整解析。
+///
+/// 对照口：`setprop debug.aurora.addmods none` 关掉注入（同一个包就能 A/B），
+/// 也可以是逗号分隔的模块名列表，用来试 `jdk.zipfs` 之外的组合。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn addmods_opts() -> Vec<String> {
+    #[cfg(target_os = "android")]
+    let spec = crate::debug_prop("debug.aurora.addmods");
+    #[cfg(not(target_os = "android"))]
+    let spec = String::new();
+    addmods_opts_for(&spec)
+}
+
+/// 上面那层的纯函数部分，单测打的是这个。空串按默认值（`jdk.zipfs`）处理。
+fn addmods_opts_for(spec: &str) -> Vec<String> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return vec![format!("-Djdk.module.addmods.0={DEFAULT_ADDMODS}")];
+    }
+    if spec.eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    // 属性值上限 92 字节，写错成一大串时宁可截断也别让 JNI_CreateJavaVM 拿到半条选项。
+    let names: Vec<&str> = spec
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.'))
+        .collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    vec![format!("-Djdk.module.addmods.0={}", names.join(","))]
+}
+
+/// 安卓线上默认要进 boot 层的那颗模块。
+const DEFAULT_ADDMODS: &str = "jdk.zipfs";
 
 /// 告诉 JVM「这是装了 Linux 版 OpenJDK 的安卓机」。FCL 也这么做：运行层本身报的是
 /// 普通 Linux，模组按 os.name 选路径分隔符、按 os.version 与 cpu.name 决定加载哪份
@@ -864,12 +1122,29 @@ fn identity_opts(api_level: i32, soc: &str, processors: u32) -> Vec<String> {
     out
 }
 
+/// `-Djava.library.path` 的值：我们自带的依赖库 + 这颗 JDK 自己的原生库目录。
+///
+/// 为什么不止 sibling `libs/`：Termux 那代把所有 `.so` 收在 `libs/`，而 Java 8 那代的
+/// `libjava.so` / `libawt.so` / `libfontmanager.so` 在 `<java_home>/lib/<OS_ARCH>/` 里，
+/// 模组用 `System.loadLibrary` 找它们时走的就是这个属性。`lib/<OS_ARCH>/` 只在真存在时才加，
+/// 所以宿主上（目录不存在）拿到的仍是 `<java_home>/lib:<parent>/libs` 两段。
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn java_home_to_libs(java_home: &str) -> String {
-    Path::new(java_home)
-        .parent()
-        .map(|parent| parent.join("libs").to_string_lossy().to_string())
-        .unwrap_or_else(|| java_home.to_string())
+    let home = Path::new(java_home);
+    let mut out = vec![home.join("lib").to_string_lossy().to_string()];
+    for rel in &NATIVE_DIRS[1..] {
+        let dir = home.join(rel);
+        if dir.is_dir() {
+            let value = dir.to_string_lossy().to_string();
+            if !out.contains(&value) {
+                out.push(value);
+            }
+        }
+    }
+    if let Some(parent) = home.parent() {
+        out.push(parent.join("libs").to_string_lossy().to_string());
+    }
+    out.join(":")
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -1151,8 +1426,8 @@ mod tests {
             base: "https://aurora.qlm.org.cn/download/runtimes/android/".to_string(),
             entries: vec![entry("aarch64", 17), entry("aarch64", 21), entry("arm", 21)],
         };
-        assert_eq!(pick_entry(&index, "aarch64").unwrap().java, 21);
-        assert_eq!(pick_entry(&index, "x86_64").map(|_| ()), None);
+        assert_eq!(pick_entry_for(&index, "aarch64", 0).unwrap().java, 21);
+        assert_eq!(pick_entry_for(&index, "x86_64", 0).map(|_| ()), None);
     }
 
     #[test]
@@ -1174,6 +1449,90 @@ mod tests {
         // 而不是在选包这一步就失败——用户要的就是「拿 21 试 26.4.1 会怎样」。
         assert_eq!(pick_entry_for(&index, "aarch64", 26).unwrap().java, 25);
         assert_eq!(pick_entry_for(&index, "aarch64", 0).unwrap().java, 25);
+    }
+
+    #[test]
+    fn java8_tier_is_only_picked_when_the_instance_actually_needs_it() {
+        // 索引里现在有 8/17/21/25 四档。要 Java 8 的实例（1.12.2 及更早）必须命中 8，
+        // 而 17 以上的要求一步都不许退到 8——反过来的话 1.17+ 会拿到跑不动的旧 JVM。
+        let index = IndexFile {
+            base: String::new(),
+            entries: vec![
+                entry("aarch64", 17),
+                entry("aarch64", 21),
+                entry("aarch64", 25),
+                entry("aarch64", 8),
+                entry("arm", 8),
+            ],
+        };
+        assert_eq!(pick_entry_for(&index, "aarch64", 8).unwrap().java, 8);
+        assert_eq!(pick_entry_for(&index, "arm", 8).unwrap().java, 8);
+        assert_eq!(pick_entry_for(&index, "aarch64", 17).unwrap().java, 17);
+        assert_eq!(pick_entry_for(&index, "aarch64", 18).unwrap().java, 21);
+        // 没写要求时仍然是最新那档，老用户点「安装运行层」的行为不变。
+        assert_eq!(pick_entry_for(&index, "aarch64", 0).unwrap().java, 25);
+    }
+
+    #[test]
+    fn required_java_walks_inherits_from_until_it_finds_a_major() {
+        let root = std::env::temp_dir().join(format!("aurora-reqjava-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let write = |id: &str, body: &str| {
+            let dir = root.join("versions").join(id);
+            fs::create_dir_all(&dir).expect("mkdir version");
+            fs::write(dir.join(format!("{id}.json")), body).expect("json");
+        };
+        // 1.12.2 原版写明 Java 8。
+        write("1.12.2", r#"{"id":"1.12.2","javaVersion":{"majorVersion":8}}"#);
+        assert_eq!(required_java_from_versions(&root, None, "1.12.2"), 8);
+        // 加载器那条只写 inheritsFrom，Java 要求挂在原版身上——一步就退回 0 的话，
+        // 「安装运行层」会给 1.12.2 装上 Java 25，装完还是跑不起来。
+        write(
+            "1.12.2-Forge-14.23.5.2859",
+            r#"{"id":"1.12.2-Forge-14.23.5.2859","inheritsFrom":"1.12.2"}"#,
+        );
+        assert_eq!(
+            required_java_from_versions(&root, None, "1.12.2-Forge-14.23.5.2859"),
+            8
+        );
+        // 版本 JSON 根本没落下（实例只建了记录还没装版本）→ 0，交给「取最新」那条路。
+        assert_eq!(required_java_from_versions(&root, None, "26.4.1"), 0);
+        // 共享目录里的版本也要能读到。
+        let shared = root.join("shared");
+        let dir = shared.join("versions").join("1.20.1");
+        fs::create_dir_all(&dir).expect("mkdir shared");
+        fs::write(
+            dir.join("1.20.1.json"),
+            r#"{"id":"1.20.1","javaVersion":{"majorVersion":17}}"#,
+        )
+        .expect("shared json");
+        assert_eq!(
+            required_java_from_versions(&root, Some(&shared), "1.20.1"),
+            17
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn addmods_opts_uses_the_property_channel_libjli_would_write() {
+        // 默认注入 jdk.zipfs，且写法必须是 property——`--add-modules` 那种形式进程内 JVM 不认。
+        assert_eq!(
+            addmods_opts_for(""),
+            vec!["-Djdk.module.addmods.0=jdk.zipfs".to_string()]
+        );
+        assert_eq!(addmods_opts_for("none"), Vec::<String>::new());
+        assert_eq!(addmods_opts_for("NONE"), Vec::<String>::new());
+        // 空白规整、多项合并成一条（`ModuleBootstrap.addModules()` 按逗号切，索引从 0 连排）。
+        assert_eq!(
+            addmods_opts_for(" jdk.zipfs , jdk.jfr "),
+            vec!["-Djdk.module.addmods.0=jdk.zipfs,jdk.jfr".to_string()]
+        );
+        // 属性是 adb `setprop` 传进来的，模块名之外的字符一律丢掉，全丢光就当没注入。
+        assert_eq!(addmods_opts_for("jdk.zipfs; rm -rf /"), Vec::<String>::new());
+        assert_eq!(
+            addmods_opts_for("jdk.nio.mapmode"),
+            vec!["-Djdk.module.addmods.0=jdk.nio.mapmode".to_string()]
+        );
     }
 
     #[test]
@@ -1287,7 +1646,7 @@ mod tests {
         let index: IndexFile = serde_json::from_str(&text).unwrap();
         assert!(index.base.ends_with("/download/runtimes/android/"));
         for abi in ["aarch64", "arm"] {
-            let newest = pick_entry(&index, abi).unwrap();
+            let newest = pick_entry_for(&index, abi, 0).unwrap();
             // 一条完整的重打包 JDK 有 140 多个成员；写死 143 会让每次换 Termux 版本都红，
             // 而真正的契约是「记录完整、哈希在、能按版本要求选出来」。
             assert!(
@@ -1300,6 +1659,18 @@ mod tests {
             // 版本要求 21 必须还能选出来（老实例要用），除非索引里只剩一条更晚的。
             let for21 = pick_entry_for(&index, abi, 21).unwrap();
             assert!(for21.java >= 21 && for21.java <= newest.java);
+            // Java 8 是 1.12.2 那一代的门槛：索引里少了这一档，「安装运行层」就会给老实例
+            // 装上 25，装完照样起不来。这条断言只在仓库副本上跑，所以发出去的 JSON 一改就红。
+            assert_eq!(
+                pick_entry_for(&index, abi, 8).unwrap().java,
+                8,
+                "{abi} 没有 Java 8 运行层"
+            );
+            assert_eq!(
+                pick_entry_for(&index, abi, 17).unwrap().java,
+                17,
+                "{abi} 要 Java 17 时不该升到 21"
+            );
             assert_eq!(
                 pick_entry_for(&index, abi, u32::MAX).unwrap().java,
                 newest.java,
@@ -1377,12 +1748,68 @@ mod tests {
     }
 
     #[test]
-    fn library_path_is_the_sibling_libs_dir() {
-        // 宿主是 Windows 时 join 会写出反斜杠，所以按路径而不是字符串比较。
+    fn library_path_leads_with_the_jdk_own_lib_dir() {
+        // 宿主是 Windows 时 join 会写出反斜杠，所以按路径分段而不是字符串比较。
+        let value = java_home_to_libs("/data/runtimes/jre21-aarch64/java");
+        let parts: Vec<&Path> = value.split(':').map(Path::new).collect();
         assert_eq!(
-            Path::new(&java_home_to_libs("/data/runtimes/jre21-aarch64/java")),
-            Path::new("/data/runtimes/jre21-aarch64/libs")
+            parts,
+            vec![
+                Path::new("/data/runtimes/jre21-aarch64/java/lib"),
+                Path::new("/data/runtimes/jre21-aarch64/libs"),
+            ],
+            "两代布局都要覆盖，且我们自带的依赖库排在最后（不抢 JDK 自己的同名库）"
         );
+    }
+
+    #[test]
+    fn jvm_lib_candidates_cover_both_runtime_generations() {
+        let root = std::env::temp_dir().join(format!("aurora-jvmrel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // Termux 重打包那代：lib/server/libjvm.so。
+        let termux = root.join("jre21-aarch64/java");
+        fs::create_dir_all(termux.join("lib/server")).expect("mkdir");
+        fs::write(termux.join("lib/server/libjvm.so"), b"ELF").expect("write");
+        // Java 8 那代：lib/<OS_ARCH>/{server,client}/libjvm.so，且刻意不拍平。
+        let vendor = root.join("jre8-aarch64/java");
+        fs::create_dir_all(vendor.join("lib/aarch64/server")).expect("mkdir v");
+        fs::write(vendor.join("lib/aarch64/server/libjvm.so"), b"ELF").expect("write v");
+        let arm32 = root.join("jre8-arm/java");
+        fs::create_dir_all(arm32.join("lib/aarch32/client")).expect("mkdir a");
+        fs::write(arm32.join("lib/aarch32/client/libjvm.so"), b"ELF").expect("write a");
+
+        assert_eq!(
+            jvm_lib(&termux).expect("termux"),
+            termux.join("lib/server/libjvm.so")
+        );
+        assert_eq!(
+            jvm_lib(&vendor).expect("vendor"),
+            vendor.join("lib/aarch64/server/libjvm.so")
+        );
+        assert_eq!(
+            jvm_lib(&arm32).expect("arm32"),
+            arm32.join("lib/aarch32/client/libjvm.so")
+        );
+        // 半截目录（解包中断）必须一个都认不出来，否则报错会指向一个不存在的路径。
+        assert_eq!(jvm_lib(&root.join("nope/java")), None);
+        // 同一份里两种布局并存时按候选顺序取 Termux 那条，别随机。
+        fs::create_dir_all(termux.join("lib/aarch64/server")).expect("mkdir both");
+        fs::write(termux.join("lib/aarch64/server/libjvm.so"), b"ELF").expect("write both");
+        assert_eq!(
+            jvm_lib(&termux).expect("both"),
+            termux.join("lib/server/libjvm.so")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arm_abi_also_accepts_the_hotspot_os_arch_spelling() {
+        // 我们的索引按安卓 ABI 写 `arm`，JDK 8 的 release 按 HotSpot 口径写 `aarch32`。
+        assert!(os_arch_matches("arm", "arm"));
+        assert!(os_arch_matches("aarch32", "arm"));
+        assert!(os_arch_matches("aarch64", "aarch64"));
+        assert!(!os_arch_matches("aarch32", "aarch64"));
+        assert!(!os_arch_matches("x86_64", "aarch64"));
     }
 
     #[test]
@@ -1468,8 +1895,40 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("java/lib")).expect("dirs");
         fs::write(dir.join("java/release"), b"JAVA_VERSION=\"21.0.13.1\"").expect("release");
+        fs::create_dir_all(dir.join("java/lib/server")).expect("dirs jvm");
+        // 第一道就是 libjvm.so，而且要把查过的位置逐个吐出来：真机上「文件在、只是目录差一层」
+        // 和「这颗库根本没进包」是两条不同的下一步。
         let error = verify_layout(&dir).expect_err("空目录不该通过");
-        assert!(error.contains("libjli.so"), "实际错误：{error}");
+        assert!(error.contains("libjvm.so"), "实际错误：{error}");
+        assert!(error.contains("lib/aarch32/client"), "实际错误：{error}");
+        fs::write(dir.join("java/lib/server/libjvm.so"), b"ELF").expect("jvm");
+        let error = verify_layout(&dir).expect_err("还缺原生库");
+        assert!(error.contains("libjava.so"), "实际错误：{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_layout_accepts_the_java8_vendor_shape() {
+        let dir = std::env::temp_dir().join(format!("aurora-jre8-layout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let lib = dir.join("java/lib/aarch32");
+        fs::create_dir_all(lib.join("client")).expect("dirs");
+        fs::write(
+            dir.join("java/release"),
+            b"JAVA_VERSION=\"1.8.0_482\"\nOS_ARCH=\"aarch32\"\n",
+        )
+        .expect("release");
+        fs::write(lib.join("client/libjvm.so"), b"ELF").expect("jvm");
+        fs::write(lib.join("libjava.so"), b"ELF").expect("libjava");
+        fs::create_dir_all(lib.join("jli")).expect("mkdir jli");
+        fs::write(lib.join("jli/libjli.so"), b"ELF").expect("libjli");
+        // rt.jar 是 JDK 8 唯一那份 boot class path，缺了它 JVM 起得来但一个类都加载不了。
+        assert!(
+            verify_layout(&dir).is_err(),
+            "少了 lib/rt.jar 的 Java 8 包不该通过"
+        );
+        fs::write(dir.join("java/lib/rt.jar"), b"JAR").expect("rt");
+        verify_layout(&dir).expect("Java 8 的 vendor 布局要通过，且没有 libs/ 也算完整");
         let _ = fs::remove_dir_all(&dir);
     }
 }
