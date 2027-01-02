@@ -23,6 +23,9 @@
 # `sizeof(ffi_closure)` 算出来交给 Java 侧分配内存，再由 libffi 的原生代码往那块内存里写。
 # 两边只要有一处布局不同，症状就是随机踩内存而不是报错。因此这里让 libffi 与那三个绑定
 # **共用同一份头字节**：ffi.h / ffitarget.h 直接取 LWJGL vendored 的那一份。
+# 但「取哪一份」下面按版本串再判一次——LWJGL 各版本 vendored 的 libffi 不同代，
+# 3.4.3 是 3.8.0（与这里的 3.8.3 同系列，走共用那条），3.4.1 是 3.5.0（喂不动 3.8.3 的实现，
+# 改用 libffi 自己展开的头，绑定层与实现仍然同一份布局）。
 #
 # 用法：
 #   NDK=/path/to/ndk bash scripts/libffi-pack.sh <输出目录> [lwjgl core src 目录]
@@ -115,16 +118,35 @@ for abi in arm64-v8a armeabi-v7a; do
     CFG="$OUT/ffi-cfg-$abi"; OBJ="$OUT/ffi-obj-$abi"
     rm -rf "$CFG" "$OBJ"; mkdir -p "$CFG" "$OBJ"
     gen_config "$TAG" "$CFG"
+    # 头文件用哪一份，判据是**版本对得上**，不是「LWJGL 里有这份就用」：
+    # LWJGL 各版本 vendored 的 ffi.h 跟着它自己发版时的 libffi 走（3.4.3 是 3.8.0，3.4.1 是 3.5.0，
+    # 3.3.1 干脆没写版本串），拿 3.5.0 的头去喂 3.8.3 的实现，编到 `src/aarch64/ffi.c` 就断在
+    # `FFI_TYPE_VECTOR` 未定义——2027-01-02 编 3.4.1 那一次就是这么死的。
+    # 版本串对不上时退回上游模板自己展开：实现与头自洽，LWJGL 的 `FFICIF.c` 也从同一个 `-I` 取头，
+    # 布局只有一份，所以喂 liblwjgl 仍然成立（模块开头那句「不能单独喂」讲的是两边用了不同的头）。
+    vend=""
     if [ -n "$CORE_SRC" ] && [ -f "$CORE_SRC/main/c/libffi/ffi.h" ]; then
+        # `|| true` 是必需的：3.3.1 那份头里压根没有版本串，grep 空手而归在 `set -euo pipefail`
+        # 下会把整个脚本当场带走（第一版就是这么死的，日志里一行错误都没有）。
+        vend="$(grep -o 'FFI_VERSION_STRING "[^"]*"' "$CORE_SRC/main/c/libffi/ffi.h" | head -1 | sed 's/.*"\(.*\)"/\1/' || true)"
+    fi
+    if [ -n "$vend" ] && [ "${vend%.*}" = "${VER%.*}" ]; then
+        echo "$abi 头来源：LWJGL vendored（$vend，与本实现的 $VER 同系列）"
         cp "$CORE_SRC/main/c/libffi/ffi.h" "$CFG/ffi.h"
         cp "$CORE_SRC/main/c/libffi/$A/ffitarget.h" "$CFG/ffitarget.h"
     else
-        # 没有 LWJGL 树时就退回上游模板自己展开，产物仍自洽，只是不能单独拿去喂 liblwjgl。
-        echo "WARN 没拿到 LWJGL 的 vendored ffi.h（CORE_SRC 为空或路径不对），改用上游模板展开" >&2
+        echo "$abi 头来源：libffi $VER 自己的模板展开（LWJGL vendored 的那份是 ${vend:-无版本串}，对不上）" >&2
+        # 没有 LWJGL 树、或者那份头与本实现不同系列时，用上游模板自己展开，实现与头同一份布局。
+        echo "WARN $abi 没用 LWJGL 的 vendored ffi.h（没拿到树或版本串对不上），改用上游模板展开" >&2
         case "$A" in aarch64) TGT=AARCH64 ;; arm) TGT=ARM ;; esac
+        # 版本号那三个占位符自己算，别把 awk 套在双引号里的命令替换里：Git Bash 下那样写
+        # 展开出来是残缺的 sed 表达式（`unterminated 's' command`），2027-01-02 第一次走这条
+        # 退回分支时当场撞上。
+        IFS=. read -r v1 v2 v3 _ <<< "$VER"
+        vnum=$(( ${v1:-0} * 10000 + ${v2:-0} * 100 + ${v3:-0} ))
         sed -e "s/@TARGET@/$TGT/" \
             -e 's/@HAVE_LONG_DOUBLE@/0/' -e "s/@FFI_VERSION_STRING@/$VER/" \
-            -e "s/@FFI_VERSION_NUMBER@/$(echo "$VER" | awk -F. '{print $1*10000+$2*100+$3}')" \
+            -e "s/@FFI_VERSION_NUMBER@/$vnum/" \
             -e 's/@FFI_EXEC_TRAMPOLINE_TABLE@/0/' -e "s/@VERSION@/$VER/" \
             "$SRC/include/ffi.h.in" > "$CFG/ffi.h"
         cp "$SRC/src/$A/ffitarget.h" "$CFG/ffitarget.h"

@@ -564,10 +564,34 @@ fn boot_android(
             Err(error) => format!("{} 实例目录里的旧 libSDL3.so 删不掉：{error}", out.detail),
         };
     }
+    // core 组件包（`launch::prefetch_android_lwjgl_core`）落的正是这同一个 natives 目录，而这一段
+    // 跑在它后面。版本对得上的那三颗不能再让 APK 里的 3.4.3 压一头——那样的症状是「明明下过包，
+    // 真机还是 `UnsatisfiedLinkError: org.lwjgl.system.JNI.invokeCCCV`」，最难查。判据和下载那一步
+    // 同源：看 stamp 在不在、manifest 里每颗文件在不在、大小对不对。
+    let core_from_component = crate::launch::android_lwjgl_core_ready(
+        std::path::Path::new(&plan.natives_dir),
+        abi_dir_for_this_process(),
+        &face.core_version,
+    );
+    let bundled: Vec<&'static str> = face
+        .bundled
+        .iter()
+        .copied()
+        .filter(|name| {
+            !(core_from_component
+                && crate::launch::LWJGL_CORE_COMPONENT_LIBS.contains(name))
+        })
+        .collect();
+    if core_from_component {
+        out.detail = format!(
+            "{} core 三颗用 LWJGL {} 组件包那一份（APK 那份是按 {} 编的，跨小版本的 JNI 符号面对不上）",
+            out.detail, face.core_version, crate::launch::BUNDLED_LWJGL_CORE
+        );
+    }
     match bundled_sources() {
         Err(reason) => out.detail = format!("{reason}；{detail}", reason = reason, detail = out.detail),
         Ok(sources) => {
-            for name in face.bundled.iter().copied() {
+            for name in bundled.iter().copied() {
                 let mut placed = None;
                 let mut trouble = String::new();
                 for source in &sources {

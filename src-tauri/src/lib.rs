@@ -6743,6 +6743,22 @@ async fn android_launch_in_process(
                         };
                         android_boot_log(app, state, instance_id, &format!("组件：{natives}"));
                     }
+                    // 老世代的 LWJGL core 三颗。APK 里那一份只按 3.4.3 编，而 core 的 JNI 符号面
+                    // 跨小版本对不上（逐名实测见 `launch::lwjgl_core_component_needed` 的注释），
+                    // 所以按版本 JSON 的 `org.lwjgl:lwjgl` 现取一份进同一个 natives 目录；
+                    // `boot_android` 看到 stamp 就不再让 APK 那份压它一头。取不到也放行，
+                    // 报错会落在真机那句点名的 `UnsatisfiedLinkError` 上，比这里猜准。
+                    if launch::lwjgl_core_component_needed(&plan.lwjgl_core_version) {
+                        let line =
+                            match launch::prefetch_android_lwjgl_core(&plan, &bulk, abi).await {
+                                Ok(text) => text,
+                                Err(error) => format!(
+                                    "{error}（继续启动，core 用 APK 里那份 {}）",
+                                    launch::BUNDLED_LWJGL_CORE
+                                ),
+                            };
+                        android_boot_log(app, state, instance_id, &format!("core：{line}"));
+                    }
                     // 桌面 GL 翻译层。落在运行层根目录下的 `renderer/lib`（跨实例共用，见
                     // `launch::renderer_lib_dir`），取不到不拦启动：窗口层那道门会说清「这一档缺
                     // 桌面 GL」以及查过哪些位置。

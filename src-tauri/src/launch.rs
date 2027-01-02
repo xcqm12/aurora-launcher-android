@@ -1755,9 +1755,10 @@ const LWJGL_FACE_LIBS: &[(&str, &[&str])] = &[
 /// 那颗顶掉；而**能不能真的开窗口**由 `android_renderer::glfw_gate` 判（它探的第一站就是这个 natives
 /// 目录），所以这颗不进 `precheck`——两处报同一个缺失只会让人以为是两件事。
 ///
-/// 已知缺口：APK 里这一份 core 是按 3.4.3-mojang 编的，而 LWJGL 的 core **不能跨小版本**用（3.1.6 的
-/// JNI 符号布局和 3.4.3 不同）。给 1.13.2 – 26.2 那几代用，要按每个 LWJGL 版本各编一份
-/// core/opengl/stb 再按 `core_version` 挑名字，那是 P2-A 的后半件，不在这一轮。
+/// 已知缺口的一半已经补上，另一半在跑：APK 里这一份 core 是按 3.4.3 编的，而 LWJGL 的 core
+/// **不能跨小版本**用（逐名实测见 `lwjgl_core_component_needed` 的注释）。1.13.2 – 26.2 那几代由
+/// `prefetch_android_lwjgl_core` 按版本 JSON 的 `org.lwjgl:lwjgl` 现取一份组件包顶掉这三颗，
+/// 组件产物是 `scripts/lwjgl-core-pack.sh LwjglTag=<ver>` 出的，一个版本一颗，不进 APK。
 const LWJGL_BUNDLED_LIBS: &[(&str, &[&str])] = &[
     ("lwjgl", &["liblwjgl.so"]),
     ("lwjgl-opengl", &["liblwjgl_opengl.so"]),
@@ -1790,6 +1791,10 @@ pub(crate) struct NativeFace {
     pub(crate) egl_props: bool,
     /// 日志用的一行形状描述，含从版本 JSON 读到的 LWJGL 核心版本号。
     pub(crate) label: String,
+    /// 版本 JSON 里 `org.lwjgl:lwjgl` 的那一段版本号（`3.4.3-mojang` / `3.3.1` / 认不出时空串）。
+    /// 它是「这一代该用哪份 core」的唯一判据：APK 里那份只按一个版本编，跨小版本的 JNI 符号面
+    /// 对不上（逐名实测见 `lwjgl_core_component_needed`），所以老世代走组件包。
+    pub(crate) core_version: String,
 }
 
 /// 把一条 jar 名 / maven 坐标归一成 artifactId。
@@ -1850,6 +1855,7 @@ pub(crate) fn android_native_face<'a>(
             .collect(),
         egl_props: backend == crate::android_renderer::WindowBackend::Sdl || has("lwjgl-egl"),
         label: String::new(),
+        core_version,
     };
     match backend {
         // LWJGL 2：窗口层就是整颗 `liblwjgl.so`（本仓库重编），缺它的判断全部由
@@ -1886,7 +1892,7 @@ pub(crate) fn android_native_face<'a>(
     }
     face.label = format!(
         "LWJGL {}（{} 窗口层）：预检 {} 颗、随 APK 复制 {} 颗、libname 属性 {} 条",
-        if core_version.is_empty() { "?" } else { core_version.as_str() },
+        if face.core_version.is_empty() { "?" } else { face.core_version.as_str() },
         backend.label(),
         face.precheck.len(),
         face.bundled.len(),
@@ -2013,6 +2019,129 @@ pub(crate) async fn prefetch_android_renderer(
         &dir,
         &gl4es_stamp_name(abi_dir),
         "渲染层组件包",
+    )
+    .await
+}
+
+/// APK 里那颗 `liblwjgl.so` 是按哪一个上游版本编的（`scripts/lwjgl-core-pack.sh` 的 `LwjglTag`）。
+pub(crate) const BUNDLED_LWJGL_CORE: &str = "3.4.3";
+
+/// core 组件包覆盖的那三颗。`liblwjgl_vma.so` 不在里面——它的符号面跟着 Vulkan Memory
+/// Allocator，不跟着 LWJGL 的 JNI 布局，跨 LWJGL 小版本是同一颗。
+pub(crate) const LWJGL_CORE_COMPONENT_LIBS: &[&str] =
+    &["liblwjgl.so", "liblwjgl_opengl.so", "liblwjgl_stb.so"];
+
+/// 这一代要不要单独取一份 LWJGL core 组件包。
+///
+/// 判据是逐名量出来的，不是「文档说兼容」：把每份 jar 的 native 方法按 JNI 命名规则拼成函数名，
+/// 去我们那颗 3.4.3 core 的导出表里点名（脚本 `C:\\aurora-android\\scratch\\core-face-check.py`，
+/// 2027-01-02 跑）。绝对缺口没法直接读——上游在 Java 里把 `JNI.call*/invoke*` 的每种组合都声明了，
+/// C 侧只生成实际用到的，所以对照那一份 `3.4.3-mojang` 自己也「缺」296 颗，而 26.4.1 用它已经真机
+/// 到了主菜单。要看的是**相对对照多出来的缺口**：
+/// - 3.4.1：core 4 颗（`Java_org_lwjgl_system_JNI_invokeCCCJPC` 一类）、opengl 0、stb 0；
+/// - 3.3.1/3.3.2/3.3.3：core 40–46、opengl 2、stb 6；
+/// - 3.2.2：core 93、opengl 1、stb 6；
+/// - 3.1.6：core 99、**opengl 1,162**、stb 6（3.1.x 的 GL 绑定是逐函数生成的，3.4.x 源码里没有）。
+///
+/// 空串（版本 JSON 里认不出 `org.lwjgl:lwjgl` 的版本段）也返回 false：宁可用 APK 那份去撞一次
+/// 点名的 `UnsatisfiedLinkError`，也不要凭猜下一份包把对的顶掉。
+pub(crate) fn lwjgl_core_component_needed(core_version: &str) -> bool {
+    let Some(stem) = lwjgl_core_component_stem(core_version) else {
+        return false;
+    };
+    stem != BUNDLED_LWJGL_CORE
+}
+
+/// 组件包名字里用的版本段：`3.4.3-mojang` → `3.4.3-mojang`，`3.3.1` → `3.3.1`，认不出 → None。
+/// 去掉 `-mojang` 尾巴是因为那是 Mojang fork 的构建标记，上游按同一个号发源码，
+/// `scripts/lwjgl-core-pack.sh` 传的 `LwjglTag` 就是剥掉它的那一段。
+fn lwjgl_core_component_stem(core_version: &str) -> Option<String> {
+    let value = core_version.trim();
+    if value.is_empty() || !value.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let head = value.split(['-', '_']).next().unwrap_or(value);
+    // 组件包这条通道只给 LWJGL 3 编（`scripts/lwjgl-core-pack.sh` 吃的是 lwjgl3 源码树）。
+    // 1.7.10 的坐标也是 `…:lwjgl:2.9.1`，不认主版本的话会去下一条根本不存在的 `aurora-lwjglcore-2.9.1-*.zip`，
+    // 报出来的是「下载源全失败」而不是「这一代用不着它」。
+    if !head.starts_with("3.") {
+        return None;
+    }
+    if !head.contains('.') {
+        return None;
+    }
+    // 版本段是从 jar 名 / maven 坐标里切的，脏字符会顺着 URL 变成另一条路径，这里一次性拦掉。
+    let safe = value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && !value.contains("..");
+    safe.then(|| value.replace("-mojang", ""))
+}
+
+/// core 组件包落地的目录 = 实例的 natives 目录（和 APK 那份同一个搜索位置，
+/// `org.lwjgl.librarypath` / `java.library.path` 都指向它，不需要新增属性）。
+fn lwjgl_core_stamp_name(stem: &str, abi_dir: &str) -> String {
+    format!(".aurora-lwjglcore-{stem}-{abi_dir}.json")
+}
+
+/// 两条源，顺序和 gl4es 同一条理由（机上实测 Gitee raw 1,356,013 B/s、自家分发站 33,309 B/s）。
+/// 包由 `scripts/lwjgl-core-pack.sh LwjglTag=<ver>` 的产物打成，里面是
+/// `liblwjgl.so` / `liblwjgl_opengl.so` / `liblwjgl_stb.so` + `LICENSE.lwjgl` + `manifest.json`。
+pub(crate) fn android_lwjgl_core_candidates(core_version: &str, abi_dir: &str) -> Vec<String> {
+    let Some(stem) = lwjgl_core_component_stem(core_version) else {
+        return Vec::new();
+    };
+    vec![
+        format!("https://gitee.com/xcqmtd/aurora-launcher-android/raw/main/server/distribution-site/download/runtimes/android/aurora-lwjglcore-{stem}-{abi_dir}.zip"),
+        format!("https://aurora.qlm.org.cn/download/runtimes/android/aurora-lwjglcore-{stem}-{abi_dir}.zip"),
+    ]
+}
+
+/// 这一代的 core 组件包是不是已经在实例的 natives 目录里就位（manifest 逐颗在、大小对）。
+///
+/// `boot_android` 要读它：随 APK 复制那一步在组件包**之后**跑，不判这一条就会把版本对得上的
+/// 那份顶回 3.4.3，症状恰好是「明明下过包还是 `UnsatisfiedLinkError`」，最难查。
+pub(crate) fn android_lwjgl_core_ready(
+    natives_dir: &Path,
+    abi_dir: &str,
+    core_version: &str,
+) -> bool {
+    let Some(stem) = lwjgl_core_component_stem(core_version) else {
+        return false;
+    };
+    component_already_ready(natives_dir, &lwjgl_core_stamp_name(&stem, abi_dir)).is_some()
+}
+
+/// 老世代的 LWJGL core 三颗（core / opengl / stb）取进实例的 natives 目录。
+///
+/// 为什么不塞进 APK：`liblwjgl.so` 这个名字只能有一份，而 1.13.2 – 26.2 横跨 3.1.6/3.2.2/3.3.x
+/// 四个 core 布局；一个包装七份同名库没有意义，按版本 JSON 的 `org.lwjgl:lwjgl` 现取才对得上。
+pub(crate) async fn prefetch_android_lwjgl_core(
+    plan: &AndroidPlan,
+    client: &reqwest::Client,
+    abi_dir: &str,
+) -> Result<String, String> {
+    let Some(stem) = lwjgl_core_component_stem(&plan.lwjgl_core_version) else {
+        // 版本号是从 jar 名/坐标里切的，回显前先剥掉来历不明的字符，别把脏东西写进实例日志。
+        let shown: String = plan
+            .lwjgl_core_version
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .take(32)
+            .collect();
+        return Err(format!(
+            "版本 JSON 里的 LWJGL core 版本号不能用（读到 {shown}），不取 core 组件包"
+        ));
+    };
+    let dir = Path::new(&plan.natives_dir).to_path_buf();
+    prefetch_component(
+        client,
+        abi_dir,
+        &android_lwjgl_core_candidates(&stem, abi_dir),
+        &format!("aurora-lwjglcore-{stem}"),
+        &dir,
+        &lwjgl_core_stamp_name(&stem, abi_dir),
+        "LWJGL core 组件包",
     )
     .await
 }
@@ -2144,6 +2273,9 @@ pub(crate) struct AndroidPlan {
     pub missing_natives: Vec<String>,
     /// natives 用的 os 键：android / linux / none。
     pub natives_key: String,
+    /// 版本 JSON 里 `org.lwjgl:lwjgl` 的版本段（`3.3.1` / `3.4.3-mojang` / 认不出时空串）。
+    /// 只有一条记录没有，core 组件包按它挑，见 `lwjgl_core_component_needed`。
+    pub lwjgl_core_version: String,
     pub natives_dir: String,
     /// 进程内 JVM 的临时目录（`<game>/tmp`）。那颗 Termux JVM 把 `java.io.tmpdir` 默认成
     /// `/data/data/com.termux/files/usr/tmp`，机上没装 Termux 时那个目录不存在，JNA 解
@@ -2302,6 +2434,14 @@ pub(crate) fn plan_android(ctx: &LaunchContext) -> Result<AndroidPlan, String> {
     for library in libraries {
         if !rules_allow(&library.rules, &features) {
             continue;
+        }
+        // 版本 JSON 自己会点名用哪一代 LWJGL，记下来给 core 组件包用（判据见
+        // `lwjgl_core_component_needed`）。取 rules 放行之后、natives 分类器之前那一条坐标。
+        if plan.lwjgl_core_version.is_empty()
+            && artifact_token(&library.name.to_lowercase()) == "lwjgl"
+        {
+            plan.lwjgl_core_version =
+                version_after_lwjgl(&library.name).unwrap_or_default().to_string();
         }
         if let Some(artifact) = library_artifact(&library, None) {
             let relative = artifact
@@ -3275,6 +3415,88 @@ const VERIFIED_2641_PRECHECK: &[&str] = &[
     }
 
     #[test]
+    fn lwjgl_core_component_only_for_cross_version_generations() {
+        // APK 里那份就是 3.4.3 编的，版本号对得上就别再下一遍（`-mojang` 是 fork 的构建标记，
+        // 上游源码树里没这个名字，所以它算同一个版本段）。
+        assert!(!lwjgl_core_component_needed("3.4.3"));
+        assert!(!lwjgl_core_component_needed("3.4.3-mojang"));
+        // 逐名实测里每一档都比对照多缺一截，都得现取：3.4.1 缺 4 颗 JNI.invoke*，
+        // 3.3.x 缺 40–46 颗 core + 6 颗 stb，3.1.6 的 opengl 缺 1,162 颗。
+        for need in ["3.4.1", "3.3.1", "3.3.2", "3.3.3", "3.2.2", "3.1.6"] {
+            assert!(lwjgl_core_component_needed(need), "{need} 该取组件包");
+        }
+        // LWJGL 2 那一代的坐标也叫 `lwjgl`（1.7.10 是 2.9.1），但组件包通道只编 LWJGL 3，
+        // 认出去就是下一条永远 404 的 URL。
+        for no in ["", "2.9.1", "2.9.4-nightly-20150209", "?", "lwjgl", "3", "3.3.1/../evil"] {
+            assert!(!lwjgl_core_component_needed(no), "{no} 不该取组件包");
+            assert!(android_lwjgl_core_candidates(no, "arm64-v8a").is_empty());
+        }
+    }
+
+    #[test]
+    fn lwjgl_core_component_urls_and_stamp_are_version_scoped() {
+        let urls = android_lwjgl_core_candidates("3.3.1", "arm64-v8a");
+        assert_eq!(urls.len(), 2, "快源在前、自家分发站兜底，和 gl4es 同一顺序");
+        assert!(urls[0].starts_with("https://gitee.com/"), "{}", urls[0]);
+        for url in &urls {
+            assert!(url.ends_with("aurora-lwjglcore-3.3.1-arm64-v8a.zip"), "{url}");
+        }
+        // stamp 带版本号：同一个实例升到别的 MC 版本时，旧 stamp 不能让它以为已经就位。
+        assert_eq!(
+            lwjgl_core_stamp_name("3.3.1", "arm64-v8a"),
+            ".aurora-lwjglcore-3.3.1-arm64-v8a.json"
+        );
+        assert_ne!(
+            lwjgl_core_stamp_name("3.3.1", "arm64-v8a"),
+            lwjgl_core_stamp_name("3.2.2", "arm64-v8a")
+        );
+        // 组件包顶掉的正是随 APK 复制的那三颗，第四颗 vma 不在这张表里（它跟着 VMA 而不是 JNI 面）。
+        assert_eq!(
+            LWJGL_CORE_COMPONENT_LIBS,
+            ["liblwjgl.so", "liblwjgl_opengl.so", "liblwjgl_stb.so"]
+        );
+        assert!(!LWJGL_CORE_COMPONENT_LIBS.contains(&"liblwjgl_vma.so"));
+        let face = android_native_face(
+            crate::android_renderer::WindowBackend::from_jars(V2641.iter().copied()),
+            V2641.iter().copied(),
+        );
+        for name in LWJGL_CORE_COMPONENT_LIBS {
+            assert!(face.bundled.contains(name), "{name} 不在随 APK 复制的名单里");
+        }
+    }
+
+    #[test]
+    fn lwjgl_core_component_ready_needs_the_matching_stamp() {
+        // 目录不存在 → 一律没就位；这一步是 `boot_android` 跳过 APK 复制的唯一依据，
+        // 判错方向的话组件包白下一遍，真机看到的还是 3.4.3 那颗。
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-lwjglcore-stamp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        assert!(!android_lwjgl_core_ready(&dir, "arm64-v8a", "3.3.1"));
+        assert!(!android_lwjgl_core_ready(&dir, "arm64-v8a", "2.9.1"));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 只有 stamp 没有实体文件也不算就位（`component_already_ready` 逐颗看大小）。
+        std::fs::write(
+            dir.join(lwjgl_core_stamp_name("3.3.1", "arm64-v8a")),
+            r#"{"abi":"arm64-v8a","files":[{"name":"liblwjgl.so","size":999999,"sha256":"x"}]}"#,
+        )
+        .unwrap();
+        assert!(
+            !android_lwjgl_core_ready(&dir, "arm64-v8a", "3.3.1"),
+            "缺文件的 stamp 不该让启动器跳过 APK 那一份"
+        );
+        // 齐了才算就位：写一颗对得上大小的文件进去。
+        std::fs::write(dir.join("liblwjgl.so"), vec![0u8; 999_999]).unwrap();
+        assert!(android_lwjgl_core_ready(&dir, "arm64-v8a", "3.3.1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn artifact_token_reads_both_shapes() {
         // 缺库清单里是 maven 坐标，classpath 里是文件名，两种都要认。
         assert_eq!(artifact_token("org.lwjgl:lwjgl-opengl:3.4.1"), "lwjgl-opengl");
@@ -4080,6 +4302,10 @@ const VERIFIED_2641_PRECHECK: &[&str] = &[
             .any(|name| name.starts_with("26.4.1.jar（原版客户端）")));
         // Mojang 没提供 android 原生包，只能退到 linux 并把它记成缺口。
         assert_eq!(plan.natives_key, "linux");
+        // core 组件包的判据从这里来：jar 在不在磁盘上都得读到版本号（缺的那颗稍后才补），
+        // 而 `3.4.3-mojang` 读出来是「不用取」，别在 26.4.1 上凭空多发一次下载。
+        assert_eq!(plan.lwjgl_core_version, "3.4.3-mojang");
+        assert!(!lwjgl_core_component_needed(&plan.lwjgl_core_version));
         assert!(plan.native_jobs.is_empty());
         assert_eq!(plan.missing_natives, vec!["org.lwjgl:lwjgl:3.4.3-mojang"]);
         assert!(!plan.assets_ready);

@@ -57,8 +57,9 @@ if [ ! -d "$SRC" ]; then
 fi
 
 # liburing 要额外的内核头、UIO.c 要的 process_vm_readv/writev 在 bionic 里根本没有，这两块照旧去掉。
-# libffi 相反，它必须编进来：回调机制在类初始化里就直接调 native 的 FFI_TYPE_DOUBLE()，
+# libffi 相反，带那套绑定的那一代必须编进来：回调机制在类初始化里就直接调 native 的 FFI_TYPE_DOUBLE()，
 # 少了它真机上 MC 会死在 NoClassDefFoundError（test10 现场），实现由同目录的 libffi-pack.sh 供给。
+# 但它是按 tag 现判的（`HAS_LIBFFI`）：3.2.2 / 3.1.6 的树里根本没有 `org_lwjgl_system_libffi_*.c`。
 # opengl 去掉 WGL.c（Windows 专有），stb 全是可移植 C。
 fn_liblwjgl() {
     ls "$SRC"/main/c/*.c
@@ -72,7 +73,16 @@ fn_liblwjgl_stb()    { ls "$ROOT"/stb/src/generated/c/*.c; }
 # 里最干净，也少一次 dlopen 预检。产物是目标文件目录 + 配置头目录，两边共用同一份 ffi.h
 # （FFICIF.c/FFIClosure.c 会把 offsetof/sizeof 交给 Java 侧分配，布局只能有一份）。
 FFI_OUT="${LIBFFI_OUT:-$OUT/libffi}"
-bash "$(dirname "${BASH_SOURCE[0]}")/libffi-pack.sh" "$FFI_OUT" "$SRC"
+# libffi 只在带那套绑定的那一代才编：`org.lwjgl.system.libffi` 的生成码是 3.3 之后才进 core 的，
+# 3.2.2 / 3.1.6 的 generated/c 里没有 `org_lwjgl_system_libffi_*.c`，树里也没有 vendored 头。
+# 按 tag 现判，不按「>= 3.3」写死：判据就是产物里到底有没有那三个绑定。
+HAS_LIBFFI=0
+if ls "$SRC"/generated/c/org_lwjgl_system_libffi_*.c >/dev/null 2>&1; then
+    HAS_LIBFFI=1
+    bash "$(dirname "${BASH_SOURCE[0]}")/libffi-pack.sh" "$FFI_OUT" "$SRC"
+else
+    echo "LWJGL $LWJGL_TAG 的 core 不带 libffi 绑定，跳过 libffi-pack.sh"
+fi
 
 mkdir -p "$OUT"
 for abi in arm64-v8a armeabi-v7a; do
@@ -102,16 +112,27 @@ for abi in arm64-v8a armeabi-v7a; do
             [ $((n % JOBS)) -eq 0 ] && wait
         done
         wait
+        # 编译是后台跑的，`wait` 只带最后那个任务的退出码，所以「少编了几颗」必须由数量兜住。
+        # 3.2.2 那次就是这样蒙过去的：dyncall / X11 那几条 fatal error 之后仍然链出了
+        # liblwjgl.so，只是 java_exports 少了 800 颗——不拦的话到真机上才变成点名报错。
+        made="$(ls -1 "$obj"/*.o 2>/dev/null | wc -l)"
+        [ "$made" -eq "$n" ] || { echo "$stem-$abi：源文件 $n 颗，目标文件只有 $made 颗（上面有编译失败的报错）" >&2; exit 1; }
         # EXTRA_OBJ 里的目标文件单独放一个目录、只在链接时并入，不与本模块的 .o 混名。
         "$CL" "$TRIPLE" -shared -o "$OUT/$stem-$abi.so" "$obj"/*.o ${EXTRA_OBJ[@]+"${EXTRA_OBJ[@]}"} "${link[@]}"
         "$STRIP" "$OUT/$stem-$abi.so"
         rm -rf "$obj"
     }
 
-    [ -n "$(ls -A "$FFI_OUT/ffi-obj-$abi" 2>/dev/null)" ] || { echo "缺 $FFI_OUT/ffi-obj-$abi（libffi-pack.sh 没出目标文件）"; exit 1; }
-    EXTRA_OBJ=("$FFI_OUT"/ffi-obj-"$abi"/*.o)
+    FFI_INC=()
+    if [ "$HAS_LIBFFI" = 1 ]; then
+        [ -n "$(ls -A "$FFI_OUT/ffi-obj-$abi" 2>/dev/null)" ] || { echo "缺 $FFI_OUT/ffi-obj-$abi（libffi-pack.sh 没出目标文件）"; exit 1; }
+        EXTRA_OBJ=("$FFI_OUT"/ffi-obj-"$abi"/*.o)
+        FFI_INC=(-I "$FFI_OUT/ffi-cfg-$abi")
+    else
+        EXTRA_OBJ=()
+    fi
     build liblwjgl \
-        -I "$FFI_OUT/ffi-cfg-$abi" \
+        ${FFI_INC[@]+"${FFI_INC[@]}"} \
         -I "$SRC/main/c/linux/liburing" -I "$SRC/main/c/linux/liburing/include" \
         -- -ldl -llog
     # libffi 的目标文件只喂给 core；opengl/stb 用不到回调机制，接进去只会白胖几十 KiB。
