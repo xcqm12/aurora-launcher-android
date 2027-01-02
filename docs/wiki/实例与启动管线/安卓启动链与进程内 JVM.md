@@ -2833,10 +2833,12 @@ glibc `libshaderc.so`（9,047,672 B）把 glslang 与 SPIRV-Tools 静态链在�
 
 ## 触屏注入层：MC 的事件契约、三条状态通道与可自定义映射
 
-> 代码：`src-tauri/src/android_input.rs`（1,792 行 / 16 个单元测试）与
-> `src-tauri/gen/android/app/src/main/java/com/aurora/launcher/AuroraInputOverlay.kt`（794 行）。
-> 状态：**已通过桌面测试、两档交叉编译与整包出包链路；尚未在真机上验证**（装机被
-> `INSTALL_FAILED_USER_RESTRICTED` 拦下）。按本页口径，没上屏验证过的事实一律标注状态。
+> 代码：`src-tauri/src/android_input.rs`（2,263 行 / 21 个单元测试）与
+> `src-tauri/gen/android/app/src/main/java/com/aurora/launcher/AuroraInputOverlay.kt`（1,785 行）。
+> 状态：**按键层已在真机确认过**——绘制、开界面自动切指针、常驻诊断行都在 25102RKBEC 的截图与
+> logcat 里对过账（见「开合成台 / 背包自动切鼠标指针」那几条回执）。**2027-01-02 新增的布局编辑与
+> 108 键选择器只过了桌面测试、两档交叉编译与 `:app:compileArm64ReleaseKotlin`，尚未真机上屏。**
+> 按本页口径，没上屏验证过的事实一律标注状态。
 
 ### 为什么只能合成鼠标 + 键盘
 
@@ -2890,7 +2892,9 @@ MC 26.4 的 `SDLEventHandler.pollEvents()` 只认这几类事件（`javap -c` �
 Q=20、R=21、T=23，而不是按物理位置猜的 16/17/19；S=22、W=26、E=8、D=7、F=9、C=6、X=27；
 数字 1–9 = 30–38、0 = 39；`RETURN=40 ESC=41 BACKSPACE=42 TAB=43 SPACE=44 MINUS=45 EQUALS=46 SLASH=56`；
 `F1=58 F3=60 F5=62`；方向键 `RIGHT=79 LEFT=80 DOWN=81 UP=82`；修饰键
-`LCTRL=224 LSHIFT=225 LALT=226 LGUI=227 RCTRL=228 RSHIFT=229`。
+`LCTRL=224 LSHIFT=225 LALT=226 LGUI=227 RCTRL=228 RSHIFT=229`；`F1..F12=58..69`、
+编辑区 `INSERT/HOME/PAGEUP/DELETE/END/PAGEDOWN=73..78`、小键盘 `NUMLOCKCLEAR..KP_PERIOD=83..99`、
+`APPLICATION=101`、媒体键 `MUTE/VOLUMEUP/VOLUMEDOWN=127/128/129` 与 `MEDIA_PLAY_PAUSE=271`。
 这一条本轮真踩过：猜值能编过、测试能过一半、真机上「聊天」键静默发到别的键。
 现在 `keymap_roundtrip` 与 `broken_keymap_entries_are_dropped_not_fatal` 两个测试都把
 `sc::Q == 20` 当断言写着，改错就红。
@@ -2908,20 +2912,129 @@ Q=20、R=21、T=23，而不是按物理位置猜的 16/17/19；S=22、W=26、E=8
    键位表是用户能改的，改坏了最多是「这个键没反应」，不该让整份映射失效。
 3. **`nativeSetBinding` 换键时先用旧绑定发一次抬起**。否则那个槽位正按着就换绑定，旧键永远
    卡在下行状态（人物一直往前走的经典成因）。`nativeKeymapApply` 同理，先 `nativeReleaseAll`，
-   并打一行「换映射时松开了 N 个按住的槽位」。
+   并打一行「换映射时松开了 N 个按住的槽位」。删按钮是同一个坑的反方向，见下面
+   `nativeForgetBinding` 那一段。
 
 按住集合是**每次重算**而不是增量维护（`refresh_masks` 从 `held` 重新折算鼠标掩码与修饰键），
 这样任何一条路径漏发 UP 也不会漂移。「屏幕上显示可执行操作」的数据源就是这份目录
-（`catalog_json`：分组、动作、说明、当前绑定、34 个候选项、摇杆占的四条），
+（`catalog_json`：分组、动作、说明、当前绑定、34 个常用候选项、**整张 108 键表与十个分区名**、
+**玩家自定义按钮那一列**、摇杆占的四条），
 Kotlin 侧渲染它，所以面板写着什么键，按下去发出去的就是什么键。
+
+### 108 键的键位表、布局编辑与自定义按钮
+
+这一节是 2027-01-02 那一轮加上去的：之前面板只有 34 项下拉、键帽位置全写死、玩家不能加按钮。
+**分工没变**——键的语义、id 规则、覆盖表与目录 JSON 在 Rust（`cargo test` 测得到），几何与控件在
+Kotlin（SharedPreferences 存盘，gradle 编译门兜着），中间只有 JNI 一条通道。
+
+#### 键位表是一份数据，不是控件里的一串字
+
+`android_input.rs` 里的 `KEYBOARD: &[KeyCap]` 有 108 条 `{code, name, zone}`，`zone` 就是物理分区名：
+
+| 分区 | 颗数 | 内容（括号里是 SDL3 的 scancode） |
+| --- | --- | --- |
+| 功能键 | 16 | `Esc`=41、`F1..F12`=58–69、`打印/滚动锁/暂停`=70/71/72 |
+| 主键·数字行 | 14 | `` ` ``=53、`1..9`=30–38、`0`=39、`-`=45、`=`=46、`退格`=42 |
+| 主键·上排 | 14 | `Tab`=43、`Q..P`、`[`=47、`]`=48、`\`=49 |
+| 主键·中排 | 13 | `大写锁`=57、`A..L`、`;`=51、`'`=52、`回车`=40 |
+| 主键·下排 | 12 | 左右 `Shift`=225/229、`Z..M`、`,`=54、`.`=55、`/`=56 |
+| 主键·底排 | 8 | 左右 `Ctrl`=224/228、左右 `Win`=227/231、左右 `Alt`=226/230、`空格`=44、`菜单键`=101 |
+| 编辑键 | 6 | `插入/Home/PgUp/删除/End/PgDn`=73–78 |
+| 方向键 | 4 | `上/左/下/右`=82/80/81/79 |
+| 小键盘 | 17 | `Num 锁`=83、`除 × − + 数字回车`=84–88、`7..0` 与 `.`=89–99 |
+| 媒体键 | 4 | `静音/音量+/音量−`=127/128/129、`播放/暂停`=271 |
+
+```text
+面板里就是照这个顺序一排一排摆，每排横向滚动：
+
+  功能键      Esc  F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12  打印  滚动锁  暂停键     16
+  主键·数字行   `  1 2 3 4 5 6 7 8 9 0  -  =  退格                                  14
+  主键·上排     Tab  Q W E R T Y U I O P  [  ]  \                                   14
+  主键·中排     大写锁  A S D F G H J K L  ;  '  回车                                13
+  主键·下排     左 Shift  Z X C V B N M  ,  .  /  右 Shift                          12
+  主键·底排     左 Ctrl  左 Win  左 Alt  空格  右 Alt  右 Win  菜单键  右 Ctrl         8
+  编辑键      插入  Home  PgUp  删除  End  PgDn                                     6
+  方向键      上  左  下  右                                                        4
+  小键盘      Num 锁  除  ×  −  ＋  数字回车  7 8 9  4 5 6  1 2 3  0  .              17
+  媒体键      静音  音量 +  音量 −  播放/暂停                                        4
+                                                                        合计 = 108
+```
+
+颗数（108）、scancode 唯一性、十个分区齐全、以及「34 条常用候选在表里同名存在」全是断言
+（`keyboard_table_is_a_complete_108_key_board`）。为什么要这张表：光在文案里写一句「参考 108 键的键盘」
+而没有数据在后面钉着，就和「键帽写着 E、按下去发别的键」是同一类错误——编译过、看着对、真机上不对。
+主键盘的 1 与小键盘的 1 是两颗不同的 scancode（30 与 89），《Minecraft》也分开认
+（`INPUT_K_1` / `INPUT_K_KP_1`），所以断言里专门有一条 `assert_ne!(sc::ONE, sc::KP_1)`，两排不许合并。
+媒体键那四颗编号超出 255，走的是 `keycode_of` 里 `SDLK_SCANCODE_MASK` 那一支——它们以前进不了候选表，
+现在绑得出去，也是这条断言（`KEYBOARD.iter().any(|k| k.code > 255)`）在看着。
+
+`catalog_json` 因此多带三个字段：`keyboard`（108 条）、`zones`（十个分区名，同时就是渲染顺序）、
+`custom`（玩家自己加的按钮，`{id, kind, code, name}`）。Kotlin 侧按 `zones` 逐排渲染
+`HorizontalScrollView`；鼠标键单列一排——它的 `code` 与 scancode 不在同一命名空间，`kind` 也不同
+（`key` / `button` 到 JNI 才折成 0 / 1）。
+
+#### 布局编辑：几何按「占安全区的比例」存
+
+`Spec{id, text, cx, cy, w, h, stick}` 说的是一颗按钮**长在哪儿、多大**，四个数都是 0..1 的比例，
+分别相对安全区（insets 之内）的宽与高。**不存像素**，所以转屏、换分辨率、改缩放都不会把它留在屏外：
+
+```text
+  x_像素   = safeL + cx * (safeR - safeL)          （再交给 place() 夹一次，越界就往回挪）
+  宽_像素  = w * (safeR - safeL) * uiScale
+```
+
+- 编辑态下 `onTouchEvent` 整层接管，触摸不再折算成按键，所以摆布局期间游戏里一颗键都发不出去；
+  `enterEdit()` 开头先 `releaseAll()`，免得带着「正按着 W」进编辑。
+- 第一下选中（露出右上角 × 与右下角把手），第二下换键；拖中心 = 挪位置，拖右下角 = 绕中心缩放
+  （半径取手指到中心的距离，下限 30 px 免得按一下就缩没）。
+- 「＋新增」先起名、再从同一张键表挑键，**挑中键才 `placeCustom()` 落进比例表**；取消或按返回键
+  只把 `pendingAdd` 清掉，不会留下一颗按了没反应的死键。
+- 摇杆不是一个 `Slot`，所以在比例表里占一条自己的 id `__stick`（`w` 存直径），可挪可缩可删；
+  删掉之后 `layoutFromSpecs` 会把 `stickR` 归零，`inStick` / `moveStick` 都跟着判死，不然旧圈还留在
+  原地吃掉本该给视角的触摸。
+- `NO_BIND_IDS = {fly, wheel_up, wheel_down}` 不参与换键，只挪位置和改大小——这三颗发的是自家逻辑
+  （连点两下跳跃 / 直接发滚轮事件），《Minecraft》里没有对应的键。点它会弹一句说明，不是静默无反应。
+- **没编辑过的设备一个像素都不变**：`layout()` 只在 `specsOf(mode)` 有内容（内存或存档）时才走比例表，
+  否则原样走那套逐颗写死的出厂几何；存档 JSON 读坏或空表也只当「没有存档」，退回出厂几何。
+- 切模式（含开界面自动切档）会先 `exitEdit()` 落盘退出——不然玩家正在拖的键帽会被另一套布局换掉，
+  松手时写进的是另一模式的比例表。
+
+#### `cu-` 自定义按钮：加一种按钮，不加一条通道
+
+Rust 侧 `CUSTOM_PREFIX = "cu-"` + `is_custom_id()`（前缀之后 1..24 字节 `[a-z0-9-_]`）认得它。覆盖表
+类型从 `BTreeMap<&'static str, Binding>` 换成 `KeyMap = BTreeMap<String, Binding>`，配 `resolve_binding(map, id)`：
+**有覆盖吃覆盖，没覆盖吃内置默认，`cu-*` 没绑过就是 `None`**。于是 `nativeAction` 返回 false 并记一行
+「按钮 X 还没绑任何键」，而不是随便挑一颗发出去。`parse_keymap` 对 `cu-*` 无条件保留、对其他未知 id
+一律丢弃，所以手改存档塞进来的死键活不下来（`custom_button_ids_round_trip_through_the_archive` 测的就是这一圈）。
+
+代价只有一个新 JNI 入口 `nativeForgetBinding(id)`（第 18 个）：删按钮必须**先按当前绑定补发一次抬起、
+再摘掉覆盖项**。顺序反过来就是「id 先没了、松键时按 id 查不到绑定」，那一键永远卡在下行状态——
+和上面第 3 条设计约束是同一个坑的两个方向。
+
+「内置键位全部恢复默认」也不再一键清空整张覆盖表：Kotlin 侧先把 `cu-*` 摘出来、`nativeKeymapApply`
+只交这份，玩家的按钮不会被打成死键。
+
+#### 参考与归属
+
+键表本身取自 SDL3 tag `4efb4a0` 的公开头文件 `SDL_scancode.h`（zlib）——那是 HID usage 顺序的事实表，
+`MUTE/VOLUMEUP/VOLUMEDOWN = 127/128/129`、`MEDIA_PLAY_PAUSE = 271`、`APPLICATION = 101` 逐条对着抄的编号；
+`SDLEventHandler.pollEvents()` 的分派表仍然只来自 `javap -c` 的只读分析。「选中—拖拽—换键」这个交互形状
+是这类布局编辑器的通行做法，但键表、比例存盘、`cu-` id 规则、JNI 契约与全部实现都是本仓库自己写的
+（MIT），没有从 FCL / Zalith / Amethyst / Pojav 任何一份源码里搬过一行。
+
+**验证状态**：桌面 21 项 `android_input` 用例全绿、两档交叉编译 0 退出、`:app:compileArm64ReleaseKotlin`
+BUILD SUCCESSFUL；**布局编辑与键位表本身还没在真机上屏**，按本页口径这条不算完成。判据也写死在这里：
+进「布局编辑」能选中、能拖、能改大小、能删、新增的按钮按下去真的发出它绑的那颗键，
+并且 logcat 里 `aurora-input` 打出「已新增自定义按钮 …」「布局已存盘：操作模式 N 个元素」那两行。
 
 ### 验证口径
 
 ```bash
 cd src-tauri
-cargo test --offline --lib android_input   # 16 个测试，桌面就能跑（事件布局 cfg 只在 64 位断言）
+cargo test --offline --lib android_input   # 21 个测试，桌面就能跑（事件布局 cfg 只在 64 位断言）
 cargo check --offline --target aarch64-linux-android --lib
 cargo check --offline --target armv7-linux-androideabi --lib   # 32 位那遍才是真门
+cd gen/android && ./gradlew --offline :app:compileArm64ReleaseKotlin   # 布局编辑与键位表在 Kotlin 侧
 ```
 
 把语义放在 Rust 正是为了让 `cargo test` 覆盖得到：桌面 `cargo check` 默认根本不编译

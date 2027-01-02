@@ -327,17 +327,34 @@ pub fn keycode_of(scancode: u16) -> u32 {
 /// `SDL_Scancode` 里我们用到的那些，数值全抄自 `SDL_scancode.h`（`SDL_SCANCODE_1 = 30` 这种
 /// 名字在别的 SDL3 快照里叫 `SDL_SCANCODE_KEY_1`，所以数值只能从钉死的那份头文件里取）。
 pub mod sc {
+    // 数值全抄自钉死的那份 `SDL_scancode.h`，分段顺序就是物理键盘的分段顺序——
+    // 下面的 `KEYBOARD` 那张 108 键表按同样的顺序排，两处要能一行一行对照。
+    // 主键区字母（HID 使用表按字母序：A=4 .. Z=29，所以 Q 是 20 不是 16）。
     pub const A: u16 = 4;
+    pub const B: u16 = 5;
     pub const C: u16 = 6;
     pub const D: u16 = 7;
     pub const E: u16 = 8;
     pub const F: u16 = 9;
+    pub const G: u16 = 10;
+    pub const H: u16 = 11;
+    pub const I: u16 = 12;
+    pub const J: u16 = 13;
+    pub const K: u16 = 14;
+    pub const L: u16 = 15;
+    pub const M: u16 = 16;
+    pub const N: u16 = 17;
+    pub const O: u16 = 18;
+    pub const P: u16 = 19;
     pub const Q: u16 = 20;
     pub const R: u16 = 21;
     pub const S: u16 = 22;
     pub const T: u16 = 23;
+    pub const U: u16 = 24;
+    pub const V: u16 = 25;
     pub const W: u16 = 26;
     pub const X: u16 = 27;
+    pub const Y: u16 = 28;
     pub const Z: u16 = 29;
     pub const ONE: u16 = 30;
     pub const TWO: u16 = 31;
@@ -356,21 +373,74 @@ pub mod sc {
     pub const BACKSPACE: u16 = 42;
     pub const TAB: u16 = 43;
     pub const SPACE: u16 = 44;
-    /// `/`——聊天框里输指令就是它（`SDL_SCANCODE_SLASH = 56`，keycode 走 ASCII 0x2f）。
     pub const MINUS: u16 = 45;
     pub const EQUALS: u16 = 46;
+    pub const LEFTBRACKET: u16 = 47;
+    pub const RIGHTBRACKET: u16 = 48;
+    pub const BACKSLASH: u16 = 49;
+    pub const SEMICOLON: u16 = 51;
+    pub const APOSTROPHE: u16 = 52;
+    pub const GRAVE: u16 = 53;
+    pub const COMMA: u16 = 54;
+    pub const PERIOD: u16 = 55;
+    /// `/`——聊天框里输指令就是它（`SDL_SCANCODE_SLASH = 56`，keycode 走 ASCII 0x2f）。
     pub const SLASH: u16 = 56;
+    pub const CAPSLOCK: u16 = 57;
+    pub const F1: u16 = 58;
+    pub const F2: u16 = 59;
     pub const F3: u16 = 60;
+    pub const F4: u16 = 61;
     pub const F5: u16 = 62;
+    pub const F6: u16 = 63;
+    pub const F7: u16 = 64;
+    pub const F8: u16 = 65;
+    pub const F9: u16 = 66;
+    pub const F10: u16 = 67;
+    pub const F11: u16 = 68;
+    pub const F12: u16 = 69;
+    pub const PRINTSCREEN: u16 = 70;
+    pub const SCROLLLOCK: u16 = 71;
+    pub const PAUSE: u16 = 72;
+    pub const INSERT: u16 = 73;
+    pub const HOME: u16 = 74;
+    pub const PAGEUP: u16 = 75;
+    pub const DELETE: u16 = 76;
+    pub const END: u16 = 77;
+    pub const PAGEDOWN: u16 = 78;
     pub const RIGHT: u16 = 79;
     pub const LEFT: u16 = 80;
     pub const DOWN: u16 = 81;
     pub const UP: u16 = 82;
+    pub const NUMLOCKCLEAR: u16 = 83;
+    pub const KP_DIVIDE: u16 = 84;
+    pub const KP_MULTIPLY: u16 = 85;
+    pub const KP_MINUS: u16 = 86;
+    pub const KP_PLUS: u16 = 87;
+    pub const KP_ENTER: u16 = 88;
+    pub const KP_1: u16 = 89;
+    pub const KP_2: u16 = 90;
+    pub const KP_3: u16 = 91;
+    pub const KP_4: u16 = 92;
+    pub const KP_5: u16 = 93;
+    pub const KP_6: u16 = 94;
+    pub const KP_7: u16 = 95;
+    pub const KP_8: u16 = 96;
+    pub const KP_9: u16 = 97;
+    pub const KP_0: u16 = 98;
+    pub const KP_PERIOD: u16 = 99;
+    pub const APPLICATION: u16 = 101;
+    pub const MUTE: u16 = 127;
+    pub const VOLUMEUP: u16 = 128;
+    pub const VOLUMEDOWN: u16 = 129;
     pub const LCTRL: u16 = 224;
     pub const LSHIFT: u16 = 225;
     pub const LALT: u16 = 226;
+    pub const LGUI: u16 = 227;
     pub const RCTRL: u16 = 228;
     pub const RSHIFT: u16 = 229;
+    pub const RALT: u16 = 230;
+    pub const RGUI: u16 = 231;
+    pub const MEDIA_PLAY_PAUSE: u16 = 271;
 }
 
 // ---------------------------------------------------------------------------
@@ -525,10 +595,184 @@ pub const KEY_OPTIONS: &[(u16, &str)] = &[
     (sc::F3, "F3"), (sc::F5, "F5"),
 ];
 
-/// scancode → 显示名。不在表里的字母/数字也能显示，因为 HID 使用表里那两段是连续的。
+/// 键盘上的一颗键。`zone` 是它在物理键盘上的分区名——选择器按分区成行渲染，
+/// 所以手机上那一页摆出来的就是一把键盘，而不是 108 个平铺的字符。
+pub struct KeyCap {
+    pub code: u16,
+    pub name: &'static str,
+    pub zone: &'static str,
+}
+
+/// 一把 108 键键盘，就是市面上「104 + 4 多媒体」那个规格：功能键 16（Esc + F1..F12 + 截屏/滚动锁/暂停锁）、
+/// 主键区 61（含 `~ 那个键的底行）、编辑键 6、方向键 4、小键盘 17，再加 4 颗 SDL3 有独立 scancode
+/// 的媒体键（静音/音量 +/音量 -/播放暂停）。`cargo test` 钉住总数、唯一性，以及
+/// 「常用候选 `KEY_OPTIONS` 是这张表的子集且同名」——两处分叉的话，面板写 E、键帽发别的。
+///
+/// 小键盘的数字与主键盘的数字是**不同 scancode**（`KP_1 = 89` 而 `_1 = 30`），MC 的
+/// `InputConstants.Key.INPUT_K_KP_1` 也分开认，所以这两段必须都留着，不能只留一份名字。
+pub const KEYBOARD: &[KeyCap] = &[
+    // 功能键：Esc + F1..F12 + 右上三颗。MC 里真用得上的就 F3（调试屏）/F5（视角）/Esc（暂停）。
+    KeyCap { code: sc::ESCAPE, name: "Esc", zone: "功能键" },
+    KeyCap { code: sc::F1, name: "F1", zone: "功能键" },
+    KeyCap { code: sc::F2, name: "F2", zone: "功能键" },
+    KeyCap { code: sc::F3, name: "F3", zone: "功能键" },
+    KeyCap { code: sc::F4, name: "F4", zone: "功能键" },
+    KeyCap { code: sc::F5, name: "F5", zone: "功能键" },
+    KeyCap { code: sc::F6, name: "F6", zone: "功能键" },
+    KeyCap { code: sc::F7, name: "F7", zone: "功能键" },
+    KeyCap { code: sc::F8, name: "F8", zone: "功能键" },
+    KeyCap { code: sc::F9, name: "F9", zone: "功能键" },
+    KeyCap { code: sc::F10, name: "F10", zone: "功能键" },
+    KeyCap { code: sc::F11, name: "F11", zone: "功能键" },
+    KeyCap { code: sc::F12, name: "F12", zone: "功能键" },
+    KeyCap { code: sc::PRINTSCREEN, name: "截屏", zone: "功能键" },
+    KeyCap { code: sc::SCROLLLOCK, name: "滚动锁", zone: "功能键" },
+    KeyCap { code: sc::PAUSE, name: "暂停锁", zone: "功能键" },
+    // 主键区四排 + 底排。数字行末尾带退格，上排带 Tab 与方括号，中排带大写锁与回车。
+    KeyCap { code: sc::GRAVE, name: "`", zone: "主键·数字行" },
+    KeyCap { code: sc::ONE, name: "1", zone: "主键·数字行" },
+    KeyCap { code: sc::TWO, name: "2", zone: "主键·数字行" },
+    KeyCap { code: sc::THREE, name: "3", zone: "主键·数字行" },
+    KeyCap { code: sc::FOUR, name: "4", zone: "主键·数字行" },
+    KeyCap { code: sc::FIVE, name: "5", zone: "主键·数字行" },
+    KeyCap { code: sc::SIX, name: "6", zone: "主键·数字行" },
+    KeyCap { code: sc::SEVEN, name: "7", zone: "主键·数字行" },
+    KeyCap { code: sc::EIGHT, name: "8", zone: "主键·数字行" },
+    KeyCap { code: sc::NINE, name: "9", zone: "主键·数字行" },
+    KeyCap { code: sc::ZERO, name: "0", zone: "主键·数字行" },
+    KeyCap { code: sc::MINUS, name: "-", zone: "主键·数字行" },
+    KeyCap { code: sc::EQUALS, name: "=", zone: "主键·数字行" },
+    KeyCap { code: sc::BACKSPACE, name: "退格", zone: "主键·数字行" },
+    KeyCap { code: sc::TAB, name: "Tab", zone: "主键·上排" },
+    KeyCap { code: sc::Q, name: "Q", zone: "主键·上排" },
+    KeyCap { code: sc::W, name: "W", zone: "主键·上排" },
+    KeyCap { code: sc::E, name: "E", zone: "主键·上排" },
+    KeyCap { code: sc::R, name: "R", zone: "主键·上排" },
+    KeyCap { code: sc::T, name: "T", zone: "主键·上排" },
+    KeyCap { code: sc::Y, name: "Y", zone: "主键·上排" },
+    KeyCap { code: sc::U, name: "U", zone: "主键·上排" },
+    KeyCap { code: sc::I, name: "I", zone: "主键·上排" },
+    KeyCap { code: sc::O, name: "O", zone: "主键·上排" },
+    KeyCap { code: sc::P, name: "P", zone: "主键·上排" },
+    KeyCap { code: sc::LEFTBRACKET, name: "[", zone: "主键·上排" },
+    KeyCap { code: sc::RIGHTBRACKET, name: "]", zone: "主键·上排" },
+    KeyCap { code: sc::BACKSLASH, name: "\\", zone: "主键·上排" },
+    KeyCap { code: sc::CAPSLOCK, name: "大写锁", zone: "主键·中排" },
+    KeyCap { code: sc::A, name: "A", zone: "主键·中排" },
+    KeyCap { code: sc::S, name: "S", zone: "主键·中排" },
+    KeyCap { code: sc::D, name: "D", zone: "主键·中排" },
+    KeyCap { code: sc::F, name: "F", zone: "主键·中排" },
+    KeyCap { code: sc::G, name: "G", zone: "主键·中排" },
+    KeyCap { code: sc::H, name: "H", zone: "主键·中排" },
+    KeyCap { code: sc::J, name: "J", zone: "主键·中排" },
+    KeyCap { code: sc::K, name: "K", zone: "主键·中排" },
+    KeyCap { code: sc::L, name: "L", zone: "主键·中排" },
+    KeyCap { code: sc::SEMICOLON, name: ";", zone: "主键·中排" },
+    KeyCap { code: sc::APOSTROPHE, name: "'", zone: "主键·中排" },
+    KeyCap { code: sc::RETURN, name: "回车", zone: "主键·中排" },
+    KeyCap { code: sc::LSHIFT, name: "左 Shift", zone: "主键·下排" },
+    KeyCap { code: sc::Z, name: "Z", zone: "主键·下排" },
+    KeyCap { code: sc::X, name: "X", zone: "主键·下排" },
+    KeyCap { code: sc::C, name: "C", zone: "主键·下排" },
+    KeyCap { code: sc::V, name: "V", zone: "主键·下排" },
+    KeyCap { code: sc::B, name: "B", zone: "主键·下排" },
+    KeyCap { code: sc::N, name: "N", zone: "主键·下排" },
+    KeyCap { code: sc::M, name: "M", zone: "主键·下排" },
+    KeyCap { code: sc::COMMA, name: ",", zone: "主键·下排" },
+    KeyCap { code: sc::PERIOD, name: ".", zone: "主键·下排" },
+    KeyCap { code: sc::SLASH, name: "/", zone: "主键·下排" },
+    KeyCap { code: sc::RSHIFT, name: "右 Shift", zone: "主键·下排" },
+    KeyCap { code: sc::LCTRL, name: "左 Ctrl", zone: "主键·底排" },
+    KeyCap { code: sc::LGUI, name: "左 Win", zone: "主键·底排" },
+    KeyCap { code: sc::LALT, name: "左 Alt", zone: "主键·底排" },
+    KeyCap { code: sc::SPACE, name: "空格", zone: "主键·底排" },
+    KeyCap { code: sc::RALT, name: "右 Alt", zone: "主键·底排" },
+    KeyCap { code: sc::RGUI, name: "右 Win", zone: "主键·底排" },
+    KeyCap { code: sc::APPLICATION, name: "菜单", zone: "主键·底排" },
+    KeyCap { code: sc::RCTRL, name: "右 Ctrl", zone: "主键·底排" },
+    // 编辑键区六颗。
+    KeyCap { code: sc::INSERT, name: "插入", zone: "编辑键" },
+    KeyCap { code: sc::HOME, name: "Home", zone: "编辑键" },
+    KeyCap { code: sc::PAGEUP, name: "PgUp", zone: "编辑键" },
+    KeyCap { code: sc::DELETE, name: "删除", zone: "编辑键" },
+    KeyCap { code: sc::END, name: "End", zone: "编辑键" },
+    KeyCap { code: sc::PAGEDOWN, name: "PgDn", zone: "编辑键" },
+    // 方向键按「上在下左」的物理顺序，不是代码顺序。
+    KeyCap { code: sc::UP, name: "↑", zone: "方向键" },
+    KeyCap { code: sc::LEFT, name: "←", zone: "方向键" },
+    KeyCap { code: sc::DOWN, name: "↓", zone: "方向键" },
+    KeyCap { code: sc::RIGHT, name: "→", zone: "方向键" },
+    // 小键盘：NumLock 与四则运算 + 十六颗数字/小数点。数字都冠上「数字」前缀，
+    // 免得键帽上两个「1」分不清发的是哪颗 scancode。
+    KeyCap { code: sc::NUMLOCKCLEAR, name: "Num 锁", zone: "小键盘" },
+    KeyCap { code: sc::KP_DIVIDE, name: "数字 ÷", zone: "小键盘" },
+    KeyCap { code: sc::KP_MULTIPLY, name: "数字 ×", zone: "小键盘" },
+    KeyCap { code: sc::KP_MINUS, name: "数字 -", zone: "小键盘" },
+    KeyCap { code: sc::KP_PLUS, name: "数字 +", zone: "小键盘" },
+    KeyCap { code: sc::KP_ENTER, name: "数字回车", zone: "小键盘" },
+    KeyCap { code: sc::KP_7, name: "数字 7", zone: "小键盘" },
+    KeyCap { code: sc::KP_8, name: "数字 8", zone: "小键盘" },
+    KeyCap { code: sc::KP_9, name: "数字 9", zone: "小键盘" },
+    KeyCap { code: sc::KP_4, name: "数字 4", zone: "小键盘" },
+    KeyCap { code: sc::KP_5, name: "数字 5", zone: "小键盘" },
+    KeyCap { code: sc::KP_6, name: "数字 6", zone: "小键盘" },
+    KeyCap { code: sc::KP_1, name: "数字 1", zone: "小键盘" },
+    KeyCap { code: sc::KP_2, name: "数字 2", zone: "小键盘" },
+    KeyCap { code: sc::KP_3, name: "数字 3", zone: "小键盘" },
+    KeyCap { code: sc::KP_0, name: "数字 0", zone: "小键盘" },
+    KeyCap { code: sc::KP_PERIOD, name: "数字 .", zone: "小键盘" },
+    // 媒体键：108 键键盘比 104 多出来的那四颗。注意 271 超出 255，`parse_keymap` 的
+    // 合法区间 1..768 与 `Binding::Key(u16)` 都接得住，`keycode_of` 走 0x40000000 兜底。
+    KeyCap { code: sc::MUTE, name: "静音", zone: "媒体键" },
+    KeyCap { code: sc::VOLUMEUP, name: "音量 +", zone: "媒体键" },
+    KeyCap { code: sc::VOLUMEDOWN, name: "音量 -", zone: "媒体键" },
+    KeyCap { code: sc::MEDIA_PLAY_PAUSE, name: "播放/暂停", zone: "媒体键" },
+];
+
+/// 分区名，按表中出现顺序去重；选择器一个分区一行。
+pub fn keyboard_zones() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for cap in KEYBOARD {
+        if !out.contains(&cap.zone) {
+            out.push(cap.zone);
+        }
+    }
+    out
+}
+
+/// 自定义按钮的 id 前缀。Kotlin 那边新建的按钮都叫 `cu-xxx`，这条前缀是两侧唯一的约定：
+/// 有它才允许「目录里没有也能绑定/发事件」，没有它又不在目录里就是打错的键位，照旧丢掉。
+pub const CUSTOM_PREFIX: &str = "cu-";
+
+/// 是不是一个合法的自定义按钮 id。字符集卡死在小写字母/数字/`-`/`_`、后缀 1..=24 位，
+/// 因为它会原样进 JSON 的键名、进 logcat，也会进 `held` 列表被反复比较。
+pub fn is_custom_id(id: &str) -> bool {
+    match id.strip_prefix(CUSTOM_PREFIX) {
+        Some(rest) if (1..=24).contains(&rest.len()) => rest.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+        }),
+        _ => false,
+    }
+}
+
+/// 映射表（存档与运行时共用一份形状）。键是动作 id，也可以是自定义按钮的 `cu-xxx`。
+pub type KeyMap = BTreeMap<String, Binding>;
+
+/// 某个 id 现在**实际发出去**的绑定。自定义按钮没有默认值可退，没绑过就是 `None`——
+/// 这时候上层发事件的地方会直接返回 false，而不是随便挑一个键。
+pub fn resolve_binding(map: &KeyMap, id: &str) -> Option<Binding> {
+    if let Some(b) = map.get(id) {
+        return Some(*b);
+    }
+    find_action(id).map(|a| a.default)
+}
+
+
+/// scancode → 显示名。先查这把 108 键的表（`KEY_OPTIONS` 是它的子集），
+/// 表外的字母/数字仍然能显示，因为 HID 使用表里那两段是连续的。
 pub fn key_name(scancode: u16) -> String {
-    if let Some((_, name)) = KEY_OPTIONS.iter().find(|(c, _)| *c == scancode) {
-        return (*name).to_string();
+    if let Some(cap) = KEYBOARD.iter().find(|k| k.code == scancode) {
+        return cap.name.to_string();
     }
     if (4..=29).contains(&scancode) {
         return ((b'a' + (scancode - 4) as u8) as char).to_uppercase().to_string();
@@ -613,35 +857,37 @@ pub fn stick_target_ids(vec_x: f32, vec_y: f32, dead_zone: f32) -> Vec<&'static 
 }
 
 /// 目标按住集合 vs 当前按住集合，算出要新按下和要松开的（都按 id 顺序稳定，方便日志对账）。
-pub fn press_diff(desired: &[&'static str], held: &[&'static str]) -> (Vec<&'static str>, Vec<&'static str>) {
-    let press: Vec<&'static str> = desired.iter().copied().filter(|d| !held.contains(d)).collect();
-    let release: Vec<&'static str> = held.iter().copied().filter(|h| !desired.contains(h)).collect();
+/// 两个入参各自独立取生命周期：`press` 里的 id 来自 `desired`，`release` 里的来自 `held`。
+/// 合成一个生命周期就没法在调用方拿它去改自己那份按住列表（借用会一直挂着）。
+pub fn press_diff<'a, 'b>(desired: &[&'a str], held: &[&'b str]) -> (Vec<&'a str>, Vec<&'b str>) {
+    let press: Vec<&'a str> = desired.iter().copied().filter(|d| !held.contains(d)).collect();
+    let release: Vec<&'b str> = held.iter().copied().filter(|h| !desired.contains(h)).collect();
     (press, release)
 }
 
-/// 默认映射（`overrides` 为空时的生效表）。
-pub fn default_keymap() -> BTreeMap<&'static str, Binding> {
-    ACTIONS.iter().map(|a| (a.id, a.default)).collect()
+/// 默认映射（`overrides` 为空时的生效表）。只含目录里的 27 条——自定义按钮没有默认值。
+pub fn default_keymap() -> KeyMap {
+    ACTIONS.iter().map(|a| (a.id.to_string(), a.default)).collect()
 }
 
-/// 生效映射 = 默认 + 覆盖。
-pub fn effective_keymap(overrides: &BTreeMap<&'static str, Binding>) -> BTreeMap<&'static str, Binding> {
+/// 生效映射 = 默认 + 覆盖。覆盖里的自定义按钮原样带上，面板才列得出它们。
+pub fn effective_keymap(overrides: &KeyMap) -> KeyMap {
     let mut map = default_keymap();
     for (id, b) in overrides {
-        if find_action(id).is_some() {
-            map.insert(id, *b);
+        if find_action(id).is_some() || is_custom_id(id) {
+            map.insert(id.clone(), *b);
         }
     }
     map
 }
 
 /// 存档用的映射：只写和默认不一样的条目，这样默认表改了旧存档也不会把过时的键塞回来。
-pub fn keymap_json(overrides: &BTreeMap<&'static str, Binding>) -> String {
+pub fn keymap_json(overrides: &KeyMap) -> String {
     let obj: serde_json::Map<String, serde_json::Value> = overrides
         .iter()
         .map(|(id, b)| {
             (
-                (*id).to_string(),
+                id.clone(),
                 serde_json::json!({ "kind": b.kind_str(), "code": b.code() }),
             )
         })
@@ -651,13 +897,18 @@ pub fn keymap_json(overrides: &BTreeMap<&'static str, Binding>) -> String {
 
 /// 读存档。认不出的动作名、认不出的 kind、越界的 code 一律丢掉——键位表是用户能改的，
 /// 改坏了最多是「这个键没反应」，不该让整份映射失效。
-pub fn parse_keymap(text: &str) -> BTreeMap<&'static str, Binding> {
-    let mut out = BTreeMap::new();
+pub fn parse_keymap(text: &str) -> KeyMap {
+    let mut out = KeyMap::new();
     let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text) else {
         return out;
     };
     for (name, value) in map {
-        let Some(spec) = find_action(&name) else { continue };
+        // 目录里的动作、或者 `cu-` 打头的自定义按钮，两者之外的一律丢掉：
+        // 打错的动作名不该在存档里住下来，每冷启动一次就白占一条。
+        let spec = find_action(&name);
+        if spec.is_none() && !is_custom_id(&name) {
+            continue;
+        }
         let kind = value.get("kind").and_then(|v| v.as_str()).unwrap_or("");
         let code = value.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
         let binding = match kind {
@@ -665,8 +916,9 @@ pub fn parse_keymap(text: &str) -> BTreeMap<&'static str, Binding> {
             "key" if (1..768).contains(&code) => Binding::Key(code as u16),
             _ => continue,
         };
-        if binding != spec.default {
-            out.insert(spec.id, binding);
+        // 自定义按钮没有「和默认相同就省掉」这一说，绑了什么就必须存什么。
+        if spec.map_or(true, |a| binding != a.default) {
+            out.insert(name, binding);
         }
     }
     out
@@ -674,7 +926,7 @@ pub fn parse_keymap(text: &str) -> BTreeMap<&'static str, Binding> {
 
 /// 「显示可执行操作」的数据源：每个动作一行，带分组、说明、当前绑定与全部候选项。
 /// Kotlin 侧只管渲染这份 JSON，语义都在 Rust，换键逻辑才有 `cargo test` 兜着。
-pub fn catalog_json(overrides: &BTreeMap<&'static str, Binding>) -> String {
+pub fn catalog_json(overrides: &KeyMap) -> String {
     let map = effective_keymap(overrides);
     let options: Vec<serde_json::Value> = MOUSE_OPTIONS
         .iter()
@@ -702,10 +954,31 @@ pub fn catalog_json(overrides: &BTreeMap<&'static str, Binding>) -> String {
             })
         })
         .collect();
+    // 108 键的全表：选择器按 zone 成行渲染，一行就是一排物理键位。
+    let keyboard: Vec<serde_json::Value> = KEYBOARD
+        .iter()
+        .map(|k| serde_json::json!({ "code": i64::from(k.code), "name": k.name, "zone": k.zone }))
+        .collect();
+    // 自定义按钮：目录里没有，但存档里有绑定，面板得单列一段才改得动。
+    let custom: Vec<serde_json::Value> = overrides
+        .iter()
+        .filter(|(id, _)| is_custom_id(id))
+        .map(|(id, b)| {
+            serde_json::json!({
+                "id": id,
+                "kind": b.kind_str(),
+                "code": b.code(),
+                "name": binding_name(*b),
+            })
+        })
+        .collect();
     serde_json::json!({
         "groups": GROUPS,
         "actions": actions,
         "options": options,
+        "keyboard": keyboard,
+        "zones": keyboard_zones(),
+        "custom": custom,
         "stick": STICK_IDS,
     })
     .to_string()
@@ -1068,8 +1341,8 @@ mod imp {
     /// 一旦落到 UI 层就没法用 `cargo test` 兜住了。
     #[derive(Default)]
     struct Runtime {
-        overrides: BTreeMap<&'static str, Binding>,
-        held: Vec<&'static str>,
+        overrides: KeyMap,
+        held: Vec<String>,
         cursor: (f32, f32),
         buttons: u32,
         mods: u16,
@@ -1096,8 +1369,7 @@ mod imp {
         }
 
         fn binding(&self, id: &str) -> Option<Binding> {
-            let spec = find_action(id)?;
-            Some(self.overrides.get(spec.id).copied().unwrap_or(spec.default))
+            resolve_binding(&self.overrides, id)
         }
 
         /// 掩码每次从 `held` 重算，不搞「按下的时候 |= 、松开的时候 &=」——那种写法一旦
@@ -1291,18 +1563,20 @@ mod imp {
         let (_, _, dead, _) = state.tuning();
         let target = stick_target_ids(vec_x, vec_y, dead);
         // 只在四个移动键之间做让位，别的槽位（按住疾跑、背包 Shift）不能被子摇杆回中顺手松开。
-        let held_stick: Vec<&'static str> = state.held.iter().copied().filter(|h| is_stick_id(h)).collect();
-        let (press, release) = press_diff(&target, &held_stick);
+        // 借用只挂在这份本地副本上，不挂 `state.held`——下面循环里要边看边改 `state.held`。
+        let held_stick: Vec<String> = state.held.iter().filter(|h| is_stick_id(h.as_str())).cloned().collect();
+        let held_refs: Vec<&str> = held_stick.iter().map(String::as_str).collect();
+        let (press, release) = press_diff(&target, &held_refs);
         for id in release {
             if let Some(binding) = state.binding(id) {
-                state.held.retain(|h| *h != id);
+                state.held.retain(|h| h.as_str() != id);
                 state.refresh_masks();
                 unsafe { emit(a, &state, binding, false) };
             }
         }
         for id in press {
             if let Some(binding) = state.binding(id) {
-                state.held.push(id);
+                state.held.push(id.to_string());
                 state.refresh_masks();
                 unsafe { emit(a, &state, binding, true) };
             }
@@ -1387,25 +1661,27 @@ mod imp {
             return false;
         };
         let name = value.to_string_lossy().to_string();
-        let Some(spec) = find_action(&name) else {
+        // 目录里的动作，或者玩家自己加的 `cu-xxx` 按钮，两者之外才是真「未知动作」。
+        if find_action(&name).is_none() && !is_custom_id(&name) {
             log(LOG_ERROR, &format!("未知动作 {name}：映射表里没这条，按钮不会有任何反应"));
             return false;
-        };
+        }
         let pressed = down != 0;
         let mut state = lock();
-        let already = state.held.iter().any(|h| *h == spec.id);
+        let already = state.held.iter().any(|h| *h == name);
         if pressed && already {
             // 已经按着：Android 的重绘/双指抢占可能把 down 送两遍，重发一遍 down
             // 会让 MC 的按键数组多写一次 1（无害），但日志会被刷满，所以直接吞掉。
             return true;
         }
-        let Some(binding) = state.binding(spec.id) else {
+        let Some(binding) = state.binding(&name) else {
+            log(LOG_ERROR, &format!("按钮 {name} 还没绑任何键，按下去没东西可发"));
             return false;
         };
         if pressed {
-            state.held.push(spec.id);
+            state.held.push(name.clone());
         } else {
-            state.held.retain(|h| *h != spec.id);
+            state.held.retain(|h| h != &name);
         }
         state.refresh_masks();
         unsafe { emit(a, &state, binding, pressed) }
@@ -1423,7 +1699,7 @@ mod imp {
         let held = std::mem::take(&mut state.held);
         let mut ok = true;
         for id in held {
-            if let Some(binding) = state.binding(id) {
+            if let Some(binding) = state.binding(&id) {
                 state.refresh_masks();
                 ok &= unsafe { emit(a, &state, binding, false) };
             }
@@ -1459,13 +1735,14 @@ mod imp {
             return false;
         };
         let name = value.to_string_lossy().to_string();
-        let Some(spec) = find_action(&name) else {
+        let spec = find_action(&name);
+        if spec.is_none() && !is_custom_id(&name) {
             let _ = env.throw_new(
                 "java/lang/IllegalArgumentException",
                 format!("未知动作 {name}"),
             );
             return false;
-        };
+        }
         let code = code.max(0);
         let binding = if kind == 1 {
             Binding::Button(code as u8)
@@ -1473,24 +1750,59 @@ mod imp {
             Binding::Key(code as u16)
         };
         let mut state = lock();
-        if state.held.iter().any(|h| *h == spec.id) {
-            if let Some(old) = state.binding(spec.id) {
-                state.held.retain(|h| *h != spec.id);
+        if state.held.iter().any(|h| h == &name) {
+            if let Some(old) = state.binding(&name) {
+                state.held.retain(|h| h != &name);
                 state.refresh_masks();
                 unsafe { emit_raw_binding(&state, old, false) };
             }
         }
-        if binding == spec.default {
-            state.overrides.remove(spec.id);
+        // 改回默认值就把这条从覆盖表里摘掉，存档才不会越用越长；
+        // 自定义按钮没有默认值，绑了就一直是「改过」的状态。
+        if spec.map_or(true, |a| binding != a.default) {
+            state.overrides.insert(name.clone(), binding);
         } else {
-            state.overrides.insert(spec.id, binding);
+            state.overrides.remove(&name);
         }
         state.refresh_masks();
         log(
             LOG_INFO,
-            &format!("映射 {} → {}", spec.label, binding_name(binding)),
+            &format!(
+                "映射 {} → {}",
+                spec.map_or(name.as_str(), |a| a.label),
+                binding_name(binding)
+            ),
         );
         true
+    }
+
+    /// 彻底忘掉一个 id：删掉覆盖表里的这条，并按当前绑定补发一次抬起。
+    /// 玩家在游戏里删掉一颗自定义按钮时走这里，否则 `cu-xxx` 会在存档里越攒越多，
+    /// 而删的那一刻如果还按着，那把键就永远卡在下行状态（松开要按 id 查绑定，id 没了就松不掉）。
+    #[no_mangle]
+    pub extern "system" fn Java_com_aurora_launcher_SdlMinecraftActivity_nativeForgetBinding(
+        mut env: jni::JNIEnv<'_>,
+        _class: jni::objects::JClass<'_>,
+        id: jni::objects::JString<'_>,
+    ) -> bool {
+        let Ok(value) = env.get_string(&id) else {
+            return false;
+        };
+        let name = value.to_string_lossy().to_string();
+        let mut state = lock();
+        if state.held.iter().any(|h| h == &name) {
+            if let Some(old) = state.binding(&name) {
+                state.held.retain(|h| h != &name);
+                state.refresh_masks();
+                unsafe { emit_raw_binding(&state, old, false) };
+            }
+        }
+        let had = state.overrides.remove(&name).is_some();
+        state.refresh_masks();
+        if had {
+            log(LOG_INFO, &format!("已删除按钮 {name} 的绑定"));
+        }
+        had
     }
 
     /// 不带 `Api` 的发射（`nativeSetBinding` 里要在改表中途发一个 up，那时 `api()` 已借出）。
@@ -1814,15 +2126,15 @@ mod tests {
 
     #[test]
     fn keymap_roundtrip_keeps_only_the_overrides() {
-        let mut map = BTreeMap::new();
-        map.insert("attack", Binding::Key(sc::F));
-        map.insert("sneak", Binding::Key(sc::LCTRL));
+        let mut map = KeyMap::new();
+        map.insert("attack".to_string(), Binding::Key(sc::F));
+        map.insert("sneak".to_string(), Binding::Key(sc::LCTRL));
         let text = keymap_json(&map);
         let back = parse_keymap(&text);
         assert_eq!(back, map, "改过的键存出去再读回来必须一模一样");
         // 与默认相同的条目不该留在存档里——默认表改了，存档也不会把过时的键塞回来。
-        let mut same = BTreeMap::new();
-        same.insert("forward", Binding::Key(sc::W));
+        let mut same = KeyMap::new();
+        same.insert("forward".to_string(), Binding::Key(sc::W));
         assert!(parse_keymap(&keymap_json(&same)).is_empty());
     }
 
@@ -1850,8 +2162,8 @@ mod tests {
     #[test]
     fn catalog_json_carries_labels_bindings_and_options() {
         // 这是「屏幕上显示可执行操作」的数据源，字段少一个面板就少一列。
-        let mut map = BTreeMap::new();
-        map.insert("use", Binding::Key(sc::RSHIFT));
+        let mut map = KeyMap::new();
+        map.insert("use".to_string(), Binding::Key(sc::RSHIFT));
         let value: serde_json::Value = serde_json::from_str(&catalog_json(&map)).unwrap();
         assert_eq!(value["groups"].as_array().unwrap().len(), GROUPS.len());
         assert_eq!(value["actions"].as_array().unwrap().len(), ACTIONS.len());
@@ -1866,5 +2178,86 @@ mod tests {
         assert_eq!(use_row["desc"].as_str().unwrap().contains("放置"), true);
         assert!(value["options"].as_array().unwrap().len() > MOUSE_OPTIONS.len() + KEY_OPTIONS.len() - 2);
         assert_eq!(value["stick"].as_array().unwrap().len(), STICK_IDS.len());
+    }
+
+    /// 「参考 108 键的键盘来配」这句话的唯一凭据就是这张表：颗数、唯一性、分区齐全，
+    /// 而且常用候选必须能在里面找到同名的一条——两处分叉的话面板写着 E、键帽发别的键。
+    #[test]
+    fn keyboard_table_is_a_complete_108_key_board() {
+        assert_eq!(KEYBOARD.len(), 108, "键表颗数变了要同步改 README/Wiki 里那句「108 键」");
+        let mut codes: Vec<u16> = KEYBOARD.iter().map(|k| k.code).collect();
+        codes.sort_unstable();
+        let before = codes.len();
+        codes.dedup();
+        assert_eq!(codes.len(), before, "同一颗 scancode 出现两次会让键帽显示错名字");
+        for cap in KEYBOARD {
+            assert!(!cap.name.is_empty() && !cap.zone.is_empty(), "scancode {} 少了文案", cap.code);
+            // 合法区间与 parse_keymap 一致，选得出来就一定存得回去。
+            assert!((1..768).contains(&i64::from(cap.code)), "scancode {} 出界", cap.code);
+        }
+        let zones = keyboard_zones();
+        for want in ["功能键", "主键·数字行", "主键·上排", "主键·中排", "主键·下排", "主键·底排", "编辑键", "方向键", "小键盘", "媒体键"] {
+            assert!(zones.contains(&want), "分区 {want} 不在了，选择器就少一排键");
+        }
+        assert_eq!(zones.len(), 10);
+        for (code, name) in KEY_OPTIONS {
+            assert_eq!(
+                KEYBOARD.iter().find(|k| k.code == *code).map(|k| k.name),
+                Some(*name),
+                "候选键 {code} 在 108 键表里缺失或改名了"
+            );
+        }
+        // 主键盘 1 与小键盘 1 是两颗不同的 scancode，MC 那边也是分开认的（INPUT_K_1 / INPUT_K_KP_1）。
+        assert_ne!(sc::ONE, sc::KP_1);
+        // 媒体键超出 255，走的是 `keycode_of` 的 0x40000000 兜底那支。
+        assert!(KEYBOARD.iter().any(|k| k.code > 255), "108 键里的多媒体那几颗不见了");
+    }
+
+    #[test]
+    fn every_keyboard_key_names_itself_instead_of_falling_back_to_a_number() {
+        // 键帽角标、面板行、选择器三处都读 `key_name`，表里每一颗都得有真名字。
+        for cap in KEYBOARD {
+            assert_eq!(key_name(cap.code), cap.name, "scancode {} 的显示名对不上", cap.code);
+            assert_eq!(binding_name(Binding::Key(cap.code)), cap.name);
+        }
+        assert_eq!(binding_name(Binding::Key(sc::KP_5)), "数字 5");
+        assert_eq!(key_name(400), "键400", "表外仍然回落成可读的编号，不能显示空白");
+    }
+
+    #[test]
+    fn custom_button_ids_round_trip_through_the_archive() {
+        let mut map = KeyMap::new();
+        map.insert("cu-tp".to_string(), Binding::Key(sc::T));
+        // 超过 255 的媒体键也要存得回来（新增按钮常拿它当「静音」这种一次性动作）。
+        map.insert("cu-mute".to_string(), Binding::Key(sc::MUTE));
+        let text = keymap_json(&map);
+        let back = parse_keymap(&text);
+        assert_eq!(back, map, "自定义按钮存出去再读回来必须一模一样");
+        assert_eq!(resolve_binding(&back, "cu-tp"), Some(Binding::Key(sc::T)));
+        // 目录里的动作没绑过时退回默认，自定义按钮没绑过就是「不知道」——不能瞎挑一个键发出去。
+        assert_eq!(resolve_binding(&KeyMap::new(), "chat"), Some(Binding::Key(sc::T)));
+        assert_eq!(resolve_binding(&KeyMap::new(), "cu-none"), None);
+        for bad in ["cu-", "cu-TP", "cu-a b", "cu-", "attack", "cu-abcdefghijklmnopqrstuvwxy"] {
+            assert!(!is_custom_id(bad), "{bad} 不该被当成自定义按钮 id");
+        }
+        assert!(is_custom_id("cu-slot0"));
+        // 非法 id 在存档里活不下来，免得手改 JSON 塞进一条永远按不到的键。
+        assert!(parse_keymap(r#"{"cu bad": {"kind":"key","code":20}}"#).is_empty());
+    }
+
+    #[test]
+    fn catalog_json_carries_the_keyboard_zones_and_custom_rows() {
+        let mut map = KeyMap::new();
+        map.insert("use".to_string(), Binding::Key(sc::F));
+        map.insert("cu-tp".to_string(), Binding::Key(sc::T));
+        let value: serde_json::Value = serde_json::from_str(&catalog_json(&map)).unwrap();
+        assert_eq!(value["keyboard"].as_array().unwrap().len(), KEYBOARD.len());
+        assert_eq!(value["zones"].as_array().unwrap().len(), keyboard_zones().len());
+        // 自定义按钮不占 `actions`（那还是 27 条内置动作），单独一列给面板画「自定义」段。
+        assert_eq!(value["actions"].as_array().unwrap().len(), ACTIONS.len());
+        let custom = value["custom"].as_array().unwrap();
+        assert_eq!(custom.len(), 1, "只有 cu- 打头的条目才该进自定义列表");
+        assert_eq!(custom[0]["id"], "cu-tp");
+        assert_eq!(custom[0]["name"], "T", "自定义行也要显示实际绑定的键，和键帽角标同一口径");
     }
 }

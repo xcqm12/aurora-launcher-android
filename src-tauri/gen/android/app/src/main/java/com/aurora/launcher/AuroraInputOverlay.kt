@@ -22,6 +22,8 @@ import android.widget.ScrollView
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
@@ -51,7 +53,15 @@ import kotlin.math.sqrt
  * 顶排那颗角标仍然能手动切，手动切只让位这一次开合，下一次交还自动。
  *
  * 「哪个槽位发哪个键」由 Rust 的动作目录给出，面板里当场能改、能存、能恢复默认——发事件时
- * 是按 id 现查绑定的，所以改完立刻生效，不需要重启游戏。
+ * 是按 id 现查绑定的，所以改完立刻生效，不需要重启游戏。换键那一页是**一把 108 键的键盘**
+ * （功能 16 + 主键 61 + 编辑 6 + 方向 4 + 小键盘 17 + 媒体 4），按物理分区成排摆出来，
+ * 不是 108 个平铺的字符。
+ *
+ * 还能改「长什么样」：面板里的「布局编辑」进来之后，键帽可以拖动挪位置、拖右下角改大小、
+ * 点右上角 × 删掉，「＋新增」造一颗玩家自己的按钮（id 前缀 `cu-`，绑定照样进 Rust 那张覆盖表，
+ * 所以它和内置那 27 条走的是同一条发事件的路）。位置按**占安全区宽高的比例**存盘，转屏、
+ * 换分辨率、改缩放都不会把按钮留在屏外或系统栏底下。没编辑过的设备仍然走写死的出厂几何，
+ * 像素级与上一版一致。
  */
 class AuroraInputOverlay(private val owner: Activity) : View(owner) {
 
@@ -123,6 +133,39 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
   private val modeRect = RectF()
   private val hideRect = RectF()
   private val restoreRect = RectF()
+
+  /**
+   * 一颗按钮的**几何**：中心点与宽高，全部按「占安全区宽高的比例」记（0..1）。
+   * 与「绑定」无关——发什么键在 Rust 的覆盖表里，这里只决定它长在屏幕哪儿、多大。
+   * 用 Float 而不是 Double：整套算术都跟 `RectF` 的 Float 打交道，混类型在 Kotlin 里要逐处转换。
+   * `stick = true` 那条是摇杆底盘，`w` 存的是直径、`h` 不用。
+   */
+  private class Spec(
+    val id: String,
+    val text: String,
+    var cx: Float,
+    var cy: Float,
+    var w: Float,
+    var h: Float,
+    var stick: Boolean,
+  )
+
+  /** 布局编辑态：开起来之后触摸全归编辑层，游戏那边一颗键都不会发出去。 */
+  private var editing = false
+  private var selected: String? = null
+  private var pendingAdd: String? = null
+  private var editPid = INVALID
+  private var editTargetId: String? = null
+  private var editResize = false
+  private var editOffX = 0f
+  private var editOffY = 0f
+  private val editAddRect = RectF()
+  private val editResetRect = RectF()
+  private val editDoneRect = RectF()
+
+  /** 两种模式各一份布局（操作模式有摇杆和右手区，指针模式只有鼠标键与界面键）。 */
+  private var playSpecs: MutableList<Spec>? = null
+  private var pointerSpecs: MutableList<Spec>? = null
 
   /** 触点归属：谁在按哪颗键、谁是摇杆、谁是视角、谁在拖光标、谁在滚。 */
   private val pressing = HashMap<Int, String>()
@@ -310,6 +353,9 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
   /** 切模式并落盘。松键 + 重排是原来手动切那颗角标就走的两步，自动切必须一模一样。 */
   private fun applyMode(next: Mode) {
     if (mode == next) return
+    // 界面一开就会自动切到指针模式（见 followGui）。编辑态别跟它抢：先落盘退出，
+    // 否则玩家正在拖的键帽会被另一套布局换掉，松手时写回的是另一模式的比例表。
+    if (editing) exitEdit()
     mode = next
     prefs.edit().putString(KEY_MODE, next.name).apply()
     releaseAll()
@@ -340,10 +386,17 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
       null
     } ?: return
     try {
-      val actions = JSONObject(json).getJSONArray("actions")
+      val root = JSONObject(json)
+      val actions = root.getJSONArray("actions")
       for (i in 0 until actions.length()) {
         val a = actions.getJSONObject(i)
         bindNames[a.getString("id")] = a.getString("name").removePrefix("鼠标")
+      }
+      // 自定义按钮不占 actions（那还是内置那 27 条），单独一列。不读它的话新增的键帽永远没有角标。
+      val custom = root.optJSONArray("custom") ?: JSONArray()
+      for (i in 0 until custom.length()) {
+        val c = custom.getJSONObject(i)
+        bindNames[c.getString("id")] = c.getString("name").removePrefix("鼠标")
       }
     } catch (t: Throwable) {
       Log.w(TAG, "读动作目录失败，键帽不显示键名：${t.javaClass.simpleName}")
@@ -476,6 +529,18 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
     // 收起之后只剩这颗角标，位置与「隐藏」重合，摸得熟。
     rectTo(restoreRect, right - 0.062f * w * s - gap, top + gap, 0.062f * w * s, 0.062f * h * s)
 
+    // 编辑模式的工具条占住顶排同一行带（此时面板/模式/隐藏三颗不画，见 onDraw）。
+    if (editing) {
+      rectTo(editResetRect, left + gap, top + gap, chipW * 1.7f, chipH)
+      rectTo(editAddRect, editResetRect.right + gap, top + gap, chipW * 1.7f, chipH)
+      rectTo(editDoneRect, right - chipW * 1.7f - gap, top + gap, chipW * 1.7f, chipH)
+    }
+    val stored = specsOf(mode)
+    if (stored != null) {
+      layoutFromSpecs(stored, right - left, bottom - top, left, top, s)
+      return
+    }
+
     val iw = 0.044f * w * s
     if (mode == Mode.PLAY) {
       stickCx = left + 0.115f * w
@@ -561,6 +626,351 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
     target.set(x, y, x + w, y + h)
   }
 
+  /**
+   * 这一模式现在按哪份比例表摆。内存里那份优先（编辑中改的就是它），其次读存档；
+   * 两处都没有就返回 null，让 [layout] 走写死的出厂几何。
+   */
+  private fun specsOf(m: Mode): MutableList<Spec>? {
+    val cached = if (m == Mode.PLAY) playSpecs else pointerSpecs
+    if (cached != null) return cached
+    val loaded = parseSpecs(prefs.getString(if (m == Mode.PLAY) KEY_LAYOUT_PLAY else KEY_LAYOUT_POINTER, null))
+      ?: return null
+    if (m == Mode.PLAY) playSpecs = loaded else pointerSpecs = loaded
+    return loaded
+  }
+
+  /** 按比例表摆：中心点是「安全区内第几个百分比」，大小再乘一次全局缩放。 */
+  private fun layoutFromSpecs(list: List<Spec>, sw: Float, sh: Float, left: Float, top: Float, s: Float) {
+    // 玩家可以把摇杆删掉。半径不归零的话下面那圈会留在原地，还会吃掉本该给视角的触摸。
+    stickR = 0f
+    for (sp in list) {
+      val cx = left + sp.cx * sw
+      val cy = top + sp.cy * sh
+      if (sp.stick) {
+        stickCx = cx
+        stickCy = cy
+        stickR = (sp.w * sw * s / 2f).coerceAtLeast(48f)
+        continue
+      }
+      addSlot(
+        sp.id, sp.text,
+        rc(cx, cy, (sp.w * sw * s).coerceAtLeast(28f), (sp.h * sh * s).coerceAtLeast(28f)),
+      )
+    }
+  }
+
+  /** 读比例表。坏 JSON、空表都当「没有存档」处理，回出厂几何——一次写坏不能废掉整层。 */
+  private fun parseSpecs(text: String?): MutableList<Spec>? {
+    if (text.isNullOrEmpty()) return null
+    return try {
+      val arr = JSONArray(text)
+      val out = mutableListOf<Spec>()
+      for (i in 0 until arr.length()) {
+        val o = arr.getJSONObject(i)
+        val id = o.optString("id")
+        if (id.isEmpty()) continue
+        out.add(
+          Spec(
+            id,
+            o.optString("text").ifEmpty { id },
+            o.optDouble("cx", 0.5).toFloat().coerceIn(0f, 1f),
+            o.optDouble("cy", 0.5).toFloat().coerceIn(0f, 1f),
+            o.optDouble("w", 0.08).toFloat().coerceIn(0.02f, 1f),
+            o.optDouble("h", 0.11).toFloat().coerceIn(0.02f, 1f),
+            o.optBoolean("stick", false),
+          )
+        )
+      }
+      if (out.isEmpty()) null else out
+    } catch (t: Throwable) {
+      Log.w(TAG, "布局存档读不动，这轮按出厂几何摆：${t.javaClass.simpleName}")
+      null
+    }
+  }
+
+  private fun saveAllLayouts() {
+    prefs.edit()
+      .putString(KEY_LAYOUT_PLAY, specJson(playSpecs))
+      .putString(KEY_LAYOUT_POINTER, specJson(pointerSpecs))
+      .apply()
+  }
+
+  private fun specJson(list: List<Spec>?): String {
+    if (list == null) return ""
+    val arr = JSONArray()
+    for (sp in list) {
+      arr.put(
+        JSONObject()
+          .put("id", sp.id)
+          .put("text", sp.text)
+          // 三位小数（千分之一屏）足够，也别让存档长到读盘变慢。
+          .put("cx", (sp.cx * 1000f).roundToInt() / 1000.0)
+          .put("cy", (sp.cy * 1000f).roundToInt() / 1000.0)
+          .put("w", (sp.w * 1000f).roundToInt() / 1000.0)
+          .put("h", (sp.h * 1000f).roundToInt() / 1000.0)
+          .put("stick", sp.stick)
+      )
+    }
+    return arr.toString()
+  }
+
+  /**
+   * 把屏幕上正在摆的这套几何折算成比例表，作为编辑的起点。出厂几何是逐颗写死的，
+   * 玩家一旦动过布局就改走比例表——**没动过之前永远走写死那条**，所以老设备的画面一个像素都不会变。
+   */
+  private fun captureDefaults(): MutableList<Spec>? {
+    if (slots.isEmpty() || width <= 0 || height <= 0) return null
+    val sw = (safeR - safeL).coerceAtLeast(1f)
+    val sh = (safeB - safeT).coerceAtLeast(1f)
+    val s = if (uiScale > 0f) uiScale else 1f
+    val out = mutableListOf<Spec>()
+    if (mode == Mode.PLAY && stickR > 0f) {
+      out.add(
+        Spec(STICK_ID, "摇杆", (stickCx - safeL) / sw, (stickCy - safeT) / sh, stickR * 2f / (sw * s), 0f, true)
+      )
+    }
+    for (slot in slots) {
+      out.add(
+        Spec(
+          slot.id, slot.text,
+          (slot.rect.centerX() - safeL) / sw,
+          (slot.rect.centerY() - safeT) / sh,
+          slot.rect.width() / (sw * s),
+          slot.rect.height() / (sh * s),
+          false,
+        )
+      )
+    }
+    if (mode == Mode.PLAY) playSpecs = out else pointerSpecs = out
+    return out
+  }
+
+  private fun specOf(id: String?): Spec? = id?.let { key -> specsOf(mode)?.firstOrNull { it.id == key } }
+
+  private fun allSpecs(): List<Spec> = (playSpecs ?: emptyList()) + (pointerSpecs ?: emptyList())
+
+  // ---- 编辑模式的进入/退出与三个工具 ----
+
+  private fun enterEdit() {
+    panelDialog?.dismiss()
+    panelDialog = null
+    releaseAll()
+    shown = true
+    prefs.edit().putBoolean(KEY_SHOWN, true).apply()
+    if (specsOf(mode) == null) {
+      relayout()
+      if (captureDefaults() == null) {
+        Log.w(TAG, "键帽还没摆出来（宽 $width），先进不了布局编辑")
+        return
+      }
+    }
+    editing = true
+    selected = null
+    relayout()
+    Log.i(TAG, "进入布局编辑：点一下选中、再点一下换键，拖中心挪位置，拖右下角改大小，点右上角 × 删除")
+  }
+
+  private fun exitEdit() {
+    editing = false
+    selected = null
+    editPid = INVALID
+    editTargetId = null
+    saveAllLayouts()
+    relayout()
+    invalidate()
+    Log.i(TAG, "布局已存盘：操作模式 ${playSpecs?.size ?: 0} 个元素，指针模式 ${pointerSpecs?.size ?: 0} 个元素")
+  }
+
+  /** 选中键帽右下角的「改大小」把手。 */
+  private fun gripOf(r: RectF): RectF {
+    val g = minOf(r.width(), r.height()) * 0.38f
+    return RectF(r.right - g, r.bottom - g, r.right, r.bottom)
+  }
+
+  /** 选中键帽右上角的「删除」把手。 */
+  private fun delOf(r: RectF): RectF {
+    val g = minOf(r.width(), r.height()) * 0.38f
+    return RectF(r.right - g, r.top, r.right, r.top + g)
+  }
+
+  /**
+   * 选中元素的外框。摇杆不是一个 [Slot]，只能按圆心与半径折成方框，好让 × 与把手共用同一套算法。
+   */
+  private fun editRect(id: String?): RectF? {
+    if (id == null) return null
+    if (id == STICK_ID) {
+      if (stickR <= 0f) return null
+      return RectF(stickCx - stickR, stickCy - stickR, stickCx + stickR, stickCy + stickR)
+    }
+    return slots.firstOrNull { it.id == id }?.rect
+  }
+
+  /** 这一指落在哪个可编辑元素上：摇杆圈让给键帽（后者面积小、更该优先认）。 */
+  private fun editTargetAt(x: Float, y: Float): String? {
+    hit(x, y)?.let { return it.id }
+    if (mode == Mode.PLAY && inStick(x, y)) return STICK_ID
+    return null
+  }
+
+  private fun textOf(id: String): String =
+    specOf(id)?.text ?: slots.firstOrNull { it.id == id }?.text ?: id
+
+  private fun editDown(event: MotionEvent, index: Int) {
+    val x = event.getX(index)
+    val y = event.getY(index)
+    if (editDoneRect.contains(x, y)) {
+      exitEdit()
+      return
+    }
+    if (editAddRect.contains(x, y)) {
+      addCustomKey()
+      return
+    }
+    if (editResetRect.contains(x, y)) {
+      resetLayout()
+      return
+    }
+    // 已经选中的那颗：先认右上角 × 与右下角把手，其余情况按「挪位置」起手。
+    val selId = selected
+    val sel = editRect(selId)
+    if (sel != null) {
+      if (delOf(sel).contains(x, y)) {
+        removeSpec(selId!!)
+        return
+      }
+      if (gripOf(sel).contains(x, y)) {
+        beginDrag(event.getPointerId(index), selId!!, true, sel)
+        return
+      }
+    }
+    val target = editTargetAt(x, y)
+    if (target == null) {
+      selected = null
+      return
+    }
+    if (target == selId) {
+      // 原地第二下 = 换键（第一下只是选中，好让 × 和把手露出来）。
+      selected = null
+      if (target == STICK_ID || target in NO_BIND_IDS) {
+        sayNotRebindable(textOf(target))
+      } else {
+        pickKeyboard(target, textOf(target))
+      }
+      return
+    }
+    selected = target
+    beginDrag(event.getPointerId(index), target, false, editRect(target) ?: return)
+  }
+
+  /** 记住起手势时元素的中心，之后每帧按「手指相对中心」换算，键帽不会因为按下点偏了就跳一下。 */
+  private fun beginDrag(pid: Int, targetId: String, resize: Boolean, rect: RectF) {
+    editPid = pid
+    editTargetId = targetId
+    editResize = resize
+    editOffX = if (resize) 0f else rect.centerX()
+    editOffY = if (resize) 0f else rect.centerY()
+  }
+
+  private fun editDrag(event: MotionEvent) {
+    if (editPid == INVALID) return
+    var i = 0
+    while (i < event.pointerCount && event.getPointerId(i) != editPid) i++
+    if (i == event.pointerCount) return
+    val targetId = editTargetId ?: return
+    val rect = editRect(targetId) ?: return
+    val sp = specOf(targetId) ?: return
+    val sw = (safeR - safeL).coerceAtLeast(1f)
+    val sh = (safeB - safeT).coerceAtLeast(1f)
+    val s = if (uiScale > 0f) uiScale else 1f
+    val x = event.getX(i)
+    val y = event.getY(i)
+    if (editResize) {
+      // 绕中心缩放：手指到中心的距离当半边长。摇杆是圆，只吃宽度（直径）。
+      val dx = maxOf(abs(x - rect.centerX()), 30f)
+      val dy = maxOf(abs(y - rect.centerY()), 30f)
+      sp.w = (dx * 2f / (sw * s)).coerceIn(0.03f, 1f)
+      if (!sp.stick) sp.h = (dy * 2f / (sh * s)).coerceIn(0.03f, 1f)
+    } else {
+      sp.cx = ((x - editOffX - safeL) / sw).coerceIn(0f, 1f)
+      sp.cy = ((y - editOffY - safeT) / sh).coerceIn(0f, 1f)
+    }
+    relayout()
+  }
+
+  private fun editUp(event: MotionEvent) {
+    if (editPid != INVALID && event.getPointerId(event.actionIndex) == editPid) {
+      editPid = INVALID
+      editTargetId = null
+      // 松手就落盘，不等「完成」——编辑到一半被系统杀掉也不该白忙一场。
+      saveAllLayouts()
+    }
+  }
+
+  /** 「＋新增」：先起名，再从 108 键的键盘表里挑一颗；**挑中了才真的进布局**，取消不留半个键。 */
+  private fun addCustomKey() {
+    val box = EditText(owner).apply {
+      hint = "按钮上写什么，例：盾牌 / 副手 / 睡觉"
+      inputType = InputType.TYPE_CLASS_TEXT
+      setText("自定义")
+      setSelection(length())
+    }
+    AlertDialog.Builder(owner)
+      .setTitle("新增一颗自定义按键")
+      .setView(LinearLayout(owner).apply { setPadding(36, 8, 36, 0); addView(box) })
+      .setPositiveButton("下一步 · 从键盘表里选键") { _, _ ->
+        val text = box.text.toString().trim().ifEmpty { "自定义" }.take(8)
+        pendingAdd = text
+        pickKeyboard(newCustomId(), text)
+      }
+      .setNegativeButton("取消", null)
+      .show()
+  }
+
+  /** 自定义按钮的 id 前缀必须与 Rust 的 `CUSTOM_PREFIX` 一致，否则绑定存不住也发不出。 */
+  private fun newCustomId(): String {
+    val known = allSpecs().map { it.id }.toHashSet()
+    var id = "cu-" + System.currentTimeMillis().toString(16).takeLast(6)
+    while (id in known) {
+      id = "cu-" + ((System.nanoTime() and 0xfffffL).toString(16))
+    }
+    return id
+  }
+
+  /** 删一颗按钮：两份布局里都摘掉，`cu-` 的绑定一起忘掉（内置那 27 条只恢复默认、不删）。 */
+  private fun removeSpec(id: String) {
+    specsOf(Mode.PLAY)?.removeAll { it.id == id }
+    specsOf(Mode.POINTER)?.removeAll { it.id == id }
+    saveAllLayouts()
+    if (id.startsWith("cu-") && ready) SdlMinecraftActivity.nativeForgetBinding(id)
+    pressing.entries.removeAll { it.value == id }
+    selected = null
+    relayout()
+    Log.i(TAG, "已删除按钮 $id")
+  }
+
+  /** 布局恢复出厂：清掉两份比例表，并把自定义按钮的绑定一起忘掉（默认布局里没有它们）。 */
+  private fun resetLayout() {
+    for (sp in allSpecs().filter { it.id.startsWith("cu-") }) {
+      if (ready) SdlMinecraftActivity.nativeForgetBinding(sp.id)
+    }
+    playSpecs = null
+    pointerSpecs = null
+    selected = null
+    prefs.edit().remove(KEY_LAYOUT_PLAY).remove(KEY_LAYOUT_POINTER).apply()
+    relayout()
+    invalidate()
+    Log.i(TAG, "布局恢复出厂几何")
+  }
+
+  private fun sayNotRebindable(text: String) {
+    AlertDialog.Builder(owner)
+      .setTitle("「$text」不参与换键")
+      .setMessage("这颗发的是自家逻辑：飞行 = 连点两下跳跃，滚轮 ± = 直接发滚轮事件，" +
+        "《Minecraft》里没有对应的键可以改。它能挪位置、改大小，但不能绑到别的键上。")
+      .setPositiveButton("知道", null)
+      .show()
+  }
+
   // -------------------------------------------------------------------------
   // 绘制
   // -------------------------------------------------------------------------
@@ -588,6 +998,28 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
           slot.rect.top + hint.textSize * 1.05f, hint,
         )
       }
+    }
+    if (editing) {
+      // 编辑态只画布局相关的东西。面板/模式/隐藏那三颗此刻不参与——它们和工具条挤在同一条带上。
+      if (mode == Mode.PLAY && stickR > 0f) {
+        fill.color = Color.argb(85, 24, 28, 36)
+        canvas.drawCircle(stickCx, stickCy, stickR, fill)
+        stroke.color = Color.argb(160, 255, 255, 255)
+        canvas.drawCircle(stickCx, stickCy, stickR, stroke)
+      }
+      selected?.let { id -> editRect(id)?.let { drawSelection(canvas, it) } }
+      drawChip(canvas, editResetRect, "恢复布局")
+      drawChip(canvas, editAddRect, "＋新增")
+      drawChip(canvas, editDoneRect, "完成")
+      hint.textAlign = Paint.Align.CENTER
+      canvas.drawText(
+        "拖中心挪位置 · 拖右下角改大小 · 点右上角 × 删除 · 再点一下换键",
+        (safeL + safeR) / 2f,
+        editResetRect.bottom + hint.textSize * 1.6f,
+        hint,
+      )
+      hint.textAlign = Paint.Align.LEFT
+      return
     }
     drawChip(canvas, panelRect, "面板")
     drawChip(canvas, modeRect, if (mode == Mode.PLAY) "操作" else "指针")
@@ -647,6 +1079,30 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
     hint.textAlign = Paint.Align.LEFT
   }
 
+  /** 选中态：一圈高亮 + 右上角 ×（删除）+ 右下角方块（改大小）。纹路用线画，不依赖字体度量。 */
+  private fun drawSelection(canvas: Canvas, r: RectF) {
+    stroke.color = Color.argb(255, 255, 214, 79)
+    stroke.strokeWidth = 4f
+    canvas.drawRoundRect(r, 14f, 14f, stroke)
+    val grip = gripOf(r)
+    val del = delOf(r)
+    fill.color = Color.argb(235, 255, 214, 79)
+    canvas.drawRoundRect(grip, 8f, 8f, fill)
+    fill.color = Color.argb(235, 214, 66, 66)
+    canvas.drawRoundRect(del, 8f, 8f, fill)
+    stroke.color = Color.WHITE
+    stroke.strokeWidth = 3f
+    val pad = minOf(del.width(), del.height()) * 0.28f
+    canvas.drawLine(del.left + pad, del.top + pad, del.right - pad, del.bottom - pad, stroke)
+    canvas.drawLine(del.right - pad, del.top + pad, del.left + pad, del.bottom - pad, stroke)
+    // 摇杆是圆的，方框之外再补一个中心点，拖的时候知道自己在拖圆心。
+    if (selected == STICK_ID) {
+      fill.color = Color.argb(235, 255, 214, 79)
+      canvas.drawCircle(r.centerX(), r.centerY(), 8f * uiScale, fill)
+    }
+    stroke.strokeWidth = 2f
+  }
+
   private fun drawChip(canvas: Canvas, r: RectF, name: String) {
     fill.color = Color.argb(150, 20, 60, 40)
     canvas.drawRoundRect(r, 12f, 12f, fill)
@@ -668,6 +1124,16 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
         return true
       }
       return false
+    }
+    if (editing) {
+      // 编辑态一颗键都不该发给游戏，所以整层接管触摸，不进下面那套「按槽位发键 / 摇杆 / 视角」的归属。
+      when (event.actionMasked) {
+        MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> editDown(event, event.actionIndex)
+        MotionEvent.ACTION_MOVE -> editDrag(event)
+        else -> editUp(event)
+      }
+      invalidate()
+      return true
     }
     when (event.actionMasked) {
       MotionEvent.ACTION_DOWN -> down(event, event.actionIndex, true)
@@ -831,6 +1297,7 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
   }
 
   private fun moveStick(x: Float, y: Float) {
+    if (stickR <= 0f) return
     var vx = (x - stickCx) / stickR
     var vy = (y - stickCy) / stickR
     val len = sqrt(vx * vx + vy * vy)
@@ -843,6 +1310,7 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
   }
 
   private fun inStick(x: Float, y: Float): Boolean {
+    if (stickR <= 0f) return false
     val dx = x - stickCx
     val dy = y - stickCy
     val r = stickR * 1.4f
@@ -883,7 +1351,6 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
     val json = SdlMinecraftActivity.nativeActionCatalog() ?: return
     val root = JSONObject(json)
     val actions = root.getJSONArray("actions")
-    val options = root.getJSONArray("options")
     val groups = root.getJSONArray("groups")
 
     val list = LinearLayout(owner).apply {
@@ -891,8 +1358,53 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
       setPadding(28, 8, 28, 8)
     }
     list.addView(TextView(owner).apply {
-      text = "点一行改键位，长按一行恢复该条默认。手感参数在下面。"
+      text = "点一行改键位（一把 108 键的键表），长按一行恢复该条默认。手感参数在下面。"
     })
+
+    // 布局与键位是两码事：挪位置、改大小、加玩家自己的按钮，全都当场在游戏里做，不用回启动器。
+    list.addView(sectionTitle("布局"))
+    list.addView(Button(owner).apply {
+      text = "布局编辑 · 挪位置 / 改大小 / 删按钮 / 新增自定义按键"
+      setOnClickListener {
+        panelDialog?.dismiss()
+        panelDialog = null
+        enterEdit()
+      }
+    })
+    val customButtons = allSpecs().filter { it.id.startsWith("cu-") }
+    if (customButtons.isEmpty()) {
+      list.addView(TextView(owner).apply {
+        text = "还没有自定义按键。进「布局编辑」点「＋新增」，起个名，再从 108 键的键表里挑一颗。"
+        textSize = 12f
+      })
+    } else {
+      list.addView(TextView(owner).apply {
+        text = "自定义按键 ${customButtons.size} 颗 · 点一行换键，长按删除"
+        textSize = 12f
+      })
+      for (sp in customButtons) {
+        val row = TextView(owner).apply {
+          // 与键帽角标同一口径：读注入层目录里的 custom 行，没绑过键就直说，不显示一个假键名。
+          text = "${sp.text} · 现在=" + (bindNames[sp.id] ?: "没绑键")
+          textSize = 13f
+          setPadding(0, 10, 0, 10)
+        }
+        row.setOnClickListener { pickKeyboard(sp.id, sp.text) }
+        row.setOnLongClickListener {
+          AlertDialog.Builder(owner)
+            .setTitle("删除「${sp.text}」？")
+            .setMessage("只删这一颗，它的键位绑定一起忘掉；内置那 27 条不受影响。")
+            .setPositiveButton("删除") { _, _ ->
+              removeSpec(sp.id)
+              reopenPanel()
+            }
+            .setNegativeButton("留着", null)
+            .show()
+          true
+        }
+        list.addView(row)
+      }
+    }
 
     for (gi in 0 until groups.length()) {
       val group = groups.getString(gi)
@@ -907,7 +1419,7 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
           textSize = 13f
           setPadding(0, 10, 0, 10)
         }
-        row.setOnClickListener { pickKey(id, a.getString("label"), options) }
+        row.setOnClickListener { pickKeyboard(id, a.getString("label")) }
         row.setOnLongClickListener {
           applyBinding(id, a.getJSONObject("default"))
           true
@@ -945,10 +1457,19 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
       }
     })
     list.addView(Button(owner).apply {
-      text = "全部恢复默认键位"
+      text = "内置键位全部恢复默认（自定义按键不动）"
       setOnClickListener {
-        if (ready) SdlMinecraftActivity.nativeKeymapApply("{}")
-        prefs.edit().putString(KEY_KEYMAP, "{}").apply()
+        // 原来这里直接 apply("{}")，把玩家自己加的 cu-* 一并清空——布局里那颗按钮还在，
+        // 按下去却变成「还没绑任何键」的死键。恢复默认只管内置那 27 条，自定义的留着。
+        val current = JSONObject(SdlMinecraftActivity.nativeKeymapJson() ?: "{}")
+        val kept = JSONObject()
+        for (key in current.keys()) {
+          if (key.startsWith("cu-")) kept.put(key, current.get(key))
+        }
+        if (ready) SdlMinecraftActivity.nativeKeymapApply(kept.toString())
+        val saved = if (ready) (SdlMinecraftActivity.nativeKeymapJson() ?: kept.toString()) else kept.toString()
+        prefs.edit().putString(KEY_KEYMAP, saved).apply()
+        refreshBindNames()
         reopenPanel()
       }
     })
@@ -1001,25 +1522,140 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
     openPanel()
   }
 
-  /** 选一颗键/鼠标键换上去。JSON 里 kind 是字符串（`key` / `button`），到 JNI 才折成 int。 */
-  private fun pickKey(id: String, title: String, options: JSONArray) {
-    val names = Array(options.length()) { options.getJSONObject(it).getString("name") }
-    AlertDialog.Builder(owner)
-      .setTitle("$title 绑定到")
-      .setItems(names) { _, which -> applyBinding(id, options.getJSONObject(which)) }
+  /**
+   * 换键那一页：**一把 108 键的键盘**，按物理分区一排一排摆（功能 / 主键五排 / 编辑 / 方向 /
+   * 小键盘 / 媒体），每排横向滚动；最后补一排鼠标键。键表是 Rust 的 `KEYBOARD` 直出的，
+   * 与键帽角标、存档读回同一个口径，所以不会出现「面板写着 E、键帽发别的键」。
+   *
+   * 主键盘的 1 与小键盘的 1 是两颗不同的 scancode，《Minecraft》那边也分开认
+   * （`INPUT_K_1` / `INPUT_K_KP_1`），所以两排都得给出来、不能合成一排。
+   */
+  private fun pickKeyboard(id: String, title: String) {
+    val json = try {
+      SdlMinecraftActivity.nativeActionCatalog()
+    } catch (t: Throwable) {
+      null
+    }
+    if (json == null) {
+      Log.w(TAG, "读不到键表，「$title」这次不能换键")
+      return
+    }
+    val root = JSONObject(json)
+    val keyboard = root.getJSONArray("keyboard")
+    val zones = root.getJSONArray("zones")
+    val body = LinearLayout(owner).apply {
+      orientation = LinearLayout.VERTICAL
+      setPadding(24, 8, 24, 8)
+    }
+    // 先声明再赋值：按钮的点击回调要在弹窗建好之前挂上，dismiss 得等对象存在才调得到。
+    var picker: AlertDialog? = null
+    val choose: (JSONObject) -> Unit = { choice ->
+      // 顺序要紧：先落绑定（新增那条链路在里面把 pendingAdd 消费掉），再关窗——
+      // 关窗会走 onDismiss 清 pendingAdd，反过来就先把它清了。
+      applyBinding(id, choice, reopen = false)
+      picker?.dismiss()
+    }
+    for (zi in 0 until zones.length()) {
+      val zone = zones.getString(zi)
+      val caps = ArrayList<JSONObject>()
+      for (i in 0 until keyboard.length()) {
+        val k = keyboard.getJSONObject(i)
+        if (k.getString("zone") == zone) caps.add(k)
+      }
+      if (caps.isEmpty()) continue
+      body.addView(sectionTitle(zone))
+      body.addView(keyStrip(caps, choose))
+    }
+    val mice = ArrayList<JSONObject>()
+    val options = root.getJSONArray("options")
+    for (i in 0 until options.length()) {
+      val o = options.getJSONObject(i)
+      if (o.getString("kind") == "button") mice.add(o)
+    }
+    if (mice.isNotEmpty()) {
+      body.addView(sectionTitle("鼠标键（不属于那 108 键）"))
+      body.addView(keyStrip(mice, choose))
+    }
+    picker = AlertDialog.Builder(owner)
+      .setTitle("「$title」绑到哪一颗")
+      .setView(ScrollView(owner).apply {
+        addView(body, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+      })
       .setNegativeButton("取消", null)
+      // 取消/按返回键都算放弃：新增那颗不能只留个名字进布局。
+      .setOnDismissListener { pendingAdd = null }
       .show()
   }
 
-  private fun applyBinding(id: String, choice: JSONObject) {
+  /** 一排键帽。窄边距 + 固定小字号，横屏一行放得下小键盘那 17 颗；放不下就横向滚。 */
+  private fun keyStrip(caps: List<JSONObject>, onPick: (JSONObject) -> Unit) =
+    android.widget.HorizontalScrollView(owner).apply {
+      val row = LinearLayout(owner).apply {
+        orientation = LinearLayout.HORIZONTAL
+        setPadding(12, 0, 12, 0)
+      }
+      for (k in caps) {
+        // JNI 只吃 (kind, code)，kind 在 JSON 里是字符串、到 native 才折成 0/1，这里就把两头都带上。
+        val choice = JSONObject()
+          .put("kind", k.optString("kind", "key"))
+          .put("code", k.getInt("code"))
+          .put("name", k.getString("name"))
+        row.addView(Button(owner).apply {
+          text = k.getString("name")
+          textSize = 12f
+          minWidth = 0
+          minimumWidth = 0
+          setPadding(18, 0, 18, 0)
+          setOnClickListener { onPick(choice) }
+        })
+      }
+      addView(row, ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+    }
+
+  /**
+   * 落一条绑定，并把整份覆盖表写回 SharedPreferences（Rust 那边是唯一作者，这里只搬运）。
+   * `pendingAdd` 是「＋新增」那一步起的名：**挑中键之后才真的进布局**，所以取消不会留下死键。
+   */
+  private fun applyBinding(id: String, choice: JSONObject, reopen: Boolean = true) {
     val kind = if (choice.getString("kind") == "button") 1 else 0
     if (!ready || !SdlMinecraftActivity.nativeSetBinding(id, kind, choice.getInt("code"))) {
       Log.w(TAG, "改键位失败：$id → $choice")
+      pendingAdd = null
       return
     }
     prefs.edit().putString(KEY_KEYMAP, SdlMinecraftActivity.nativeKeymapJson()).apply()
+    val name = pendingAdd
+    pendingAdd = null
+    if (name != null && id.startsWith("cu-")) {
+      placeCustom(id, name, choice.optString("name", choice.getInt("code").toString()))
+    }
     refreshBindNames()
-    reopenPanel()
+    if (reopen) reopenPanel()
+  }
+
+  /**
+   * 把新增的按钮摆进当前模式的比例表。起点在屏幕中间偏下、按已有颗数错开，免得几颗叠成一坨；
+   * 摆完直接选中它，玩家第一件事通常是把它拖到手边。
+   */
+  private fun placeCustom(id: String, text: String, keyName: String) {
+    val specs = specsOf(mode) ?: captureDefaults()
+    if (specs == null) {
+      Log.w(TAG, "键帽还没摆出来（宽 $width 高 $height），这颗新增按钮只存了绑定、没进布局")
+      return
+    }
+    if (specs.any { it.id == id }) return
+    val n = specs.count { !it.stick }
+    specs.add(
+      Spec(
+        id, text,
+        (0.40f + 0.11f * (n % 5)).coerceIn(0.06f, 0.94f),
+        (0.58f + 0.10f * (n % 3)).coerceIn(0.06f, 0.94f),
+        0.09f, 0.13f, false,
+      )
+    )
+    selected = id
+    saveAllLayouts()
+    Log.i(TAG, "已新增自定义按钮 $id（$text）→ 键 $keyName")
   }
 
   // -------------------------------------------------------------------------
@@ -1106,6 +1742,13 @@ class AuroraInputOverlay(private val owner: Activity) : View(owner) {
     private const val KEY_DEAD_ZONE = "dead_zone"
     private const val KEY_INVERT_Y = "invert_y"
     private const val KEY_KEYMAP = "keymap"
+    /** 两种模式各一份「布局比例表」的存档键。两条都没有 = 没编辑过 = 走写死的出厂几何。 */
+    private const val KEY_LAYOUT_PLAY = "layout_play"
+    private const val KEY_LAYOUT_POINTER = "layout_pointer"
+    /** 摇杆不是一个动作（它发的是四颗移动键的合成量），但在比例表里占一条自己的 id。 */
+    private const val STICK_ID = "__stick"
+    /** 这三颗发的是自家逻辑（连点两下跳跃 / 直接发滚轮事件），《Minecraft》里没有对应的键可绑。 */
+    private val NO_BIND_IDS = setOf("fly", "wheel_up", "wheel_down")
     private const val INVALID = -1
     private const val PROBE_TRIES = 40
     private const val PROBE_MS = 200L

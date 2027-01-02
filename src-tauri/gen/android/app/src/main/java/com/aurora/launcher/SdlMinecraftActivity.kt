@@ -101,7 +101,10 @@ class SdlMinecraftActivity : SDLActivity() {
 
     @JvmStatic external fun nativeWheel(dx: Float, dy: Float): Boolean
 
-    /** 按动作 id（`attack`／`jump`／`slot_3`…）按下或松开，具体发什么键由映射表决定。 */
+    /**
+     * 按动作 id（`attack`／`jump`／`slot_3`…）按下或松开，具体发什么键由映射表决定。
+     * 玩家新增的 `cu-xxx` 按钮走同一条路：Rust 侧按 id 现查绑定，没绑过键时返回 false 而不是乱发一颗。
+     */
     @JvmStatic external fun nativeAction(id: String, down: Boolean): Boolean
 
     /** 松开全部按住项并清修饰键——退到后台、失焦、换键位前都要走一次。 */
@@ -110,8 +113,17 @@ class SdlMinecraftActivity : SDLActivity() {
     /** 「屏幕上显示可执行操作」的数据源：分组、动作、说明、当前绑定、候选键位。 */
     @JvmStatic external fun nativeActionCatalog(): String?
 
-    /** 改一条绑定。`kind` 0 = 键盘 scancode，1 = 鼠标键。未知 id 抛 IllegalArgumentException。 */
+    /**
+     * 改一条绑定。`kind` 0 = 键盘 scancode，1 = 鼠标键。
+     * id 可以是动作目录里那 27 条，也可以是玩家自己加的 `cu-xxx`；两者之外抛 IllegalArgumentException。
+     */
     @JvmStatic external fun nativeSetBinding(id: String, kind: Int, code: Int): Boolean
+
+    /**
+     * 删掉一颗按钮的绑定：从覆盖表里去掉这条，并按当前绑定补发一次抬起。
+     * 玩家在游戏里删自定义按钮（`cu-xxx`）时走这里——松键要按 id 查绑定，id 先没了就永远松不掉。
+     */
+    @JvmStatic external fun nativeForgetBinding(id: String): Boolean
 
     /** 当前生效的覆盖表（只含与默认不同的条目），存 SharedPreferences 用。 */
     @JvmStatic external fun nativeKeymapJson(): String?

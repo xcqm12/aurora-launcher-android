@@ -1814,7 +1814,10 @@ function RuntimeGuide({ onNotice }: { onNotice: (text: string) => void }) {
         <b>Amethyst</b> —— 已归档的 Pojav Launcher 的后继维护版，LGPL。
         <br />
         用法：在实例上点「交给手机运行层」，包会同时写进 <b>下载/Aurora/</b>；装好运行层后在它的整合包导入页选这个文件。
-        触屏虚拟按键要装在运行层里（TouchController 模组），启动器无法替它注入。
+        <br />
+        交给外部运行层时，触屏虚拟按键要装在那个运行层里（TouchController 模组）——启动器插不进别人的进程，注入不了它的渲染 Surface。
+        <br />
+        走 Aurora 自己的「进程内启动」时不需要这个模组：屏上按键层就挂在 SDL 的 Surface 之上，键位可从 108 键的键盘表里随便绑，按钮位置、大小与自定义按钮都能在游戏里当场改。
       </p>
       <div className="content-toolbar">
         <button className="icon-button" onClick={probeGl} disabled={glBusy} title="开一个 SurfaceView，让 Rust 自己建 EGL 画三帧">
@@ -2495,7 +2498,7 @@ function InstanceManager({
               </div>
               <p className="security-note">
                 {isAndroid
-                  ? "Aurora 是 MIT，FCL / Zalith / Amethyst 都是 GPL / LGPL，不能内嵌进 APK，所以这里只「导出 + 交接」：打包成 .mrpack 后用系统 ACTION_VIEW 交给已装的运行层，同时在「下载/Aurora/」留一份，手机里没装运行层时也能手动导入。触屏虚拟按键要注入到运行层自己的渲染 Surface，请在运行层里装 TouchController 模组。"
+                  ? "Aurora 是 MIT，FCL / Zalith / Amethyst 都是 GPL / LGPL，不能内嵌进 APK，所以这里只「导出 + 交接」：打包成 .mrpack 后用系统 ACTION_VIEW 交给已装的运行层，同时在「下载/Aurora/」留一份，手机里没装运行层时也能手动导入。触屏虚拟按键要注入到运行层自己的渲染 Surface，请在运行层里装 TouchController 模组（这句只管外部运行层；Aurora 自己的「进程内启动」路线按键层是内置的，游戏里当场能改键位与布局）。"
                   : "支持 .mrpack 与 CurseForge zip 导入；导出为 .mrpack，本地 mod 放入 overrides/mods。世界的导入/备份在「存档」页。"}
               </p>
             </section>
