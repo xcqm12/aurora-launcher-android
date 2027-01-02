@@ -70,7 +70,7 @@ cargo check --offline --target aarch64-linux-android --lib
 cargo check --offline --target armv7-linux-androideabi --lib   # Windows 的 cargo check 默认根本不编译 cfg(target_os = "android")，32 位那遍才是门
 ```
 
-桌面端整仓 `cargo test --offline --lib` 是 **269 个用例，264 passed / 5 ignored**（2027-01-01 实跑，含 GLFW 闸门与加载器 JVM 参数这两批各 5 个用例）。把语义放在 Rust、几何与绘制放在 Kotlin，正是为了让这套映射逻辑能被 `cargo test` 覆盖到——事件结构 128 字节、各字段偏移、可打印键码规则、`SDL_BUTTON_MASK(X) = 1u << (X - 1)` 这些断言都在桌面测试里钉着。这一轮它确实抓到过一个真错：HID 使用表里字母是**按字母序**排的（A=4…Z=29），所以 Q=20、R=21、T=23，而按键盘物理位置猜出来的 16/17/19 会静默把「聊天」键发到别的键上——编译过、不报错、真机上就是不对。
+桌面端整仓 `cargo test --offline --lib` 是 **280 个用例，275 passed / 5 ignored**（2027-01-02 实跑，含 GLFW 闸门与加载器 JVM 参数这两批各 5 个用例）。把语义放在 Rust、几何与绘制放在 Kotlin，正是为了让这套映射逻辑能被 `cargo test` 覆盖到——事件结构 128 字节、各字段偏移、可打印键码规则、`SDL_BUTTON_MASK(X) = 1u << (X - 1)` 这些断言都在桌面测试里钉着。这一轮它确实抓到过一个真错：HID 使用表里字母是**按字母序**排的（A=4…Z=29），所以 Q=20、R=21、T=23，而按键盘物理位置猜出来的 16/17/19 会静默把「聊天」键发到别的键上——编译过、不报错、真机上就是不对。
 
 真机这一侧只看两样东西：**日志原文**和**截图**。帧率一律以 F3 截图为准（`dumpsys gfxinfo` 量的是应用 UI 层，`T: 120 (mailbox) @120Hz` 是同步模式与刷新率，两个都不是帧率）。
 
@@ -247,7 +247,7 @@ cd src-tauri\gen\android
   | `src-tauri/src/android_sdl.rs` | 158 | `SDL_main` 的落点，游戏 boot 跑在 SDL 的 SDLThread 上 |
   | `SdlMinecraftActivity.kt` | 197 | 只填 SDL 的四个钩子（库顺序、入口函数名、Surface 由父类建、方向钉死）+ 16 个 JNI 声明与注入层挂载 |
 - **加载器安装跑在进程内 JVM 里**：`loaders.rs` 的 `install_with_inproc_java`——把 Forge / NeoForge 安装器的 processor 主类加载进已经起来的 JVM、逐步骤反射调用，跑完按 profile `outputs` 声明的 sha1 校验产物，全程不 exec Java。上游没有可抄的等价物：官方安装器要外部 `java -jar`，安卓那几家（FCL / Zalith / Amethyst）走的是内嵌外部运行层，本仓库既不搬它们的代码也不内嵌它们的产物（界线见[来源与许可](#来源与许可)）。配套的 **③.5 JPMS 普查** 与 **异常栈逐帧另起行打印** 也是为这一步现写的（在 `android_boot.rs`）。
-- **前端与后端**：`src-tauri/src/` 30 个文件 / **41,070 行**，桌面 `cargo test` 全绿才出包（254 passed / 5 ignored，其中包含安卓线的映射与启动链测试）。界面是 React 19 自写，无 UI 框架。
+- **前端与后端**：`src-tauri/src/` 30 个文件 / **41,070 行**，桌面 `cargo test` 全绿才出包（275 passed / 5 ignored，其中包含安卓线的映射与启动链测试）。界面是 React 19 自写，无 UI 框架。
 - **构建脚本**：`scripts/` 下的原生层打包与运行层索引脚本（`lwjgl-core-pack.sh` / `libffi-pack.sh` / `vma-pack.sh` / `flite-stub-pack.sh` / `vk-surface-pack.sh` / `android-natives-pack.sh` / `jre-pack.py`），每颗产出后自带符号与依赖自检。
 - **文档**：`docs/wiki/` 101 篇实现文档，其中安卓那条链单独一页（见[文档与 Wiki](#文档与-wiki)）。
 
