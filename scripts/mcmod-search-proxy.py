@@ -217,6 +217,7 @@ def redis_set(key, value):
     except Exception:
         pass
 
+
 try:
     os.makedirs(CACHE_DIR)
 except OSError as e:

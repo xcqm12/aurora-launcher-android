@@ -6,6 +6,7 @@ package me.aurora.companion.forge;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
+
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
@@ -36,12 +37,17 @@ import java.util.concurrent.CompletableFuture;
  * 代替玩家移动、挖掘、攻击或操作背包。
  *
  * <p>多人服务器（服务端没有本模组）时退化为本地幽灵实体，只会跟随 / 待命 / 探索。</p>
+ *
+ * @since 1.0.3
  */
 public final class ClientCompanion {
     static final Gson GSON = new Gson();
     static final Logger LOGGER = LoggerFactory.getLogger("aurora-companion");
     private static final String PREFIX = "#ai";
-    /** 多人回退幽灵实体的固定实体 id（仅客户端，避免与真实实体冲突）。 */
+
+    /**
+     * 多人回退幽灵实体的固定实体 id（仅客户端，避免与真实实体冲突）。
+     */
     private static final int GHOST_ENTITY_ID = 95270001;
     private static final int OBSERVE_FLUSH_TICKS = 400;
     private static final int MAX_BUFFER = 40;
@@ -57,7 +63,10 @@ public final class ClientCompanion {
     private static String lastDimension = "";
     private static int lookTicks = 0;
     private static final ArrayDeque<String> eventBuffer = new ArrayDeque<>();
-    /** 仅多人回退时使用的客户端幽灵实体。 */
+
+    /**
+     * 仅多人回退时使用的客户端幽灵实体。
+     */
     private static XiaoqiEntity ghost;
     private static Vec3 ghostWanderTarget;
     private static int ghostWanderCooldown = 0;
@@ -69,7 +78,9 @@ public final class ClientCompanion {
     private ClientCompanion() {
     }
 
-    /** 仅客户端（{@code FMLEnvironment.dist.isClient()}）时调用一次。 */
+    /**
+     * 仅客户端（{@code FMLEnvironment.dist.isClient()}）时调用一次。
+     */
     public static void init() {
         port = System.getProperty("aurora.ai.port", "");
         token = System.getProperty("aurora.ai.token", "");
@@ -81,10 +92,13 @@ public final class ClientCompanion {
         }
 
         MinecraftForge.EVENT_BUS.register(new Object() {
-            /** 拦截 #ai 前缀的私聊转给伙伴，其余聊天只作为观察素材记录。 */
+            /**
+             * 拦截 #ai 前缀的私聊转给伙伴，其余聊天只作为观察素材记录。
+             */
             @SubscribeEvent(priority = EventPriority.HIGHEST)
             public void onClientChat(ClientChatEvent event) {
                 String message = event.getMessage();
+
                 // 拦截 #ai 私聊伙伴；普通聊天作为观察素材
                 if (inWorld && message.startsWith(PREFIX)) {
                     String question = message.substring(PREFIX.length()).trim();
@@ -97,7 +111,9 @@ public final class ClientCompanion {
                 record("聊天", message);
             }
 
-            /** 把系统消息截断后记进观察缓冲，供下一轮对话当上下文。 */
+            /**
+             * 把系统消息截断后记进观察缓冲，供下一轮对话当上下文。
+             */
             @SubscribeEvent
             public void onChatReceived(ClientChatReceivedEvent event) {
                 if (inWorld) {
@@ -109,7 +125,9 @@ public final class ClientCompanion {
                 }
             }
 
-            /** 进世界后向启动器打招呼，拿到问候语再回显到聊天栏。 */
+            /**
+             * 进世界后向启动器打招呼，拿到问候语再回显到聊天栏。
+             */
             @SubscribeEvent
             public void onLoggingIn(ClientPlayerNetworkEvent.LoggingIn event) {
                 inWorld = true;
@@ -125,7 +143,9 @@ public final class ClientCompanion {
                 });
             }
 
-            /** 退出世界时清掉幽灵实体与观察缓冲，别把旧状态带进下一局。 */
+            /**
+             * 退出世界时清掉幽灵实体与观察缓冲，别把旧状态带进下一局。
+             */
             @SubscribeEvent
             public void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
                 inWorld = false;
@@ -139,7 +159,9 @@ public final class ClientCompanion {
                 }
             }
 
-            /** 只在 phase=END 时推进观察与上报节拍，避免一拍跑两遍。 */
+            /**
+             * 只在 phase=END 时推进观察与上报节拍，避免一拍跑两遍。
+             */
             @SubscribeEvent
             public void onClientTick(TickEvent.ClientTickEvent event) {
                 if (event.phase != TickEvent.Phase.END) {
@@ -182,6 +204,7 @@ public final class ClientCompanion {
         if (lookTicks > 0) {
             lookTicks--;
         }
+
         // 单人世界由服务端真实实体自己活动；只有多人服务器才使用本地幽灵回退。
         if (!client.isSingleplayer()) {
             tickGhost(client);
@@ -272,7 +295,9 @@ public final class ClientCompanion {
 
     /* ── 动作分发：单人交给服务端小七实体，多人只操作本地幽灵 ─── */
 
-    /** 伙伴现状：单人读服务端实体上报的快照，多人只有幽灵模式的说明。 */
+    /**
+     * 伙伴现状：单人读服务端实体上报的快照，多人只有幽灵模式的说明。
+     */
     private static String companionState() {
         Minecraft client = Minecraft.getInstance();
         if (client == null) {
@@ -400,7 +425,9 @@ public final class ClientCompanion {
         });
     }
 
-    /** 把小七这一段的执行结果送回启动器，让伙伴下一轮知道自己到底做成没有。 */
+    /**
+     * 把小七这一段的执行结果送回启动器，让伙伴下一轮知道自己到底做成没有。
+     */
     private static void flushResults() {
         if (!active) {
             return;

@@ -19,16 +19,28 @@ import org.slf4j.LoggerFactory;
  *
  * <p>小七只在客户端世界生成（幽灵实体，服务端不可见）；外观是银铃（GLM 狐娘）
  * GeckoLib 模型（模型渲染与自动执行逻辑在客户端入口）。</p>
+ *
+ * @since 1.0.3
  */
 public class AuroraCompanionMod implements ModInitializer {
-    /** 模组 id，注册表前缀与资源路径都以它为准。 */
+    /**
+     * 模组 id，注册表前缀与资源路径都以它为准。
+     */
     public static final String MOD_ID = "aurora-companion";
-    /** 模组自己的 logger，日志以 id 打头，方便在启动器日志里过滤。 */
+
+    /**
+     * 模组自己的 logger，日志以 id 打头，方便在启动器日志里过滤。
+     */
     public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
-    /** 实体注册用的 id。 */
+
+    /**
+     * 实体注册用的 id。
+     */
     public static final ResourceLocation XIAOQI_ID = ResourceLocation.fromNamespaceAndPath(MOD_ID, "xiaoqi");
 
-    /** 注册出来的实体类型，Fabric 侧没有延迟注册器所以直接进注册表。 */
+    /**
+     * 注册出来的实体类型，Fabric 侧没有延迟注册器所以直接进注册表。
+     */
     public static final EntityType<XiaoqiEntity> XIAOQI = Registry.register(
             BuiltInRegistries.ENTITY_TYPE,
             XIAOQI_ID,
@@ -37,7 +49,9 @@ public class AuroraCompanionMod implements ModInitializer {
                     .clientTrackingRange(10)
                     .build(MOD_ID + ":xiaoqi"));
 
-    /** 通用入口：注册实体类型与属性，渲染器留给客户端入口挂。 */
+    /**
+     * 通用入口：注册实体类型与属性，渲染器留给客户端入口挂。
+     */
     @Override
     public void onInitialize() {
         FabricDefaultAttributeRegistry.register(XIAOQI, XiaoqiEntity.createAttributes());

@@ -4,16 +4,14 @@
  */
 package me.aurora.companionexp;
 
-import java.io.InputStreamReader;
-import java.io.Reader;
-import java.nio.charset.StandardCharsets;
-import java.util.Map;
-import java.util.Optional;
-
 import com.google.gson.Gson;
 import com.google.gson.annotations.SerializedName;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
+
+import software.bernie.geckolib.cache.object.GeoBone;
+import software.bernie.geckolib.renderer.GeoRenderer;
+import software.bernie.geckolib.renderer.layer.GeoRenderLayer;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.MultiBufferSource;
@@ -21,15 +19,19 @@ import net.minecraft.client.renderer.RenderType;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.packs.resources.Resource;
 
-import software.bernie.geckolib.cache.object.GeoBone;
-import software.bernie.geckolib.renderer.GeoRenderer;
-import software.bernie.geckolib.renderer.layer.GeoRenderLayer;
+import java.io.InputStreamReader;
+import java.io.Reader;
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import java.util.Optional;
 
 /**
  * 把 bbmodel 里的网格元素（Blockbench 5.0 的 mesh：脸颊、眼片、裙侧垂链、
  * 迷你蓝鲸……）画出来。GeckoLib 4.8.4 能反序列化 poly_mesh 但渲染路径不读它，
  * 网格数据由模型转换脚本导出成 mesh/silver_bell_mesh.json：按骨骼分组的四边形，
  * 坐标是「格」单位，UV 已归一化，法线取顶点绕序的叉积。
+ *
+ * @since 1.0.3
  */
 public class XiaoqiMeshLayer extends GeoRenderLayer<XiaoqiEntity> {
 
@@ -41,12 +43,16 @@ public class XiaoqiMeshLayer extends GeoRenderLayer<XiaoqiEntity> {
     };
     private static MeshData cache;
 
-    /** 挂进 GeckoLib 渲染管线的网格层；模型数据缺失时只降级告警，不让实体渲染不出来。 */
+    /**
+     * 挂进 GeckoLib 渲染管线的网格层；模型数据缺失时只降级告警，不让实体渲染不出来。
+     */
     public XiaoqiMeshLayer(GeoRenderer<XiaoqiEntity> renderer) {
         super(renderer);
     }
 
-    /** 把 GeckoLib 的骨骼换成随包网格数据；网格缺失或骨骼隐藏时跳过，不影响其余骨骼。 */
+    /**
+     * 把 GeckoLib 的骨骼换成随包网格数据；网格缺失或骨骼隐藏时跳过，不影响其余骨骼。
+     */
     @Override
     public void renderForBone(PoseStack poseStack, XiaoqiEntity animatable, GeoBone bone, RenderType renderType,
             MultiBufferSource bufferSource, VertexConsumer buffer, float partialTick,

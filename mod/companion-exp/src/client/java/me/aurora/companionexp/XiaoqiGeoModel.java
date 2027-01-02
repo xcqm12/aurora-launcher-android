@@ -4,15 +4,17 @@
  */
 package me.aurora.companionexp;
 
-import net.minecraft.client.renderer.RenderType;
-import net.minecraft.resources.ResourceLocation;
-
 import software.bernie.geckolib.model.GeoModel;
 import software.bernie.geckolib.renderer.GeoRenderer;
+
+import net.minecraft.client.renderer.RenderType;
+import net.minecraft.resources.ResourceLocation;
 
 /**
  * 小七（银铃 · GLM 狐娘）的 GeckoLib 模型入口：geo / texture / animation 三份资源。
  * 资源来自模型工程的转换产物（银铃 bbmodel → Bedrock 几何 + 12 段动画）。
+ *
+ * @since 1.0.3
  */
 public class XiaoqiGeoModel extends GeoModel<XiaoqiEntity> {
 
@@ -23,25 +25,33 @@ public class XiaoqiGeoModel extends GeoModel<XiaoqiEntity> {
     private static final ResourceLocation ANIMATION =
             ResourceLocation.fromNamespaceAndPath(XiaoqiMod.MOD_ID, "animations/silver_bell.animation.json");
 
-    /** 指向随包的 silver_bell 骨骼模型。 */
+    /**
+     * 指向随包的 silver_bell 骨骼模型。
+     */
     @Override
     public ResourceLocation getModelResource(XiaoqiEntity animatable, GeoRenderer<XiaoqiEntity> renderer) {
         return MODEL;
     }
 
-    /** 指向 silver_bell 的实体贴图。 */
+    /**
+     * 指向 silver_bell 的实体贴图。
+     */
     @Override
     public ResourceLocation getTextureResource(XiaoqiEntity animatable, GeoRenderer<XiaoqiEntity> renderer) {
         return TEXTURE;
     }
 
-    /** 指向 silver_bell 的动画表。 */
+    /**
+     * 指向 silver_bell 的动画表。
+     */
     @Override
     public ResourceLocation getAnimationResource(XiaoqiEntity animatable) {
         return ANIMATION;
     }
 
-    /** 用 entityCutoutNoCull：伙伴常站在玩家背后，被视锥裁掉就看不见了。 */
+    /**
+     * 用 entityCutoutNoCull：伙伴常站在玩家背后，被视锥裁掉就看不见了。
+     */
     @Override
     public RenderType getRenderType(XiaoqiEntity animatable, ResourceLocation texture) {
         return RenderType.entityCutoutNoCull(texture);

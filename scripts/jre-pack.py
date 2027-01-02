@@ -109,11 +109,11 @@ def ar_entries(blob):
         raise SystemExit("not a debian ar archive")
     pos = 8
     while pos + 60 <= len(blob):
-        header = blob[pos : pos + 60]
+        header = blob[pos: pos + 60]
         pos += 60
         name = header[0:16].decode("ascii", "replace").rstrip()
         size = int(header[48:58].decode("ascii").strip())
-        data = blob[pos : pos + size]
+        data = blob[pos: pos + size]
         pos += size + (size & 1)
         yield name, data
 
@@ -208,7 +208,7 @@ def patch_runpath(members):
                 bare.append(path)
             continue
         pos, budget = found
-        old = bytes(blob[pos : pos + budget])
+        old = bytes(blob[pos: pos + budget])
         if not old.startswith((b"/", b"$", b".")):
             log(f"  ?? {path} RUNPATH 看起来不是路径，跳过：{old[:40]!r}")
             continue
@@ -223,7 +223,7 @@ def patch_runpath(members):
             log(f"  !! {path} RUNPATH 余量不足（{budget}<{len(value)}），保持原值")
             continue
         patch = value.encode() + b"\0" * (budget + 1 - len(value))
-        blob[pos : pos + budget + 1] = patch
+        blob[pos: pos + budget + 1] = patch
         members[path] = bytes(blob)
         rewritten += 1
     if unexpected:

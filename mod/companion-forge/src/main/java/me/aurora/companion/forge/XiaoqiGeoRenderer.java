@@ -4,12 +4,14 @@
  */
 package me.aurora.companion.forge;
 
-import net.minecraft.client.renderer.entity.EntityRendererProvider;
-
 import software.bernie.geckolib.renderer.GeoEntityRenderer;
+
+import net.minecraft.client.renderer.entity.EntityRendererProvider;
 
 /**
  * 小七的渲染器：GeckoLib 骨骼模型 + 网格层（脸颊、眼片、围裙刺绣鲸鱼等 mesh 元素）。
+ *
+ * @since 1.0.3
  */
 public class XiaoqiGeoRenderer extends GeoEntityRenderer<XiaoqiEntity> {
 

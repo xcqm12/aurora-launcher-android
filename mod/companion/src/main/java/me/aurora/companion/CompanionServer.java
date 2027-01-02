@@ -4,9 +4,6 @@
  */
 package me.aurora.companion;
 
-import java.util.ArrayList;
-import java.util.List;
-
 import com.google.gson.JsonObject;
 
 import net.minecraft.server.MinecraftServer;
@@ -15,17 +12,24 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.Vec3;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * 服务端的小七管理：进世界时在玩家身边生成、跨维度迁移、离线清理、接收动作指令。
  *
  * <p>小七是真正注册在服务端的独立实体，不依赖也不操控玩家角色；单人世界由集成服务端
  * 运行，多人服务器若没有安装本模组则客户端会自动退化为本地幽灵。</p>
+ *
+ * @since 1.0.3
  */
 public final class CompanionServer {
     private CompanionServer() {
     }
 
-    /** 玩家登录 / 重生 / 换维度后调用：确保其身边有一只小七。 */
+    /**
+     * 玩家登录 / 重生 / 换维度后调用：确保其身边有一只小七。
+     */
     public static XiaoqiEntity ensureCompanion(ServerPlayer player) {
         if (player == null || player.level().isClientSide) {
             return null;
@@ -66,7 +70,9 @@ public final class CompanionServer {
         return keep;
     }
 
-    /** 跨维度 / 重生时把随身物品带到新世界里的小七身上，并移除旧实体。 */
+    /**
+     * 跨维度 / 重生时把随身物品带到新世界里的小七身上，并移除旧实体。
+     */
     public static void relocateForOwner(ServerPlayer owner, XiaoqiEntity old) {
         if (owner == null || old == null || old.level().isClientSide) {
             return;
@@ -78,12 +84,16 @@ public final class CompanionServer {
         }
     }
 
-    /** 处理客户端发来的动作指令。 */
+    /**
+     * 处理客户端发来的动作指令。
+     */
     public static void handleAction(ServerPlayer player, String action, String target, int count) {
         handleAction(player, action, target, count, null);
     }
 
-    /** 带结构化参数的版本：params 是模型写来的，缺省时回退到 target / count。 */
+    /**
+     * 带结构化参数的版本：params 是模型写来的，缺省时回退到 target / count。
+     */
     public static void handleAction(ServerPlayer player, String action, String target, int count, JsonObject params) {
         if (player == null || player.level().isClientSide) {
             return;
@@ -94,7 +104,9 @@ public final class CompanionServer {
         }
     }
 
-    /** 玩家退出世界：把随身物品交给玩家并移除小七（下次登录重新生成）。 */
+    /**
+     * 玩家退出世界：把随身物品交给玩家并移除小七（下次登录重新生成）。
+     */
     public static void removeFor(ServerPlayer player) {
         if (player == null || player.level().isClientSide) {
             return;

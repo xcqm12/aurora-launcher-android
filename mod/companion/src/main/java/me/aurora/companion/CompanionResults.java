@@ -13,6 +13,8 @@ import java.util.List;
  * <p>服务端 AI 线程只负责 push，客户端 tick 定期 drain 并 POST 给启动器的 /result，
  * 启动器把它写成对话里的一条系统消息——这样伙伴下一轮就知道自己到底做成没有，
  * 而不是永远以为「我这就去」。队列上限防刷屏，超了丢最旧的。</p>
+ *
+ * @since 1.0.3
  */
 public final class CompanionResults {
     private static final int MAX_PENDING = 8;
@@ -32,7 +34,9 @@ public final class CompanionResults {
         PENDING.add(message.length() > 160 ? message.substring(0, 160) : message);
     }
 
-    /** 取走并清空；没有新结果时返回空列表。 */
+    /**
+     * 取走并清空；没有新结果时返回空列表。
+     */
     static synchronized List<String> drain() {
         if (PENDING.isEmpty()) {
             return List.of();
@@ -47,12 +51,16 @@ public final class CompanionResults {
         latestState = "";
     }
 
-    /** 服务端 AI 线程定期刷新的小七现状（模式 + 随身栏）；客户端只读字符串。 */
+    /**
+     * 服务端 AI 线程定期刷新的小七现状（模式 + 随身栏）；客户端只读字符串。
+     */
     static void publishState(String state) {
         latestState = state == null ? "" : state;
     }
 
-    /** 服务端 AI 线程发布的小七现状字符串（模式 + 随身栏）；还没发布过时为空串。 */
+    /**
+     * 服务端 AI 线程发布的小七现状字符串（模式 + 随身栏）；还没发布过时为空串。
+     */
     public static String state() {
         return latestState;
     }

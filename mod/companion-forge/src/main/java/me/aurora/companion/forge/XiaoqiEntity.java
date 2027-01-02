@@ -4,14 +4,16 @@
  */
 package me.aurora.companion.forge;
 
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.UUID;
-
 import com.google.gson.JsonObject;
+
+import software.bernie.geckolib.animatable.GeoEntity;
+import software.bernie.geckolib.core.animatable.instance.AnimatableInstanceCache;
+import software.bernie.geckolib.core.animation.AnimatableManager;
+import software.bernie.geckolib.core.animation.AnimationController;
+import software.bernie.geckolib.core.animation.AnimationState;
+import software.bernie.geckolib.core.animation.RawAnimation;
+import software.bernie.geckolib.core.object.PlayState;
+import software.bernie.geckolib.util.GeckoLibUtil;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.NonNullList;
@@ -37,8 +39,8 @@ import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Monster;
-import net.minecraft.world.item.Item;
 import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.crafting.CraftingRecipe;
@@ -54,14 +56,12 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.registries.ForgeRegistries;
 
-import software.bernie.geckolib.animatable.GeoEntity;
-import software.bernie.geckolib.core.animatable.instance.AnimatableInstanceCache;
-import software.bernie.geckolib.core.animation.AnimatableManager;
-import software.bernie.geckolib.core.animation.AnimationController;
-import software.bernie.geckolib.core.animation.AnimationState;
-import software.bernie.geckolib.core.animation.RawAnimation;
-import software.bernie.geckolib.core.object.PlayState;
-import software.bernie.geckolib.util.GeckoLibUtil;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 
 /**
  * 小七的实体本体：一个独立存在、可自行移动与干活的伙伴（银铃 · GLM 狐娘模型）。
@@ -69,9 +69,13 @@ import software.bernie.geckolib.util.GeckoLibUtil;
  * <p>单人世界由服务端生成并驱动（{@link CompanionServer}）：寻路跟随、自行探索、
  * 挖掘方块 / 拾取掉落物并把战利品交给玩家；玩家保持完全自主，不再由模组代替操作。
  * 多人服务器（服务端没有本模组）时退化为客户端本地幽灵实体，只会跟随 / 待命 / 探索。</p>
+ *
+ * @since 1.0.3
  */
 public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
-    /** 行为模式：跟随 / 待命 / 探索 / 收集 / 拾取 / 战斗。 */
+    /**
+     * 行为模式：跟随 / 待命 / 探索 / 收集 / 拾取 / 战斗。
+     */
     public enum Mode {
         FOLLOW("跟随"),
         STOP("待命"),
@@ -80,29 +84,47 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         PICKUP("拾取"),
         FIGHT("战斗");
 
-        /** 中文显示名，只用于界面与 `/result` 回显；不要按字面顺序重排枚举——`byOrdinal` 吃的是序号。 */
+        /**
+         * 中文显示名，只用于界面与 `/result` 回显；不要按字面顺序重排枚举——`byOrdinal` 吃的是序号。
+         */
         public final String label;
 
         Mode(String label) {
             this.label = label;
         }
 
-        /** 按序号还原模式，越界一律回落 `FOLLOW`：老存档里可能写着这版没见过的序号。 */
+        /**
+         * 按序号还原模式，越界一律回落 `FOLLOW`：老存档里可能写着这版没见过的序号。
+         */
         public static Mode byOrdinal(int ordinal) {
             Mode[] values = values();
             return ordinal >= 0 && ordinal < values.length ? values[ordinal] : FOLLOW;
         }
     }
 
-    /** 空动作：动画层回到待机，`workTicks` 也在这里归零。 */
+    /**
+     * 空动作：动画层回到待机，`workTicks` 也在这里归零。
+     */
     public static final int WORK_NONE = 0;
-    /** 挖掘动作，挥臂对准正在破的方块。 */
+
+    /**
+     * 挖掘动作，挥臂对准正在破的方块。
+     */
     public static final int WORK_MINE = 1;
-    /** 敲打动作（砍 / 锤），用于不破坏方块但要有声音的动作。 */
+
+    /**
+     * 敲打动作（砍 / 锤），用于不破坏方块但要有声音的动作。
+     */
     public static final int WORK_HAMMER = 2;
-    /** 浇水动作，对着耕地或作物表演一拍。 */
+
+    /**
+     * 浇水动作，对着耕地或作物表演一拍。
+     */
     public static final int WORK_WATER = 3;
-    /** 攻击动作，只在真的锁定目标时亮起。 */
+
+    /**
+     * 攻击动作，只在真的锁定目标时亮起。
+     */
     public static final int WORK_ATTACK = 4;
 
     private static final Component DISPLAY_NAME = Component.literal("§d小七");
@@ -120,12 +142,18 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
     private static final int TASK_TIMEOUT_TICKS = 20 * 90;
 
     private final AnimatableInstanceCache geoCache = GeckoLibUtil.createInstanceCache(this);
-    /** 小七随身带着、准备交给玩家的战利品。 */
+
+    /**
+     * 小七随身带着、准备交给玩家的战利品。
+     */
     private final NonNullList<ItemStack> carried = NonNullList.withSize(CARRIED_SLOTS, ItemStack.EMPTY);
     private final Map<Long, Long> failedBlocks = new HashMap<>();
 
     private UUID ownerUUID;
-    /** 多人服务器回退：只在客户端存在的幽灵实体标记。 */
+
+    /**
+     * 多人服务器回退：只在客户端存在的幽灵实体标记。
+     */
     private boolean ghost;
 
     /* ── 客户端幽灵回退字段 ─────────────────────────────── */
@@ -183,9 +211,15 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
     private String smeltKind = "";
     private int smeltAmount = 0;
     private BlockPos smeltPos = null;
-    /** 玩家点名要打的生物类型；空 = 任何敌对生物。 */
+
+    /**
+     * 玩家点名要打的生物类型；空 = 任何敌对生物。
+     */
     private String fightKind = "";
-    /** 拾取任务的额度：捡够 pickupWanted 件就收手（0 = 不限）。 */
+
+    /**
+     * 拾取任务的额度：捡够 pickupWanted 件就收手（0 = 不限）。
+     */
     private int pickupWanted = 0;
     private int pickupDone = 0;
 
@@ -201,7 +235,9 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
     private double stuckX;
     private double stuckZ;
 
-    /** 构造即定死「静音、无敌、不消失、名牌常驻」；这几项若留给外部设置，客户端会先同步到错的初态。 */
+    /**
+     * 构造即定死「静音、无敌、不消失、名牌常驻」；这几项若留给外部设置，客户端会先同步到错的初态。
+     */
     public XiaoqiEntity(EntityType<? extends XiaoqiEntity> type, Level level) {
         super(type, level);
         setSilent(true);
@@ -212,12 +248,16 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         setMaxUpStep(1.0F);
     }
 
-    /** 属性基线只有血量 / 速度 / 跟随距离三项，不注册攻击伤害——它是伙伴，不是战斗单位。 */
+    /**
+     * 属性基线只有血量 / 速度 / 跟随距离三项，不注册攻击伤害——它是伙伴，不是战斗单位。
+     */
     public static AttributeSupplier.Builder createAttributes() {
         return MobAttributes.create();
     }
 
-    /** 单例工具，避免与 Mob.createMobAttributes 的静态导入混淆。 */
+    /**
+     * 单例工具，避免与 Mob.createMobAttributes 的静态导入混淆。
+     */
     private static final class MobAttributes {
         private static AttributeSupplier.Builder create() {
             return PathfinderMob.createMobAttributes()
@@ -238,50 +278,68 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         this.entityData.define(DATA_RUNNING, false);
     }
 
-    /** 名牌写死成内置显示名，命名牌改不动它——伙伴的名字要和外观一致。 */
+    /**
+     * 名牌写死成内置显示名，命名牌改不动它——伙伴的名字要和外观一致。
+     */
     @Override
     public Component getCustomName() {
         return DISPLAY_NAME;
     }
 
-    /** 恒为真，配合 getCustomName 让头顶名牌始终有内容。 */
+    /**
+     * 恒为真，配合 getCustomName 让头顶名牌始终有内容。
+     */
     @Override
     public boolean hasCustomName() {
         return true;
     }
 
-    /** 名牌常驻显示，不随距离淡出。 */
+    /**
+     * 名牌常驻显示，不随距离淡出。
+     */
     @Override
     public boolean isCustomNameVisible() {
         return true;
     }
 
-    /** 当前行为模式，读的是同步数据通道，客户端渲染与命令回显看到的是同一个值。 */
+    /**
+     * 当前行为模式，读的是同步数据通道，客户端渲染与命令回显看到的是同一个值。
+     */
     public Mode mode() {
         return Mode.byOrdinal(entityData.get(DATA_MODE));
     }
 
-    /** 把模式写进同步数据通道；导航与 AI 目标由下一拍自己收敛，这里不硬打断。 */
+    /**
+     * 把模式写进同步数据通道；导航与 AI 目标由下一拍自己收敛，这里不硬打断。
+     */
     public void setMode(Mode mode) {
         entityData.set(DATA_MODE, mode.ordinal());
     }
 
-    /** 当前表演动作（`WORK_*` 之一），只驱动动画，不代表真的在打谁。 */
+    /**
+     * 当前表演动作（`WORK_*` 之一），只驱动动画，不代表真的在打谁。
+     */
     public int getWork() {
         return entityData.get(DATA_WORK);
     }
 
-    /** 同步出去的「在走」标志，供动画层选走/待机。 */
+    /**
+     * 同步出去的「在走」标志，供动画层选走/待机。
+     */
     public boolean isMoving() {
         return entityData.get(DATA_MOVING);
     }
 
-    /** 同步出去的「在跑」标志，优先级高于 `isMoving`。 */
+    /**
+     * 同步出去的「在跑」标志，优先级高于 `isMoving`。
+     */
     public boolean isRunning() {
         return entityData.get(DATA_RUNNING);
     }
 
-    /** 设置当前表演动作（时长由调用方给的 tick 数决定）。 */
+    /**
+     * 设置当前表演动作（时长由调用方给的 tick 数决定）。
+     */
     public void setWork(int work, int ticks) {
         if (work == WORK_NONE) {
             clearWork();
@@ -293,7 +351,9 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         workTicks = Math.max(workTicks, Math.max(1, ticks));
     }
 
-    /** 把动作清零并复位动画时钟；`setWork(WORK_NONE, _)` 走的也是这里。 */
+    /**
+     * 把动作清零并复位动画时钟；`setWork(WORK_NONE, _)` 走的也是这里。
+     */
     public void clearWork() {
         workTicks = 0;
         if (entityData.get(DATA_WORK) != WORK_NONE) {
@@ -301,46 +361,62 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         }
     }
 
-    /** 认领者的 UUID，`null` 表示还没人认领。 */
+    /**
+     * 认领者的 UUID，`null` 表示还没人认领。
+     */
     public UUID getOwnerUUID() {
         return ownerUUID;
     }
 
-    /** 绑定认领者；跟随、指令与掉落归属都以它为准。 */
+    /**
+     * 绑定认领者；跟随、指令与掉落归属都以它为准。
+     */
     public void setOwnerUUID(UUID ownerUUID) {
         this.ownerUUID = ownerUUID;
     }
 
-    /** 按 UUID 比对归属；任一侧为空都判 `false`，不抛异常。 */
+    /**
+     * 按 UUID 比对归属；任一侧为空都判 `false`，不抛异常。
+     */
     public boolean isOwnedBy(Entity entity) {
         return ownerUUID != null && entity != null && ownerUUID.equals(entity.getUUID());
     }
 
-    /** 永不因玩家走远而被清理，伙伴要跨维度活下来。 */
+    /**
+     * 永不因玩家走远而被清理，伙伴要跨维度活下来。
+     */
     @Override
     public boolean removeWhenFarAway(double distanceToClosestPlayer) {
         return false;
     }
 
-    /** 不接受推动：玩家挤不动它，它也不挤别人。 */
+    /**
+     * 不接受推动：玩家挤不动它，它也不挤别人。
+     */
     @Override
     public boolean isPushable() {
         return false;
     }
 
-    /** 不参与实体碰撞，免得挡在玩家前面卡走位。 */
+    /**
+     * 不参与实体碰撞，免得挡在玩家前面卡走位。
+     */
     @Override
     public boolean canBeCollidedWith() {
         return false;
     }
 
-    /** 故意留空——所有行为都由 customServerAiStep 的状态机驱动，不挂原版 AI 目标。 */
+    /**
+     * 故意留空——所有行为都由 customServerAiStep 的状态机驱动，不挂原版 AI 目标。
+     */
     @Override
     protected void registerGoals() {
         // 所有行为都由 customServerAiStep 里的状态机驱动；不注册原版 AI 目标。
     }
 
-    /** 幽灵态直接跳过原版 AI 步进，位置交给客户端自己推进。 */
+    /**
+     * 幽灵态直接跳过原版 AI 步进，位置交给客户端自己推进。
+     */
     @Override
     public void aiStep() {
         if (ghost) {
@@ -349,13 +425,17 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         super.aiStep();
     }
 
-    /** 标准 tick；动画与状态机都不在这里推进。 */
+    /**
+     * 标准 tick；动画与状态机都不在这里推进。
+     */
     @Override
     public void tick() {
         super.tick();
     }
 
-    /** GeckoLib 取的动画时钟：幽灵态用客户端累计值，正常态用实体 tickCount。 */
+    /**
+     * GeckoLib 取的动画时钟：幽灵态用客户端累计值，正常态用实体 tickCount。
+     */
     @Override
     public double getTick(Object entity) {
         return ghost ? animTicks : tickCount;
@@ -373,7 +453,9 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         ContainerHelper.saveAllItems(tag, carried);
     }
 
-    /** 读回认领者、模式与随身栏；字段缺失就按默认值走，不抛异常。 */
+    /**
+     * 读回认领者、模式与随身栏；字段缺失就按默认值走，不抛异常。
+     */
     @Override
     public void readAdditionalSaveData(CompoundTag tag) {
         super.readAdditionalSaveData(tag);
@@ -396,22 +478,30 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         setPersistenceRequired();
     }
 
-    /** 是否幽灵态；为真时位置由客户端每 tick 自己推进，服务端不参与。 */
+    /**
+     * 是否幽灵态；为真时位置由客户端每 tick 自己推进，服务端不参与。
+     */
     public boolean isGhost() {
         return ghost;
     }
 
-    /** 幽灵态的悬停锚点，绕着它飘。 */
+    /**
+     * 幽灵态的悬停锚点，绕着它飘。
+     */
     public void setAnchor(Vec3 anchor) {
         this.anchor = anchor;
     }
 
-    /** 为真时头锁定玩家，否则跟随移动方向。 */
+    /**
+     * 为真时头锁定玩家，否则跟随移动方向。
+     */
     public void setLookingAtPlayer(boolean lookingAtPlayer) {
         this.lookingAtPlayer = lookingAtPlayer;
     }
 
-    /** 仅幽灵实体使用：由客户端每 tick 推进位置与动画时钟。 */
+    /**
+     * 仅幽灵实体使用：由客户端每 tick 推进位置与动画时钟。
+     */
     public void clientTick() {
         if (!ghost || !level().isClientSide) {
             return;
@@ -529,6 +619,7 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
             teleportNearOwner(owner);
             return;
         }
+
         // 顺手捡起附近的掉落物，再交回给玩家。
         if (targetItem == null || targetItem.isRemoved() || targetItem.getItem().isEmpty()) {
             targetItem = findNearestItem(6.0D, false);
@@ -649,7 +740,9 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         }
     }
 
-    /** 把随身物品放进玩家背包（放不下的掉在玩家脚下）；退出世界时也会调用。 */
+    /**
+     * 把随身物品放进玩家背包（放不下的掉在玩家脚下）；退出世界时也会调用。
+     */
     public void deliverCarried(ServerPlayer owner) {
         StringBuilder summary = new StringBuilder();
         int total = 0;
@@ -711,14 +804,18 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         return remaining;
     }
 
-    /** 交给新生成的小七继承（跨维度迁移用）。 */
+    /**
+     * 交给新生成的小七继承（跨维度迁移用）。
+     */
     public void copyCarriedFrom(XiaoqiEntity other) {
         for (int i = 0; i < Math.min(carried.size(), other.carried.size()); i++) {
             carried.set(i, other.carried.get(i).copy());
         }
     }
 
-    /** 把另一只小七随身的物品合并过来。 */
+    /**
+     * 把另一只小七随身的物品合并过来。
+     */
     public void absorbCarriedFrom(XiaoqiEntity other) {
         for (int i = 0; i < other.carried.size(); i++) {
             ItemStack stack = other.carried.get(i);
@@ -738,6 +835,7 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
             finishCollect(owner, "这件事花的时间有点久，我先停下了。");
             return;
         }
+
         // 刚挖下来的掉落物等落地/过拾取延迟，捡完再继续。
         if (dropWaitTicks > 0) {
             dropWaitTicks--;
@@ -862,7 +960,7 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
 
     private String normalizeKind(String kind) {
         String k = kind == null ? "" : kind.trim().toLowerCase();
-        if (k.isEmpty() || k.equals("wood") || k.equals("木材")) {
+        if (k.isEmpty() || "wood".equals(k) || "木材".equals(k)) {
             return "log";
         }
         return k;
@@ -1028,6 +1126,7 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
             tickGoPickup(targetItem, 1.05D);
             return;
         }
+
         // 身上有东西时先拿回去交给玩家，再继续探索。
         if (carriedCount() > 0 && distOwner > 3.4D) {
             if (distOwner <= 2.6D || nearHoriz(owner.position(), 2.6D)) {
@@ -1186,7 +1285,9 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
 
     /* ── 指令入口 ─────────────────────────────────────────── */
 
-    /** 旧版启动器（没有结构化参数）走这条路径。 */
+    /**
+     * 旧版启动器（没有结构化参数）走这条路径。
+     */
     public void handleServerAction(ServerPlayer owner, String action, String target, int count) {
         handleServerAction(owner, action, target, count, null);
     }
@@ -1253,7 +1354,7 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
                 taskTicks = 0;
                 noTargetTicks = 0;
                 fightKind = normalizeKind(prefer(param(params, "mob"), target));
-                if (fightKind.equals("log")) {
+                if ("log".equals(fightKind)) {
                     fightKind = "";
                 }
                 if (distanceTo(owner) > 18.0D) {
@@ -1353,7 +1454,9 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         }
     }
 
-    /** 兜底解析旧版 "120, 71, -44" 形式的坐标串。 */
+    /**
+     * 兜底解析旧版 "120, 71, -44" 形式的坐标串。
+     */
     private static double[] parseCoords(String raw) {
         if (raw == null || raw.isBlank()) {
             return null;
@@ -1381,7 +1484,9 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         return id != null && (id.getPath().equals(kind) || id.getPath().contains(kind));
     }
 
-    /** 从随身栏里按名字取出最多 max 件（max<=0 = 全部）。 */
+    /**
+     * 从随身栏里按名字取出最多 max 件（max<=0 = 全部）。
+     */
     private List<ItemStack> takeFromCarried(String kind, int max) {
         List<ItemStack> taken = new ArrayList<>();
         int want = max;
@@ -1405,7 +1510,9 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         return taken;
     }
 
-    /** 从玩家背包里按名字取走最多 max 件（放箱子、烧东西时随身栏空着就用玩家的材料）。 */
+    /**
+     * 从玩家背包里按名字取走最多 max 件（放箱子、烧东西时随身栏空着就用玩家的材料）。
+     */
     private List<ItemStack> takeFromInventory(ServerPlayer owner, String kind, int max) {
         List<ItemStack> taken = new ArrayList<>();
         var inventory = owner.getInventory();
@@ -1440,7 +1547,9 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         return total;
     }
 
-    /** 往容器里塞物品，返回没塞下的部分（容器满时）。 */
+    /**
+     * 往容器里塞物品，返回没塞下的部分（容器满时）。
+     */
     private static ItemStack insertIntoContainer(Container container, ItemStack stack) {
         ItemStack remaining = stack.copy();
         int size = container.getContainerSize();
@@ -1469,7 +1578,9 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         level().addFreshEntity(entity);
     }
 
-    /** 塞不进箱子也塞不进随身栏时的最后去处：掉在小七脚边，别凭空吞掉。 */
+    /**
+     * 塞不进箱子也塞不进随身栏时的最后去处：掉在小七脚边，别凭空吞掉。
+     */
     private void stashOrDrop(ItemStack stack) {
         if (stack.isEmpty()) {
             return;
@@ -1482,7 +1593,9 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
 
     /* ── 附加任务：走到坐标 / 箱子 / 熔炉 / 放置 ───────────── */
 
-    /** FOLLOW 模式下先处理已安排好的短任务；返回 true 表示这个 tick 被任务占用。 */
+    /**
+     * FOLLOW 模式下先处理已安排好的短任务；返回 true 表示这个 tick 被任务占用。
+     */
     private boolean tickPendingTask(ServerPlayer owner) {
         if (gotoTarget != null) {
             tickGoTo(owner);
@@ -1503,7 +1616,9 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         return false;
     }
 
-    /** 朝目标走过去：-1 = 走不过去，0 = 还在路上，1 = 已经站到位。 */
+    /**
+     * 朝目标走过去：-1 = 走不过去，0 = 还在路上，1 = 已经站到位。
+     */
     private int walkUpTo(Vec3 target, double reach, double heightTolerance) {
         if (nearHoriz(target, reach) && Math.abs(getY() - target.y) <= heightTolerance) {
             stopNavigation();
@@ -1781,7 +1896,9 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
                 + (fuel.isEmpty() ? "，不过手上没燃料。" : "，也塞了燃料，烧好就在里面。"));
     }
 
-    /** 熔炉的输入槽是 0 号；塞不进去就原样退回，别把原料丢进燃料槽。 */
+    /**
+     * 熔炉的输入槽是 0 号；塞不进去就原样退回，别把原料丢进燃料槽。
+     */
     private static ItemStack insertFurnaceInput(AbstractFurnaceBlockEntity furnace, ItemStack stack) {
         ItemStack slot = furnace.getItem(0);
         if (slot.isEmpty()) {
@@ -1798,7 +1915,9 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         return stack;
     }
 
-    /** 随手抓一块能烧的燃料；拿不到就返回空。 */
+    /**
+     * 随手抓一块能烧的燃料；拿不到就返回空。
+     */
     private ItemStack takeFuel() {
         for (String kind : new String[]{"coal", "charcoal", "planks", "log"}) {
             List<ItemStack> found = takeFromCarried(kind, 1);
@@ -1896,7 +2015,9 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
                 + (reason.isEmpty() ? "。" : "，" + reason));
     }
 
-    /** 小七身旁一圈里找一格空气、脚下有实块的位置。 */
+    /**
+     * 小七身旁一圈里找一格空气、脚下有实块的位置。
+     */
     private BlockPos findPlaceSpot() {
         BlockPos origin = blockPosition();
         for (int r = 1; r <= 3; r++) {
@@ -1961,7 +2082,9 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         notifyOwner(owner, "丢掉了 " + total + " 件" + (label.isEmpty() ? "东西" : label) + "，掉在我脚边。");
     }
 
-    /** 让小七在附近玩家的聊天框里说一句话。 */
+    /**
+     * 让小七在附近玩家的聊天框里说一句话。
+     */
     private void speak(ServerPlayer owner, String text) {
         if (text == null || text.isBlank()) {
             notifyOwner(owner, "想让我说什么呢？");
@@ -2275,7 +2398,9 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         stuckZ = getZ();
     }
 
-    /** 传送到玩家身边最近的空地（同一维度）。 */
+    /**
+     * 传送到玩家身边最近的空地（同一维度）。
+     */
     public void teleportNearOwner(ServerPlayer owner) {
         if (level().isClientSide) {
             return;
@@ -2310,7 +2435,9 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         clearWork();
     }
 
-    /** 在玩家周围找一块能站人的安全落点；找不到就退回玩家脚下。 */
+    /**
+     * 在玩家周围找一块能站人的安全落点；找不到就退回玩家脚下。
+     */
     public static Vec3 findSpawnSpot(ServerPlayer owner, Entity entity) {
         RandomSource random = owner.getRandom();
         for (int attempt = 0; attempt < 16; attempt++) {
@@ -2349,7 +2476,9 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         }
     }
 
-    /** 客户端上报状态用：模式 + 随身栏摘要（在服务端线程生成）。 */
+    /**
+     * 客户端上报状态用：模式 + 随身栏摘要（在服务端线程生成）。
+     */
     public String describeSelf() {
         StringBuilder text = new StringBuilder("小七当前模式=").append(mode().label);
         Map<String, Integer> counts = new java.util.LinkedHashMap<>();
@@ -2384,7 +2513,9 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         return geoCache;
     }
 
-    /** 注册 movement 与 work 两个动画控制器，表演动作期间由 work 盖掉行走动画。 */
+    /**
+     * 注册 movement 与 work 两个动画控制器，表演动作期间由 work 盖掉行走动画。
+     */
     @Override
     public void registerControllers(AnimatableManager.ControllerRegistrar controllers) {
         controllers.add(new AnimationController<>(this, "movement", 4, XiaoqiEntity::movementAnimation));

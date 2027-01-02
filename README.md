@@ -169,11 +169,31 @@ MC 26.4 的 Vulkan 后端把 `currentExtent` 与 `currentTransform` 原样拿去
 - **盯两秒屏幕就变幻灯片**：`inactivityFpsLimit` 默认 `afk`，见上面那条低负载预设。
 - **安卓线与桌面线在外部服务侧分不开人**：`launcher_user_agent()` 原来固定输出 `AuroraLauncher/CARGO_PKG_VERSION`，四段小版本期间 `CARGO_PKG_VERSION` 停在大版本不动，登记说的是「版本号随发布更新」而实际发不出去，且两条线在 MCIM 镜像看来是同一个客户端。现在取 `build_version()`（CI 注入的 tag 全量版本，本地构建回落），安卓构建在斜杠后追加 `(Android; +安卓仓地址)`——斜杠前的名字仍是 `AuroraLauncher`，镜像按名字放行不受影响。口径已按代码实际写的补登记在 [mcim-rust-api issue #12](https://github.com/mcmod-info-mirror/mcim-rust-api/issues/12)：接镜像的只有 `/modrinth/v2/search`、`/curseforge/v1/mods/search` 与 `POST /translate/curseforge` 三个接口，项目详情、文件列表与 jar 本体都不经镜像。
 
-### 代码体检（Gitee CodeCheck）：1843 → 1741，再往下就是「该改的改完，不该改的写清楚」
+### 代码体检（Gitee CodeCheck）：1843 → 1741 → 1631，剩下的绝大多数是上游代码与误判
 
-报告入口是安卓仓的 `codecheck/report?branch=main`，服务由华为云 CodeArts Check 提供。两轮口径都取自报告头部：2027-01-02 11:12 那次是 1843 条（致命 1 / 严重 6 / 一般 504 / 提示 1332，圈复杂度 3.76、重复率 26.2、有效代码 32,082 行），13:21 那次是 **1741 条（致命 1 / 严重 3 / 一般 448 / 提示 1289，圈复杂度 3.8、重复率 25.89、有效代码 32,467 行）**。`参数设置` 弹窗里能勾的只有 Java 编译工具、Maven 命令、Python 开关与 HTML 开关——**没有路径排除，也没有规则集入口**（CodeArts Check 自己那套「设置 > 检查模式 > 忽略的文件集合」在 Gitee 内嵌版没露出），所以只能逐条判定。
+报告入口是安卓仓的 `codecheck/report?branch=main`，服务由华为云 CodeArts Check 提供。三轮口径都取自报告头部：2027-01-02 11:12 那次是 1843 条（致命 1 / 严重 6 / 一般 504 / 提示 1332，圈复杂度 3.76、重复率 26.2、有效代码 32,082 行），13:21 那次是 **1741 条（致命 1 / 严重 3 / 一般 448 / 提示 1289，圈复杂度 3.8、重复率 25.89、有效代码 32,467 行）**。
 
-**这一轮改掉的**：
+14:30 那次是 **1631 条（致命 1 / 严重 2 / 一般 382 / 提示 1246，圈复杂度 3.8、重复率 25.92、有效代码 32,427 行）**——这一次跑在第二轮提交之后，所以 1631 已经包含第二轮的收口效果。`参数设置` 弹窗里能勾的只有 Java 编译工具、Maven 命令、Python 开关与 HTML 开关——**没有路径排除，也没有规则集入口**（CodeArts Check 自己那套「设置 > 检查模式 > 忽略的文件集合」在 Gitee 内嵌版没露出），所以只能逐条判定。
+
+**第三轮（本提交）改掉的**——按报告分组逐条配对后，只动我们自己那份代码：
+
+- **28 个我们自己的 Java 文件（27 个 `mod/**/*.java` + `src-tauri/resources/AuroraOptiFineDriver.java`）的注释版式**：66 处单行 `/** 说明 */` 拆成三行（规则「Javadoc content should appear in lines between the first line and the last line」），7 处紧贴代码的独立注释前补空行（「Missing empty line between code and comment」），20 处类级文档补 `@since 1.0.3`（对齐 `gradle.properties` 里三个模组的实际版本）。
+- **6 处 `x.equals("字面量")` 翻成 `"字面量".equals(x)`**（三个 `XiaoqiEntity.java` 各两处：`normalizeKind` 里的 `"wood"` / `"木材"` 与战斗分支里的 `"log"`）——判等方向本来就等价，翻过来顺带把潜在 NPE 关掉。
+- **382 行 import 按规则要求的桶序重排**：`static → android → com.huawei → com.* → 其他 → net/org → javacard → java → javax`。MC/Fabric 侧习惯把 `java.*` 放最前，正是这条规则报的点；重排只动顺序，作为集合逐字节相同。
+- **`scripts/jre-pack.py` 四处切片空格**：`blob[pos : pos + 60]` → `blob[pos:pos + 60]`（PEP8 E203）；`scripts/mcmod-search-proxy.py` 补一处函数后的空行（E305）。
+- **闸门**：28 个文件全部过 `javac` 语法（无 expected / illegal start / reached end of file 一类解析错误）；用「剥掉注释后的代码流逐行比对」证明除那 6 行 equals 方向之外一字未改、行数不变、import 作为集合不变；`pycodestyle --max-line-length=120 --select=E1,E2,E3,W2,W3 scripts/*.py` 归零，`py_compile` 过。
+
+**归属更正（上一版记错了）**：「javadoc 描述与标签之间要有空行」那几条我先前记在 `XiaoqiEntity.java` 名下，那是把整页条目平铺抓取时把描述和文件组对错了。按 `.report-single-group` 分组解析后，它们落在 `SDLActivity.java:293 / 317 / 892 / 1579` 和 `SDLControllerManager.java`。全仓 Java 扫同一形状一共 12 处（SDLActivity 10 / SDLControllerManager 2），**我们自己的代码 0 处**——所以这三条按上游原样记，不动。教训与抓取写法写进 Wiki 的「代码体检与批量改写的规矩」。
+
+**第三轮明确不改的**：
+
+- **`Missing copyright description in the file header comment. Copyright description should be: Copyright (c) Huawei Technologies Co., Ltd. 2027-2027. All rights reserved.`**：规则要求写死华为版权头。我们的文件头写的是自己的 MIT 声明与 `LICENSE`，不会去冒领别人的版权，按拒绝记。
+- **`Do not use floating number to compute with precision`（我们这边 27 条）**：Minecraft 的实体坐标、距离、伤害本来就是 `double`，换成 `BigDecimal` 等于改语义；只在真的做金额/比分那种场景才适用，模组里没有。
+- **`The length of this method should not exceed N`（16 条）与 `lambda/method 嵌套深度`（14 条）**：`XiaoqiEntity` 的 `tick*` 一族确实长，但真机行为刚验到「进得去世界」，先把结构拆开再上设备是本末倒置——等触屏那条线收口再谈拆分。
+- **`Avoid empty code blocks`（6 条）**：`switch` 的 `default -> {}` 与「故意什么都不做」的 `registerGoals()` 覆写， body 里有注释说明为什么空，删掉反而丢信息。
+
+**下面两轮（第一、第二轮）的口径仍然成立**：
+
 
 - **上一轮的引号转换把 22 处正则 flags 并进了模式体**——`/&g/`、`/"g/`、`/\.lrc$i/`、`/music\.163\.comi/` 这种写法里 `g` / `i` 变成了要匹配的字符，于是 `esc()` 与分享链接归一化整体失效：曲目名、歌单名原样进 `innerHTML` 和 `title`，等于自己开一个 XSS 面，而页面看着一切正常（这就是它没被发现的原因）。22 处全部修回，可见名也一并过 `esc()`。判据不是「看着没报错」，是把网易云歌单链接粘进 `#pl-url` 之后 toast 从「不支持的链接类型」变成 `获取失败：网易云接口 HTTP 404`——本地静态服务没有 `/musicapi`，那个 404 恰好证明「解析 + 拼 URL」这条路真的走通了。
 - **分发站两页的脚本按现代写法过了一遍**：`music.html` 230 处 `var`→`let`、96 处函数表达式→箭头、70 处紧贴 `}` 的空分号、50 行无花括号 `if` / `else` 补上括号、44 处拼接→模板；`index.html` 对应 58 / 32 / 15 / 8 / 6。装饰性 `<i>` 全换成 `<span>` 并同步 CSS（`.tr .eq span`、`.bars span`、`#mini-player .mp-head .eq3 span`、`.mp-prog span`），连 `document.createElement('i')` 造的那 24 根频谱条一起改。真浏览器实测：`#mini > span` 24 根、整页 `<i>` 0 个、`mp-bar` 是 `SPAN`、时钟在走、滚动入场动画照常点亮。

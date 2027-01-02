@@ -6,8 +6,7 @@ package me.aurora.companion;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
@@ -20,6 +19,8 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.phys.Vec3;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -38,12 +39,17 @@ import java.util.concurrent.CompletableFuture;
  * 玩家输入/挖掘/攻击/背包。
  *
  * <p>多人服务器（服务端没有本模组）时退化为本地幽灵实体，只会跟随 / 待命 / 探索。</p>
+ *
+ * @since 1.0.3
  */
 public class AuroraCompanionClient implements ClientModInitializer {
     private static final Gson GSON = new Gson();
     static final Logger LOGGER = LoggerFactory.getLogger("aurora-companion");
     private static final String PREFIX = "#ai";
-    /** 多人回退幽灵实体的固定实体 id（仅客户端，避免与真实实体冲突）。 */
+
+    /**
+     * 多人回退幽灵实体的固定实体 id（仅客户端，避免与真实实体冲突）。
+     */
     private static final int GHOST_ENTITY_ID = 95270001;
     private static final int OBSERVE_FLUSH_TICKS = 400;
     private static final int MAX_BUFFER = 40;
@@ -63,12 +69,17 @@ public class AuroraCompanionClient implements ClientModInitializer {
     private static String lastDimension = "";
     private static int lookTicks = 0;
     private static final ArrayDeque<String> eventBuffer = new ArrayDeque<>();
-    /** 仅多人回退时使用的客户端幽灵实体。 */
+
+    /**
+     * 仅多人回退时使用的客户端幽灵实体。
+     */
     private static XiaoqiEntity ghost;
     private static Vec3 ghostWanderTarget;
     private static int ghostWanderCooldown = 0;
 
-    /** 客户端入口：注册渲染器，并读启动器注入的 -Daurora.ai.port/token；没注入就整体静默。 */
+    /**
+     * 客户端入口：注册渲染器，并读启动器注入的 -Daurora.ai.port/token；没注入就整体静默。
+     */
     @Override
     public void onInitializeClient() {
         EntityRendererRegistry.register(AuroraCompanionMod.XIAOQI, XiaoqiGeoRenderer::new);
@@ -207,7 +218,9 @@ public class AuroraCompanionClient implements ClientModInitializer {
         });
     }
 
-    /** 伙伴现状：单人读服务端实体上报的快照，多人只有幽灵模式的说明。 */
+    /**
+     * 伙伴现状：单人读服务端实体上报的快照，多人只有幽灵模式的说明。
+     */
     private static String companionState(Minecraft client) {
         if (client.isSingleplayer()) {
             String state = CompanionResults.state();
@@ -410,7 +423,9 @@ public class AuroraCompanionClient implements ClientModInitializer {
         });
     }
 
-    /** 把小七这一段的执行结果送回启动器，让伙伴下一轮知道自己到底做成没有。 */
+    /**
+     * 把小七这一段的执行结果送回启动器，让伙伴下一轮知道自己到底做成没有。
+     */
     private static void flushResults() {
         if (!active) {
             return;
