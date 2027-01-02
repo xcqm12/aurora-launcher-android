@@ -326,7 +326,16 @@ fn boot_android(
             plan.jvm_args.len(),
             plan.jvm_args.join(" | ")
         );
-        vm_opts.extend(plan.jvm_args.iter().cloned());
+        let (kept, translated) = module_property_opts(&plan.jvm_args);
+        if !translated.is_empty() {
+            println!(
+                "[aurora-boot] 模块参数改写 {} 条：{}",
+                translated.len(),
+                translated.join(" | ")
+            );
+        }
+        vm_opts.extend(translated);
+        vm_opts.extend(kept);
     }
     let game_dir = plan
         .game_args
@@ -377,6 +386,20 @@ fn boot_android(
         println!(
             "[aurora-boot] JVM 档位：[{}] 来源={source}",
             if opts.is_empty() { "空（VM 默认分层编译）" } else { opts }
+        );
+    }
+    // 模块注入口令。这一行是 Forge 那道的凭据：`--add-modules` 在进程内 JVM 里不是选项而是
+    // property（`jdk.module.addmods.N`），所以真机上必须看到这行才算下发过。
+    #[cfg(target_os = "android")]
+    {
+        let addmods = crate::android_runtime::addmods_opts();
+        println!(
+            "[aurora-boot] 模块注入：{}",
+            if addmods.is_empty() {
+                "关（对照轮，debug.aurora.addmods=none）".to_string()
+            } else {
+                addmods.join(" ")
+            }
         );
     }
     // 低负载 options.txt。必须写在建 VM 之前：《Minecraft》是在 `Options` 构造完之后
@@ -779,6 +802,22 @@ fn boot_body(
     };
     steps.push("⑤main 方法 ✓".to_string());
 
+    // ⑤.5 挂 TCCL，必须在 `main.invoke` 之前——Forge 是在 main 里面读它的。
+    // `debug.aurora.tccl=0` 是这轮的对照哨兵（和 addmods/sigwatch 一个套路），
+    // 不改代码就能在同一次安装里 A/B 出这一发到底是不是决定性的。
+    #[cfg(target_os = "android")]
+    {
+        let prop = crate::debug_prop("debug.aurora.tccl");
+        let off = prop == "0" || prop == "none";
+        let note = if off {
+            "关（对照轮 debug.aurora.tccl=0）".to_string()
+        } else {
+            set_context_loader(&mut env, &loader)
+        };
+        println!("[aurora-boot] TCCL：{note}");
+        steps.push(format!("⑤.5 TCCL {note}"));
+    }
+
     // ⑥ main.invoke(null, String[])。静态初始化和整场游戏都发生在这一句里。
     let argv = match env.new_object_array(args.len() as i32, "java/lang/String", JObject::null()) {
         Ok(array) => array,
@@ -923,21 +962,26 @@ fn build_loader<'a>(
 /// 四种加载器逐个 `Class.forName` + boot 层名单，一次把这两种可能分开。
 #[cfg(target_os = "android")]
 fn jpms_census<'a>(env: &mut jni::JNIEnv<'a>, loader: &jni::objects::JObject<'a>) -> String {
-    use jni::objects::{JObject, JValue};
+    use jni::objects::JValue;
 
+    // 内部名是 `java/lang/ModuleLayer`（`Module` 才在 `java.lang.module` 包里）。上一版把两个
+    // 包名混着写，反射先抛 NoClassDefFoundError，普查一行都没打出来。
     let boot = match env
         .call_static_method(
-            "java/lang/module/ModuleLayer",
+            "java/lang/ModuleLayer",
             "boot",
-            "()Ljava/lang/module/ModuleLayer;",
+            "()Ljava/lang/ModuleLayer;",
             &[],
         )
         .and_then(|value| value.l())
     {
         Ok(value) => value,
         Err(_) => {
+            let (chain, _) = take_throwable(env);
             let _ = env.exception_clear();
-            return "③.5 JPMS ✗ 取不到 boot 层".to_string();
+            let line = format!("取不到 boot 层（{chain}）");
+            println!("[aurora-boot] JPMS 普查：{line}");
+            return format!("③.5 JPMS ✗ {line}");
         }
     };
     if boot.is_null() {
@@ -1038,6 +1082,161 @@ fn jpms_census<'a>(env: &mut jni::JNIEnv<'a>, loader: &jni::objects::JObject<'a>
     let line = notes.join(" / ");
     println!("[aurora-boot] JPMS 普查：{line}");
     format!("③.5 JPMS {line}")
+}
+
+/// 把当前线程的 context class loader 换成我们造的加载器，返回一句能进 logcat 的回执。
+///
+/// 这一句不是「保险」，是 Forge 26.4 能不能起来的分水岭：它的模块层是用 TCCL 当父加载器建的
+/// （`Bootstrap.bootstrapMain`：`var cl = Thread.currentThread().getContextClassLoader();`
+/// 然后 `ModuleLayer.boot().defineModulesWithOneLoader(cfg, cl)`，Bootstrap.java:112/121；
+/// 同文件 :163 的注释直接写了「用当前加载器当父，不然就会拿到 bootstrap 加载器」）。
+/// 桌面线的主线程 TCCL 天生是 `AppClassLoader`，父链平台层齐全，所以没人踩过；我们这条
+/// `SDL_main` 是 `AttachCurrentThread` 出来的原生线程，TCCL 是空的，于是层的
+/// `jdk.internal.loader.Loader.parent == null`，只能看 boot 层——`Loader.loadClass:510`
+/// 就在那儿抛 `ClassNotFoundException: jdk.nio.zipfs.ZipPath`（securejarhandler
+/// `ZipUtils.<clinit>`，2027-01-02 真机 22 帧栈第 1/6 帧）。
+#[cfg(target_os = "android")]
+fn set_context_loader(env: &mut jni::JNIEnv, loader: &jni::objects::JObject) -> String {
+    let thread = match env
+        .call_static_method("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;", &[])
+        .and_then(|value| value.l())
+    {
+        Ok(value) => value,
+        Err(error) => return format!("✗ 取不到当前线程：{error}"),
+    };
+    let previous = env
+        .call_method(
+            &thread,
+            "getContextClassLoader",
+            "()Ljava/lang/ClassLoader;",
+            &[],
+        )
+        .and_then(|value| value.l());
+    // 读之前那次取值本身可能带个异常上来（Android 的 main 线程有时被 policy 拦），清掉再说。
+    let _ = crate::handoff::take_exception(env);
+    let before = match previous {
+        Ok(value) if !value.is_null() => "原有加载器",
+        Ok(_) => "空",
+        Err(_) => "读不到",
+    };
+    if let Err(error) = env.call_method(
+        &thread,
+        "setContextClassLoader",
+        "(Ljava/lang/ClassLoader;)V",
+        &[loader.into()],
+    ) {
+        return format!("✗ {before} → 挂不上：{error}");
+    }
+    let current = env
+        .call_method(
+            &thread,
+            "getContextClassLoader",
+            "()Ljava/lang/ClassLoader;",
+            &[],
+        )
+        .and_then(|value| value.l());
+    let _ = crate::handoff::take_exception(env);
+    match current {
+        Ok(value) if !value.is_null() && env.is_same_object(&value, loader).unwrap_or(false) => {
+            format!("✓ {before} → 我们的加载器")
+        }
+        Ok(value) if value.is_null() => "✗ 设完读回来还是空（setContextClassLoader 被吞了）".into(),
+        Ok(_) => "✗ 设完读回来是别人".into(),
+        Err(_) => "✗ 设完读不回来".into(),
+    }
+}
+
+/// 每条通道自己的索引计数从 0 起，`ModuleBootstrap` 是按 `.0/.1/…` 读到空为止的。
+const MODULE_INDEXED: &[(&str, &str)] = &[
+    ("add-modules", "jdk.module.addmods."),
+    ("add-exports", "jdk.module.addexports."),
+    ("add-opens", "jdk.module.addopens."),
+    ("add-reads", "jdk.module.addreads."),
+    ("patch-module", "jdk.module.patch."),
+    ("enable-native-access", "jdk.module.enable.native.access."),
+];
+
+/// 只有一条、不带索引的通道。
+const MODULE_SINGLE: &[(&str, &str)] = &[
+    ("limit-modules", "jdk.module.limitmods"),
+    ("illegal-native-access", "jdk.module.illegal.native.access"),
+];
+
+/// 我们不走的路：`--module-path` / `--module` 会让 VM 自己建模块层并接管入口，
+/// 而这条启动机器是「`-cp` 换成 URLClassLoader + 反射 main」（见 `classpath_loader`）。
+/// 真遇到这两个就必须换方案，所以只报警、不假装翻过。
+const MODULE_UNSUPPORTED: &[&str] = &["module-path", "upgrade-module-path", "module"];
+
+/// 把版本 JSON 里的模块系统选项翻成 `ModuleBootstrap` 真正读的 system property。
+///
+/// 平时这一步是启动器 `libjli` 做的：它把 `--add-exports=m/p=target` 记成
+/// `-Djdk.module.addexports.N=m/p=target` 再交给 `JNI_CreateJavaVM`（`ModuleBootstrap`
+/// 读这些前缀的位置：`addModules()` 645、`decode("jdk.module.addreads.")` 688、
+/// `jdk.module.addexports.` 726、`jdk.module.addopens.` 734、
+/// `jdk.module.enable.native.access.` 862、`jdk.module.patch.` 635）。我们是直接 dlopen
+/// `libjvm.so` 调 `JNI_CreateJavaVM`，中间没有 `libjli`，所以不翻 = 一个字都没下发；
+/// 而且它不会报错——`-XX:+IgnoreUnrecognizedVMOptions` 把这些认不下的写法静默吞掉，
+/// VM 照常用默认模块图起来。2027-01-02 那轮 `jdk.nio.zipfs.ZipPath` 的 CNFE 就卡在这。
+///
+/// 返回 `(原样保留的, 翻出来的 -D)`。翻译掉的原始写法不再重复下发。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn module_property_opts(args: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut kept: Vec<String> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    let mut index = [0usize; 6];
+    let mut cursor = 0usize;
+    while cursor < args.len() {
+        let arg = args[cursor].trim();
+        let body = arg.trim_start_matches('-');
+        // `--add-exports=m/p=target` 和 `--add-exports m/p=target` 两种写法版本 JSON 里都有。
+        let (flag, value) = match body.split_once('=') {
+            Some((flag, value)) => (flag, Some(value.to_string())),
+            None => {
+                let next = args.get(cursor + 1).cloned();
+                match next {
+                    Some(value) if !value.starts_with('-') => (body, Some(value)),
+                    _ => (body, None),
+                }
+            }
+        };
+        if let Some(position) = MODULE_INDEXED.iter().position(|(name, _)| *name == flag) {
+            match value {
+                Some(value) => {
+                    out.push(format!(
+                        "-D{}{}={}",
+                        MODULE_INDEXED[position].1,
+                        index[position],
+                        value
+                    ));
+                    index[position] += 1;
+                    cursor += if arg.contains('=') { 1 } else { 2 };
+                    continue;
+                }
+                // 值缺失（下一条又是选项）：原样留着，让下一段日志看见它没被吃掉。
+                None => {
+                    kept.push(arg.to_string());
+                    cursor += 1;
+                    continue;
+                }
+            }
+        }
+        if let Some((_, prop)) = MODULE_SINGLE.iter().find(|(name, _)| *name == flag) {
+            if let Some(value) = value {
+                out.push(format!("-D{prop}={value}"));
+                cursor += if arg.contains('=') { 1 } else { 2 };
+                continue;
+            }
+        }
+        if MODULE_UNSUPPORTED.contains(&flag) {
+            println!(
+                "[aurora-boot] 提示：版本 JSON 要 `{}`，这条进程内启动机器没实现（我们走 URLClassLoader + 反射 main），已原样下发。",
+                arg
+            );
+        }
+        kept.push(args[cursor].clone());
+        cursor += 1;
+    }
+    (kept, out)
 }
 
 /// 普查要试的四种加载器。`getPlatformClassLoader` / `getSystemClassLoader` 取不到时用 null 占位，
@@ -1153,7 +1352,11 @@ fn take_throwable(env: &mut jni::JNIEnv) -> (String, String) {
     let mut chain: Vec<String> = Vec::new();
     let mut frames = String::new();
     let mut cursor = JObject::from(thrown);
-    for _ in 0..4 {
+    // 8 环，不是 4：2027-01-02 那轮链正好是 `InvocationTargetException ← InvocationTargetException
+    // ← ExceptionInInitializerError ← RuntimeException: ClassNotFoundException`，四层封套把真正的
+    // 根因（`ClassNotFoundException` 自己）挤出了窗口，于是 `getStackTrace` 一次都没调用，
+    // 「谁触发了那个静态块」这条最该看的线索等于没测。
+    for _ in 0..8 {
         chain.push(throwable_text(env, &cursor));
         let cause = env
             .call_method(&cursor, "getCause", "()Ljava/lang/Throwable;", &[])
@@ -1165,6 +1368,10 @@ fn take_throwable(env: &mut jni::JNIEnv) -> (String, String) {
             break;
         }
         cursor = cause;
+    }
+    if frames.is_empty() {
+        // 窗口用完还没到根因：至少把最后一环的帧打出来，别整轮白跑。
+        frames = throwable_frames(env, &cursor);
     }
     (chain.join(" ← "), frames)
 }
@@ -1777,9 +1984,9 @@ fn lowload_apply(game_dir: &str, mode: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        apk_source, apply_lowload_options, install_bundled_library, jit_options,
-        lowload_apply, map_path,
-        merge_lowload_options, BundledSource, ANDROID_JIT_DEFAULT, LOWLOAD_OPTIONS,
+        apk_source, apply_lowload_options, install_bundled_library, jit_options, lowload_apply,
+        map_path, merge_lowload_options, module_property_opts, BundledSource,
+        ANDROID_JIT_DEFAULT, LOWLOAD_OPTIONS,
     };
     use std::fs;
     use std::io::Write;
@@ -2029,5 +2236,69 @@ mod tests {
             jit_options("-XX:TieredStopAtLevel=1 -XX:-UseCompressedOops"),
             ("-XX:TieredStopAtLevel=1 -XX:-UseCompressedOops", "属性")
         );
+    }
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn module_flags_become_the_properties_modulebootstrap_reads() {
+        // 这几条是 Forge/NeoForge 版本 JSON 里最常见的写法。不翻就等于没下发：
+        // `-XX:+IgnoreUnrecognizedVMOptions` 会把它们静默吞掉（见函数注释）。
+        // `android_jvm_args` 一般已经把「开关 + 值」两条折成 `--flag=值`（launch.rs:1959），
+        // 这里仍两种都认，漏一条就是静默丢参数，不会再退回「查不出来为何没生效」那种局面。
+        let (kept, out) = module_property_opts(&argv(&[
+            "--add-modules=jdk.zipfs",
+            "--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED",
+            "--enable-native-access=ALL-UNNAMED",
+            "--add-opens",
+            "java.base/java.lang=ALL-UNNAMED",
+            "-Dfrobnicate=1",
+            "--module-path=/tmp/mp",
+        ]));
+        assert_eq!(
+            out,
+            argv(&[
+                "-Djdk.module.addmods.0=jdk.zipfs",
+                "-Djdk.module.addexports.0=java.base/jdk.internal.misc=ALL-UNNAMED",
+                "-Djdk.module.enable.native.access.0=ALL-UNNAMED",
+                "-Djdk.module.addopens.0=java.base/java.lang=ALL-UNNAMED",
+            ]),
+            "翻出来的必须是 libjli 自己会写的那几个前缀"
+        );
+        assert_eq!(
+            kept,
+            argv(&["-Dfrobnicate=1", "--module-path=/tmp/mp"]),
+            "非模块选项原样留着，不走我们这条的 `--module-path` 也只是报警不吃掉"
+        );
+    }
+
+    #[test]
+    fn repeated_module_flags_get_increasing_indexes() {
+        // `ModuleBootstrap` 是按 `.0/.1/…` 读到空为止的，索引重复 = 后面那条覆盖前面那条。
+        let (kept, out) = module_property_opts(&argv(&[
+            "--add-modules=jdk.zipfs",
+            "--add-modules=jdk.nio.zipfs",
+            "--add-exports=a/b=t",
+            "--add-exports=c/d=t",
+            "--limit-modules=java.base",
+        ]));
+        assert_eq!(
+            out,
+            argv(&[
+                "-Djdk.module.addmods.0=jdk.zipfs",
+                "-Djdk.module.addmods.1=jdk.nio.zipfs",
+                "-Djdk.module.addexports.0=a/b=t",
+                "-Djdk.module.addexports.1=c/d=t",
+                "-Djdk.module.limitmods=java.base",
+            ]),
+            "每条通道自己计数，不带索引的那条只有一份"
+        );
+        assert!(kept.is_empty(), "翻干净了就不该再往 JVM 塞原始写法：{kept:?}");
+        // 开关后面紧跟别的开关时不能把下一条当成值吞掉（版本 JSON 里 `--add-opens` 落单过）。
+        let (kept, out) = module_property_opts(&argv(&["--add-opens", "-Xcheck:jni"]));
+        assert!(out.is_empty(), "没有值就不该凭空造一条属性：{out:?}");
+        assert_eq!(kept, argv(&["--add-opens", "-Xcheck:jni"]));
     }
 }
